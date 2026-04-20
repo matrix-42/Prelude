@@ -41,18 +41,7 @@
     "concise": "Краткая",
     "comprehensiveDescription": "Детализированная Wiki со структурированными разделами и большим числом страниц",
     "conciseDescription": "Упрощённая Wiki с меньшим числом страниц и основной информацией",
-    "providerGoogle": "Google",
-    "providerOpenAI": "OpenAI",
-    "providerOpenRouter": "OpenRouter",
-    "providerOllama": "Ollama (локально)",
-    "localOllama": "Локальная модель Ollama",
     "experimental": "Экспериментально",
-    "useOpenRouter": "Использовать API OpenRouter",
-    "openRouterModel": "Модель OpenRouter",
-    "useOpenai": "Использовать API OpenAI",
-    "openaiModel": "Модель OpenAI",
-    "useCustomModel": "Использовать пользовательскую модель",
-    "customModelPlaceholder": "Введите имя пользовательской модели",
     "addTokens": "+ Добавить токены доступа для приватных репозиториев",
     "hideTokens": "- Скрыть токены доступа",
     "accessToken": "Токен доступа для приватных репозиториев",
@@ -94,16 +83,6 @@
   },
   "footer": {
     "copyright": "Prelude"
-  },
-  "ask": {
-    "placeholder": "Задайте вопрос об этом репозитории...",
-    "askButton": "Спросить",
-    "deepResearch": "Глубокое исследование",
-    "researchInProgress": "Идёт исследование...",
-    "continueResearch": "Продолжить исследование",
-    "viewPlan": "Просмотреть план",
-    "viewUpdates": "Просмотреть обновления",
-    "viewConclusion": "Просмотреть выводы"
   },
   "repoPage": {
     "refreshWiki": "Обновить Wiki",

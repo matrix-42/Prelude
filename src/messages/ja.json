@@ -41,18 +41,7 @@
     "concise": "簡潔",
     "comprehensiveDescription": "構造化されたセクションとより多くのページを持つ詳細なWiki",
     "conciseDescription": "ページ数が少なく、必要な情報のみを含む簡素化されたWiki",
-    "providerGoogle": "Google",
-    "providerOpenAI": "OpenAI",
-    "providerOpenRouter": "OpenRouter",
-    "providerOllama": "Ollama（ローカル）",
-    "localOllama": "ローカルOllamaモデル",
     "experimental": "実験的",
-    "useOpenRouter": "OpenRouter APIを使用",
-    "openRouterModel": "OpenRouterモデル",
-    "useOpenai": "Openai APIを使用",
-    "openaiModel": "Openaiモデル",
-    "useCustomModel": "カスタムモデルを使用",
-    "customModelPlaceholder": "カスタムモデル名を入力",
     "addTokens": "+ プライベートリポジトリ用のアクセストークンを追加",
     "hideTokens": "- アクセストークンを隠す",
     "accessToken": "プライベートリポジトリ用のアクセストークン",
@@ -85,16 +74,6 @@
   },
   "footer": {
     "copyright": "Prelude"
-  },
-  "ask": {
-    "placeholder": "このリポジトリについて質問する...",
-    "askButton": "質問する",
-    "deepResearch": "詳細調査",
-    "researchInProgress": "調査進行中...",
-    "continueResearch": "調査を続ける",
-    "viewPlan": "計画を見る",
-    "viewUpdates": "更新を見る",
-    "viewConclusion": "結論を見る"
   },
   "repoPage": {
     "refreshWiki": "Wikiを更新",

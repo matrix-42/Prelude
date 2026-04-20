@@ -41,18 +41,7 @@
     "concise": "Conciso",
     "comprehensiveDescription": "Wiki detallado con secciones estructuradas y más páginas",
     "conciseDescription": "Wiki simplificado con menos páginas e información esencial",
-    "providerGoogle": "Google",
-    "providerOpenAI": "OpenAI",
-    "providerOpenRouter": "OpenRouter",
-    "providerOllama": "Ollama (Local)",
-    "localOllama": "Modelo Ollama Local",
     "experimental": "Experimental",
-    "useOpenRouter": "Usar API de OpenRouter",
-    "openRouterModel": "Modelo OpenRouter",
-    "useOpenai": "Usar API de Openai",
-    "openaiModel": "Modelo Openai",
-    "useCustomModel": "Usar modelo personalizado",
-    "customModelPlaceholder": "Ingrese nombre de modelo personalizado",
     "addTokens": "+ Agregar tokens de acceso para repositorios privados",
     "hideTokens": "- Ocultar tokens de acceso",
     "accessToken": "Token de Acceso para Repositorios Privados",
@@ -85,16 +74,6 @@
   },
   "footer": {
     "copyright": "Prelude"
-  },
-  "ask": {
-    "placeholder": "Haz una pregunta sobre este repositorio...",
-    "askButton": "Preguntar",
-    "deepResearch": "Investigación Profunda",
-    "researchInProgress": "Investigación en progreso...",
-    "continueResearch": "Continuar Investigación",
-    "viewPlan": "Ver Plan",
-    "viewUpdates": "Ver Actualizaciones",
-    "viewConclusion": "Ver Conclusión"
   },
   "repoPage": {
     "refreshWiki": "Actualizar Wiki",

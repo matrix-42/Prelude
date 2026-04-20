@@ -41,18 +41,7 @@
     "concise": "简洁型",
     "comprehensiveDescription": "包含结构化章节和更多页面的详细Wiki",
     "conciseDescription": "页面更少，仅包含核心信息的简化Wiki",
-    "providerGoogle": "Google",
-    "providerOpenAI": "OpenAI",
-    "providerOpenRouter": "OpenRouter",
-    "providerOllama": "Ollama (本地)",
-    "localOllama": "本地Ollama模型",
     "experimental": "实验性",
-    "useOpenRouter": "使用OpenRouter API",
-    "openRouterModel": "OpenRouter模型",
-    "useOpenai": "使用Openai API",
-    "openaiModel": "Openai 模型",
-    "useCustomModel": "使用自定义模型",
-    "customModelPlaceholder": "输入自定义模型名称",
     "addTokens": "+ 添加私有仓库访问令牌",
     "hideTokens": "- 隐藏访问令牌",
     "accessToken": "私有仓库访问令牌",
@@ -85,16 +74,6 @@
   },
   "footer": {
     "copyright": "Prelude"
-  },
-  "ask": {
-    "placeholder": "询问关于此仓库的问题...",
-    "askButton": "提问",
-    "deepResearch": "深度研究",
-    "researchInProgress": "研究进行中...",
-    "continueResearch": "继续研究",
-    "viewPlan": "查看计划",
-    "viewUpdates": "查看更新",
-    "viewConclusion": "查看结论"
   },
   "repoPage": {
     "refreshWiki": "刷新Wiki",

@@ -7,11 +7,13 @@ Job lifecycle:
   DELETE /api/wiki/jobs/{job_id} → cancel_job()
 
 Pipeline phases (in run_wiki_generation):
-  Phase 1: Code analysis (programmatic)       → wiki_analysis.analyze_codebase()
-  Phase 2: Embedding preparation (RAG)         → rag.prepare_retriever()
-  Phase 3: Wiki structure planning (1 LLM)     → wiki_llm.call_llm() + wiki_analysis.parse_wiki_structure_xml()
-  Phase 4: Per-page generation (N × 3-4 LLM)  → wiki_llm.deep_generate_page()
-  Phase 5: Cross-reference synthesis (2 LLM)   → wiki_llm.generate_cross_references()
+  Phase 1: Code analysis (programmatic)         → wiki_analysis.analyze_codebase()
+  Phase 2: Cross-module callgraph (programmatic) → wiki_analysis.analyze_callgraph()
+  Phase 3: Wiki structure planning (1 LLM)       → wiki_llm.call_llm() + wiki_analysis.parse_wiki_structure_xml()
+  Phase 4: Per-page generation (4 LLM per page)  → wiki_llm.deep_generate_page()
+  Phase 5: Cross-reference synthesis (4 LLM)     → wiki_llm.generate_cross_references()
+  Phase 6: Revision pass (2 LLM per page)        → wiki_llm._revise_all_pages()
+  Postprocess: INDEX.md + cross-link backfill    → wiki_postprocess
 
 All prompts live in api/wiki_prompts/*.md
 All analysis helpers live in api/wiki_analysis.py
@@ -78,7 +80,7 @@ class WikiGenerateRequest(BaseModel):
     repo_url: Optional[str] = None
     local_path: Optional[str] = None
     token: Optional[str] = None
-    provider: str = "openai"
+    provider: str = "claude-code-subscription"
     model: Optional[str] = None
     language: str = "en"
     is_comprehensive: bool = True
@@ -99,7 +101,7 @@ class WikiJob(BaseModel):
     repo_type: str
     repo_url: Optional[str] = None
     local_path: Optional[str] = None
-    provider: str = "openai"
+    provider: str = "claude-code-subscription"
     model: Optional[str] = None
     language: str = "en"
     is_comprehensive: bool = True

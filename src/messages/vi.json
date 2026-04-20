@@ -41,18 +41,7 @@
     "concise": "Súc tích",
     "comprehensiveDescription": "Wiki chi tiết với các phần có cấu trúc và nhiều trang hơn",
     "conciseDescription": "Wiki đơn giản hóa với ít trang hơn và thông tin thiết yếu",
-    "providerGoogle": "Google",
-    "providerOpenAI": "OpenAI",
-    "providerOpenRouter": "OpenRouter",
-    "providerOllama": "Ollama (Cục bộ)",
-    "localOllama": "Mô hình Ollama cục bộ",
     "experimental": "Thử nghiệm",
-    "useOpenRouter": "Sử dụng API OpenRouter",
-    "openRouterModel": "Mô hình OpenRouter",
-    "useOpenai": "Sử dụng API Openai",
-    "openaiModel": "Mô hình Openai",
-    "useCustomModel": "Sử dụng mô hình tùy chỉnh",
-    "customModelPlaceholder": "Nhập tên mô hình tùy chỉnh",
     "addTokens": "+ Thêm token truy cập cho private repositories",
     "hideTokens": "- Ẩn token truy cập",
     "accessToken": "Token truy cập cho private repositories",
@@ -85,16 +74,6 @@
   },
   "footer": {
     "copyright": "Prelude"
-  },
-  "ask": {
-    "placeholder": "Đặt một câu hỏi về repository này...",
-    "askButton": "Hỏi",
-    "deepResearch": "Nghiên cứu sâu",
-    "researchInProgress": "Đang tiến hành nghiên cứu...",
-    "continueResearch": "Tiếp tục nghiên cứu",
-    "viewPlan": "Xem kế hoạch",
-    "viewUpdates": "Xem cập nhật",
-    "viewConclusion": "Xem kết luận"
   },
   "repoPage": {
     "refreshWiki": "Làm mới Wiki",

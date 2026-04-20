@@ -2,9 +2,9 @@
 LLM calling and per-page generation logic for wiki generation.
 
 Contains:
-- call_llm(): Provider dispatch (openai, ollama, google, openrouter, claude-code-subscription)
-- deep_generate_page(): Multi-round page generation with direct file reading
-- generate_cross_references(): Architecture Overview + API Reference synthesis
+- call_llm(): Invokes the `claude -p` subprocess (the only supported provider).
+- deep_generate_page(): Multi-round page generation (R1 API → R2 data model → R3 relations → R4 compose, with optional R5 enhance).
+- generate_cross_references(): Phase 5 synthesis — Architecture Overview, API Reference, Business Flows, Data Aggregation Patterns.
 """
 
 import asyncio
