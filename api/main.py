@@ -1,10 +1,6 @@
 import os
 import sys
 import logging
-from dotenv import load_dotenv
-
-# Load environment variables from .env file
-load_dotenv()
 
 from api.logging_config import setup_logging
 
