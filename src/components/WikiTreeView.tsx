@@ -42,13 +42,44 @@ interface WikiTreeViewProps {
   };
 }
 
+const ORPHAN_SECTION_ID = '__cross_cutting__';
+
 const WikiTreeView: React.FC<WikiTreeViewProps> = ({
   wikiStructure,
   currentPageId,
   onPageSelect,
 }) => {
+  // Any page not claimed by any declared section → grouped under an auto
+  // "Cross-cutting" section at the bottom. Covers Phase-5 synthesis pages
+  // (Architecture Overview / API Reference / Business Flows / Data
+  // Aggregation Patterns) that are appended to pages[] without a section.
+  const orphanPages = React.useMemo(() => {
+    const claimed = new Set<string>();
+    for (const s of wikiStructure.sections || []) {
+      for (const pid of s.pages || []) claimed.add(pid);
+    }
+    return (wikiStructure.pages || [])
+      .filter(p => !claimed.has(p.id))
+      .map(p => p.id);
+  }, [wikiStructure.sections, wikiStructure.pages]);
+
+  const effectiveSections = React.useMemo(() => {
+    if (orphanPages.length === 0) return wikiStructure.sections;
+    const extra: WikiSection = {
+      id: ORPHAN_SECTION_ID,
+      title: 'Cross-cutting',
+      pages: orphanPages,
+    };
+    return [extra, ...(wikiStructure.sections || [])];
+  }, [wikiStructure.sections, orphanPages]);
+
+  const effectiveRootSections = React.useMemo(() => {
+    if (orphanPages.length === 0) return wikiStructure.rootSections;
+    return [ORPHAN_SECTION_ID, ...(wikiStructure.rootSections || [])];
+  }, [wikiStructure.rootSections, orphanPages]);
+
   const [expandedSections, setExpandedSections] = useState<Set<string>>(
-    new Set(wikiStructure.rootSections)
+    new Set(effectiveRootSections)
   );
 
   const toggleSection = (sectionId: string, event: React.MouseEvent) => {
@@ -65,7 +96,7 @@ const WikiTreeView: React.FC<WikiTreeViewProps> = ({
   };
 
   const renderSection = (sectionId: string, level = 0) => {
-    const section = wikiStructure.sections.find(s => s.id === sectionId);
+    const section = effectiveSections?.find(s => s.id === sectionId);
     if (!section) return null;
 
     const isExpanded = expandedSections.has(sectionId);
@@ -130,7 +161,7 @@ const WikiTreeView: React.FC<WikiTreeViewProps> = ({
   };
 
   // If there are no sections defined yet, or if sections/rootSections are empty arrays, fall back to the flat list view
-  if (!wikiStructure.sections || wikiStructure.sections.length === 0 || !wikiStructure.rootSections || wikiStructure.rootSections.length === 0) {
+  if (!effectiveSections || effectiveSections.length === 0 || !effectiveRootSections || effectiveRootSections.length === 0) {
     console.log("WikiTreeView: Falling back to flat list view due to missing or empty sections/rootSections");
     return (
       <ul className="space-y-2">
@@ -163,18 +194,11 @@ const WikiTreeView: React.FC<WikiTreeViewProps> = ({
     );
   }
 
-  // Log information about the sections for debugging
-  console.log("WikiTreeView: Rendering tree view with sections:", wikiStructure.sections);
-  console.log("WikiTreeView: Root sections:", wikiStructure.rootSections);
-
   return (
     <div className="space-y-1">
-      {wikiStructure.rootSections.map(sectionId => {
-        const section = wikiStructure.sections.find(s => s.id === sectionId);
-        if (!section) {
-          console.warn(`WikiTreeView: Could not find section with id ${sectionId}`);
-          return null;
-        }
+      {effectiveRootSections.map(sectionId => {
+        const section = effectiveSections.find(s => s.id === sectionId);
+        if (!section) return null;
         return renderSection(sectionId);
       })}
     </div>

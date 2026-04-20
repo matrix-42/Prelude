@@ -1,7 +1,7 @@
 {
     "common": {
-      "appName": "DeepWiki-Open",
-      "tagline": "AI 기반 문서화",
+      "appName": "Prelude",
+      "tagline": "",
       "generateWiki": "위키 생성",
       "processing": "처리 중...",
       "error": "오류",
@@ -18,13 +18,13 @@
       "preparingDownload": "다운로드를 준비 중입니다. 잠시만 기다려 주세요..."
     },
     "home": {
-      "welcome": "DeepWiki-Open에 오신 것을 환영합니다",
-      "welcomeTagline": "코드 저장소를 위한 AI 기반 문서화",
+      "welcome": "Prelude에 오신 것을 환영합니다",
+      "welcomeTagline": "",
       "description": "GitHub, GitLab 또는 Bitbucket 저장소에서 클릭 한 번으로 종합 문서를 생성하세요.",
       "quickStart": "빠른 시작",
       "enterRepoUrl": "다음 형식 중 하나로 저장소 URL을 입력하세요:",
       "advancedVisualization": "Mermaid 다이어그램을 활용한 고급 시각화",
-      "diagramDescription": "DeepWiki는 코드 구조와 관계를 이해하는 데 도움이 되는 대화형 다이어그램을 자동 생성합니다:",
+      "diagramDescription": "Prelude는 코드 구조와 관계를 이해하는 데 도움이 되는 대화형 다이어그램을 자동으로 생성합니다:",
       "flowDiagram": "흐름도",
       "sequenceDiagram": "시퀀스 다이어그램"
     },
@@ -84,7 +84,7 @@
       "authorizationRequired": "Wiki 생성에는 인증코드가 필요합니다"
     },
     "footer": {
-      "copyright": "DeepWiki - 코드 저장소를 위한 AI 기반 문서화"
+      "copyright": "Prelude"
     },
     "ask": {
       "placeholder": "이 저장소에 대해 질문해 보세요...",

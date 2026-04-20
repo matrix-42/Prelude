@@ -266,7 +266,7 @@ Give me the numbered list with brief descriptions for each slide. Be creative bu
       try {
         // Create WebSocket URL from the server base URL
         const serverBaseUrl = process.env.SERVER_BASE_URL || 'http://localhost:8001';
-        const wsBaseUrl = serverBaseUrl.replace(/^http/, 'ws')? serverBaseUrl.replace(/^https/, 'wss'): serverBaseUrl.replace(/^http/, 'ws');
+        const wsBaseUrl = serverBaseUrl.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
         const wsUrl = `${wsBaseUrl}/ws/chat`;
 
         // Create a new WebSocket connection
@@ -542,7 +542,7 @@ Please return ONLY the HTML with no markdown formatting or code blocks. Just the
         try {
           // Create WebSocket URL from the server base URL
           const serverBaseUrl = process.env.SERVER_BASE_URL || 'http://localhost:8001';
-          const wsBaseUrl = serverBaseUrl.replace(/^http/, 'ws')? serverBaseUrl.replace(/^https/, 'wss'): serverBaseUrl.replace(/^http/, 'ws');
+          const wsBaseUrl = serverBaseUrl.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
           const wsUrl = `${wsBaseUrl}/ws/chat`;
 
           // Create a new WebSocket connection
@@ -1187,7 +1187,7 @@ Please return ONLY the HTML with no markdown formatting or code blocks. Just the
                 className="flex items-center text-[var(--foreground)] hover:text-[var(--accent-primary)] transition-colors"
               >
                 <FaArrowLeft className="mr-2" />
-                <span>{messages.slides?.backToWiki || 'Back to Wiki'}</span>
+                <span>{messages.slides?.backToWiki || 'Back to Context'}</span>
               </Link>
               <h1 className="text-xl font-bold text-[var(--accent-primary)]">
                 {messages.slides?.title || 'Slides'}: {repo}

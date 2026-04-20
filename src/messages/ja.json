@@ -1,7 +1,7 @@
 {
   "common": {
-    "appName": "DeepWiki-Open",
-    "tagline": "AI駆動のドキュメンテーション",
+    "appName": "Prelude",
+    "tagline": "",
     "generateWiki": "Wikiを生成",
     "processing": "処理中...",
     "error": "エラー",
@@ -18,13 +18,13 @@
     "preparingDownload": "ダウンロードの準備中です..."
   },
   "home": {
-    "welcome": "DeepWikiへようこそ",
-    "welcomeTagline": "コードリポジトリのためのAI駆動ドキュメンテーション",
+    "welcome": "Preludeへようこそ",
+    "welcomeTagline": "",
     "description": "GitHub、GitLab、またはBitbucketリポジトリから包括的なドキュメントを数クリックで生成します。",
     "quickStart": "クイックスタート",
     "enterRepoUrl": "以下のいずれかの形式でリポジトリURLを入力してください：",
     "advancedVisualization": "Mermaidダイアグラムによる高度な可視化",
-    "diagramDescription": "DeepWikiは、コード構造と関係を理解するのに役立つインタラクティブな図を自動的に生成します：",
+    "diagramDescription": "Preludeはインタラクティブな図を自動生成し、コードの構造と関係性を理解するのに役立ちます：",
     "flowDiagram": "フロー図",
     "sequenceDiagram": "シーケンス図"
   },
@@ -84,7 +84,7 @@
     "authorizationRequired": "Wiki生成には認証コードが必要です"
   },
   "footer": {
-    "copyright": "DeepWiki - コードリポジトリのためのAI駆動ドキュメンテーション"
+    "copyright": "Prelude"
   },
   "ask": {
     "placeholder": "このリポジトリについて質問する...",

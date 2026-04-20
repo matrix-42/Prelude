@@ -18,7 +18,7 @@ const WikiTypeSelector: React.FC<WikiTypeSelectorProps> = ({
   return (
     <div className="mb-4">
       <label className="block text-sm font-medium text-[var(--foreground)] mb-2">
-        {t.form?.wikiType || 'Wiki Type'}
+        {t.form?.wikiType || 'Detail Level'}
       </label>
       <div className="flex flex-col sm:flex-row gap-3">
         <button

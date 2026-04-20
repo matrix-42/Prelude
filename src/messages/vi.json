@@ -1,7 +1,7 @@
 {
   "common": {
-    "appName": "DeepWiki-Open",
-    "tagline": "Tài liệu hỗ trợ bởi AI",
+    "appName": "Prelude",
+    "tagline": "",
     "generateWiki": "Tạo Wiki",
     "processing": "Đang xử lý...",
     "error": "Lỗi",
@@ -18,13 +18,13 @@
     "preparingDownload": "Đang tải! Vui lòng chờ..."
   },
   "home": {
-    "welcome": "Chào mừng đến với DeepWiki-Open",
-    "welcomeTagline": "Tài liệu hỗ trợ bởi AI cho các repository của bạn",
+    "welcome": "Chào mừng đến với Prelude",
+    "welcomeTagline": "",
     "description": "Tạo tài liệu từ các repository GitHub, GitLab, hoặc Bitbucket chỉ với vài cú nhấp chuột.",
     "quickStart": "Bắt đầu nhanh",
     "enterRepoUrl": "Nhập URL repository",
     "advancedVisualization": "Tùy chỉnh sơ đồ trực quan với Mermaid",
-    "diagramDescription": "DeepWiki tự động tạo các sơ đồ tương tác giúp bạn hiểu cấu trúc source codes và mối quan hệ giữa chúng:",
+    "diagramDescription": "Prelude tự động tạo các sơ đồ tương tác giúp bạn hiểu cấu trúc và mối quan hệ của mã nguồn:",
     "flowDiagram": "Sơ đồ luồng",
     "sequenceDiagram": "Sơ đồ tuần tự"
   },
@@ -84,7 +84,7 @@
     "authorizationRequired": "Mã xác thực cần thiết để tạo Wiki"
   },
   "footer": {
-    "copyright": "DeepWiki - Tài liệu hỗ trợ bởi AI cho repository"
+    "copyright": "Prelude"
   },
   "ask": {
     "placeholder": "Đặt một câu hỏi về repository này...",

@@ -1,0 +1,437 @@
+"""
+File-based wiki storage.
+
+Layout:
+
+  ~/.prelude/wikicache/
+  └── {repo_type}__{owner}__{repo}__{language}/
+      ├── manifest.json          # wiki structure metadata + repo info + provider/model
+      └── pages/
+          ├── {page_id}.md       # one markdown file per page
+          └── ...
+
+Why this format:
+- Markdown files are human-readable: cat/grep/less work directly
+- Per-page atomic writes: a crash mid-page only affects one file
+- Resume detection: ls pages/ tells you what's done
+- Production lookup: serve files via HTTP with zero parsing
+- Diff-friendly: weekly regeneration produces clean per-page diffs
+"""
+
+import json
+import logging
+import os
+import re
+from datetime import datetime
+from typing import Dict, List, Optional, Any
+
+logger = logging.getLogger(__name__)
+
+
+def get_prelude_root() -> str:
+    return os.path.expanduser(os.path.join("~", ".prelude"))
+
+
+def get_storage_dir(owner: str, repo: str, repo_type: str, language: str) -> str:
+    """Return the directory path for a wiki's storage."""
+    root = get_prelude_root()
+    cache_root = os.path.join(root, "wikicache")
+    key = f"{repo_type}__{owner}__{repo}__{language}"
+    return os.path.join(cache_root, key)
+
+
+def get_manifest_path(owner: str, repo: str, repo_type: str, language: str) -> str:
+    return os.path.join(get_storage_dir(owner, repo, repo_type, language), "manifest.json")
+
+
+def get_pages_dir(owner: str, repo: str, repo_type: str, language: str) -> str:
+    return os.path.join(get_storage_dir(owner, repo, repo_type, language), "pages")
+
+
+def get_page_path(owner: str, repo: str, repo_type: str, language: str, page_id: str) -> str:
+    safe_id = _safe_filename(page_id)
+    return os.path.join(get_pages_dir(owner, repo, repo_type, language), f"{safe_id}.md")
+
+
+def _safe_filename(name: str) -> str:
+    """Sanitize a page id for use as a filename."""
+    return re.sub(r'[^a-zA-Z0-9._-]', '_', name).lower().strip('_')
+
+
+def ensure_storage_dir(owner: str, repo: str, repo_type: str, language: str) -> None:
+    """Create the storage directory and pages/ subdirectory if missing."""
+    pages_dir = get_pages_dir(owner, repo, repo_type, language)
+    os.makedirs(pages_dir, exist_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Per-round LLM output cache (Phase 4 rounds + Phase 6 facts/revised marker).
+#
+# Layout:
+#   <storage_dir>/rounds/<page_id>/round1_api.md
+#   <storage_dir>/rounds/<page_id>/round2_data.md
+#   <storage_dir>/rounds/<page_id>/round3_relations.md
+#   <storage_dir>/rounds/<page_id>/round4_compose.md
+#   <storage_dir>/rounds/<page_id>/round5_enhance.md
+#   <storage_dir>/rounds/<page_id>/facts.md
+#   <storage_dir>/rounds/<page_id>/revised.marker     (empty touch-file)
+#
+# Purpose: when a later round / phase fails (stub, CLI error, rate-limit), the
+# earlier successful rounds are not redone on resume. If you want a page
+# fully regenerated from scratch, `rm -rf <storage_dir>/rounds/<page_id>/`
+# alongside `pages/<page_id>.md`.
+# ---------------------------------------------------------------------------
+
+
+def get_rounds_dir(owner: str, repo: str, repo_type: str, language: str, page_id: str) -> str:
+    safe_id = _safe_filename(page_id)
+    return os.path.join(get_storage_dir(owner, repo, repo_type, language), "rounds", safe_id)
+
+
+def round_cache_path(
+    owner: str, repo: str, repo_type: str, language: str,
+    page_id: str, round_name: str,
+) -> str:
+    """round_name is a short slug e.g. 'round1_api', 'facts', 'revised.marker'."""
+    return os.path.join(get_rounds_dir(owner, repo, repo_type, language, page_id), round_name)
+
+
+def read_round_cache(
+    owner: str, repo: str, repo_type: str, language: str,
+    page_id: str, round_name: str, min_chars: int = 0,
+) -> Optional[str]:
+    """Read cached round output. Returns None if missing or below min_chars."""
+    path = round_cache_path(owner, repo, repo_type, language, page_id, round_name)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            text = f.read()
+        if len(text) < min_chars:
+            return None
+        return text
+    except Exception as e:
+        logger.warning(f"Failed to read round cache {path}: {e}")
+        return None
+
+
+def save_round_cache(
+    owner: str, repo: str, repo_type: str, language: str,
+    page_id: str, round_name: str, content: str,
+) -> None:
+    """Write a cache entry. Caller is responsible for size-gating before save."""
+    rounds_dir = get_rounds_dir(owner, repo, repo_type, language, page_id)
+    os.makedirs(rounds_dir, exist_ok=True)
+    path = os.path.join(rounds_dir, round_name)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(content)
+    logger.debug(f"Saved round cache: {path}")
+
+
+def has_revised_marker(
+    owner: str, repo: str, repo_type: str, language: str, page_id: str,
+) -> bool:
+    return os.path.exists(
+        round_cache_path(owner, repo, repo_type, language, page_id, "revised.marker")
+    )
+
+
+def touch_revised_marker(
+    owner: str, repo: str, repo_type: str, language: str, page_id: str,
+) -> None:
+    rounds_dir = get_rounds_dir(owner, repo, repo_type, language, page_id)
+    os.makedirs(rounds_dir, exist_ok=True)
+    path = os.path.join(rounds_dir, "revised.marker")
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write("")
+
+
+def save_manifest(
+    owner: str, repo: str, repo_type: str, language: str,
+    wiki_structure: Dict[str, Any],
+    repo_info: Optional[Dict[str, Any]] = None,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    git: Optional[Dict[str, Any]] = None,
+    guidance_used: Optional[str] = None,
+) -> None:
+    """Write the manifest.json with structure metadata only (no page content)."""
+    ensure_storage_dir(owner, repo, repo_type, language)
+    manifest_path = get_manifest_path(owner, repo, repo_type, language)
+
+    # Strip page content from the structure (it lives in .md files)
+    structure_copy = json.loads(json.dumps(wiki_structure))
+    for page in structure_copy.get("pages", []):
+        page.pop("content", None)
+
+    manifest = {
+        "wiki_structure": structure_copy,
+        "repo": repo_info or {
+            "owner": owner, "repo": repo, "type": repo_type,
+        },
+        "provider": provider,
+        "model": model,
+        "language": language,
+        "updated_at": datetime.utcnow().isoformat() + "Z",
+        "git": git,
+        "guidance_used": guidance_used,
+    }
+    with open(manifest_path, 'w', encoding='utf-8') as f:
+        json.dump(manifest, f, indent=2)
+    logger.debug(f"Saved manifest: {manifest_path}")
+
+
+def save_page(
+    owner: str, repo: str, repo_type: str, language: str,
+    page_id: str, content: str,
+) -> None:
+    """Write a single page's markdown content to disk."""
+    ensure_storage_dir(owner, repo, repo_type, language)
+    page_path = get_page_path(owner, repo, repo_type, language, page_id)
+    with open(page_path, 'w', encoding='utf-8') as f:
+        f.write(content)
+    logger.debug(f"Saved page: {page_path}")
+
+
+def read_manifest(owner: str, repo: str, repo_type: str, language: str) -> Optional[Dict[str, Any]]:
+    """Read the manifest.json. Returns None if not found."""
+    manifest_path = get_manifest_path(owner, repo, repo_type, language)
+    if not os.path.exists(manifest_path):
+        return None
+    try:
+        with open(manifest_path, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except Exception as e:
+        logger.error(f"Failed to read manifest {manifest_path}: {e}")
+        return None
+
+
+def read_page(owner: str, repo: str, repo_type: str, language: str, page_id: str) -> Optional[str]:
+    """Read a single page's markdown content. Returns None if not found."""
+    page_path = get_page_path(owner, repo, repo_type, language, page_id)
+    if not os.path.exists(page_path):
+        return None
+    try:
+        with open(page_path, 'r', encoding='utf-8') as f:
+            return f.read()
+    except Exception as e:
+        logger.error(f"Failed to read page {page_path}: {e}")
+        return None
+
+
+def list_completed_page_ids(owner: str, repo: str, repo_type: str, language: str) -> List[str]:
+    """Return the list of page_ids that have a .md file on disk."""
+    pages_dir = get_pages_dir(owner, repo, repo_type, language)
+    if not os.path.isdir(pages_dir):
+        return []
+    return [os.path.splitext(f)[0] for f in os.listdir(pages_dir) if f.endswith('.md')]
+
+
+def read_full_wiki(owner: str, repo: str, repo_type: str, language: str) -> Optional[Dict[str, Any]]:
+    """
+    Assemble the full wiki (manifest + all page content) into the legacy
+    WikiCacheData shape, for backward compat with existing API consumers.
+    """
+    manifest = read_manifest(owner, repo, repo_type, language)
+    if not manifest:
+        return None
+
+    structure = manifest["wiki_structure"]
+    generated_pages: Dict[str, Dict[str, Any]] = {}
+
+    for page in structure.get("pages", []):
+        page_id = page["id"]
+        content = read_page(owner, repo, repo_type, language, page_id)
+        if content:
+            # Re-attach content to the structure copy
+            page["content"] = content
+            generated_pages[page_id] = {
+                "id": page_id,
+                "title": page.get("title", ""),
+                "content": content,
+                "filePaths": page.get("filePaths", []),
+                "importance": page.get("importance", "medium"),
+                "relatedPages": page.get("relatedPages", []),
+            }
+
+    return {
+        "wiki_structure": structure,
+        "generated_pages": generated_pages,
+        "repo": manifest.get("repo"),
+        "provider": manifest.get("provider"),
+        "model": manifest.get("model"),
+        "git": manifest.get("git"),
+        "guidance_used": manifest.get("guidance_used"),
+    }
+
+
+def delete_wiki(owner: str, repo: str, repo_type: str, language: str) -> bool:
+    """Delete the entire wiki storage directory."""
+    import shutil
+    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    if not os.path.exists(storage_dir):
+        return False
+    try:
+        shutil.rmtree(storage_dir)
+        logger.info(f"Deleted wiki storage: {storage_dir}")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to delete {storage_dir}: {e}")
+        return False
+
+
+ARCHIVE_KEEP = 10
+
+
+def archive_wiki(owner: str, repo: str, repo_type: str, language: str) -> Optional[str]:
+    """Move the current wiki dir aside as an archive; return the archive path.
+
+    The archive name is `<key>.archive-<YYYYMMDD-HHmmss>` next to the original.
+    Also prunes older archives, keeping at most ARCHIVE_KEEP most recent.
+
+    Returns the new archive path, or None if there was nothing to archive.
+    """
+    import shutil
+    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    if not os.path.isdir(storage_dir):
+        return None
+
+    parent = os.path.dirname(storage_dir)
+    base = os.path.basename(storage_dir)
+    ts = datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+    archive_path = os.path.join(parent, f"{base}.archive-{ts}")
+    try:
+        os.rename(storage_dir, archive_path)
+        logger.info(f"Archived wiki {storage_dir} -> {archive_path}")
+    except Exception as e:
+        logger.error(f"Failed to archive {storage_dir}: {e}")
+        return None
+
+    # Prune older archives, keep most recent ARCHIVE_KEEP
+    try:
+        archive_prefix = f"{base}.archive-"
+        archives = [
+            (d, os.path.join(parent, d))
+            for d in os.listdir(parent)
+            if d.startswith(archive_prefix)
+        ]
+        archives.sort(reverse=True)  # newest (largest timestamp) first
+        for _, p in archives[ARCHIVE_KEEP:]:
+            try:
+                shutil.rmtree(p)
+                logger.info(f"Pruned old archive: {p}")
+            except Exception as e:
+                logger.warning(f"Could not prune {p}: {e}")
+    except Exception as e:
+        logger.warning(f"Archive pruning failed: {e}")
+
+    return archive_path
+
+
+def search_pages(
+    owner: str, repo: str, repo_type: str, language: str,
+    query: str, max_results: int = 20,
+) -> List[Dict[str, Any]]:
+    """Simple grep search across all page .md files. Returns matching pages with snippets."""
+    pages_dir = get_pages_dir(owner, repo, repo_type, language)
+    if not os.path.isdir(pages_dir):
+        return []
+
+    manifest = read_manifest(owner, repo, repo_type, language) or {}
+    structure_pages = {p["id"]: p for p in manifest.get("wiki_structure", {}).get("pages", [])}
+
+    query_lower = query.lower()
+    results = []
+
+    for fname in os.listdir(pages_dir):
+        if not fname.endswith('.md'):
+            continue
+        page_id = os.path.splitext(fname)[0]
+        try:
+            with open(os.path.join(pages_dir, fname), 'r', encoding='utf-8') as f:
+                content = f.read()
+            content_lower = content.lower()
+            count = content_lower.count(query_lower)
+            if count == 0:
+                continue
+            # Find the first occurrence and grab a snippet
+            idx = content_lower.find(query_lower)
+            start = max(0, idx - 80)
+            end = min(len(content), idx + len(query) + 80)
+            snippet = content[start:end].replace('\n', ' ')
+            page_info = structure_pages.get(page_id, {})
+            results.append({
+                "page_id": page_id,
+                "title": page_info.get("title", page_id),
+                "match_count": count,
+                "snippet": f"...{snippet}...",
+            })
+        except Exception as e:
+            logger.warning(f"Failed to search {fname}: {e}")
+
+    results.sort(key=lambda r: r["match_count"], reverse=True)
+    return results[:max_results]
+
+
+def list_all_wikis() -> List[Dict[str, str]]:
+    """List all wiki storage directories on disk."""
+    cache_root = os.path.join(get_prelude_root(), "wikicache")
+    if not os.path.isdir(cache_root):
+        return []
+    wikis = []
+    for entry in os.listdir(cache_root):
+        full = os.path.join(cache_root, entry)
+        if os.path.isdir(full) and os.path.exists(os.path.join(full, "manifest.json")):
+            # Parse the directory name: {repo_type}__{owner}__{repo}__{language}
+            parts = entry.split("__")
+            if len(parts) >= 4:
+                wikis.append({
+                    "key": entry,
+                    "repo_type": parts[0],
+                    "owner": parts[1],
+                    "repo": parts[2],
+                    "language": parts[3],
+                })
+    return wikis
+
+
+def migrate_legacy_json(
+    legacy_path: str,
+    owner: str,
+    repo: str,
+    repo_type: str,
+    language: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Migrate an old-format JSON cache file to the new directory layout.
+    Caller provides the identity (owner/repo/type/language) since filenames
+    can't be unambiguously parsed when the repo name contains underscores.
+    Returns the parsed legacy data if migration succeeded, else None.
+    """
+    if not os.path.exists(legacy_path):
+        return None
+    try:
+        with open(legacy_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception as e:
+        logger.error(f"Failed to read legacy cache {legacy_path}: {e}")
+        return None
+
+    structure = data.get("wiki_structure", {})
+    generated = data.get("generated_pages", {})
+
+    save_manifest(
+        owner, repo, repo_type, language,
+        wiki_structure=structure,
+        repo_info=data.get("repo"),
+        provider=data.get("provider"),
+        model=data.get("model"),
+    )
+
+    for page_id, page_data in generated.items():
+        content = page_data.get("content", "") if isinstance(page_data, dict) else ""
+        if content:
+            save_page(owner, repo, repo_type, language, page_id, content)
+
+    logger.info(f"Migrated {len(generated)} pages from {os.path.basename(legacy_path)}")
+    return data

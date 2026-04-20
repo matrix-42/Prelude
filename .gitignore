@@ -67,3 +67,12 @@ next-env.d.ts
 
 # ignore adding self-signed certs
 certs/
+
+# Claude Code local settings: contains per-machine permissions and sometimes
+# API tokens for tool invocations — never commit.
+.claude/settings.local.json
+
+# Project-specific scratch: local test runs, design notes, validation reports.
+# Not useful to public consumers; kept local.
+docs/
+

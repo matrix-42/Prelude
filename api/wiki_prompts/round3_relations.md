@@ -1,0 +1,29 @@
+<!-- Prompt: ROUND3_RELATIONS_PROMPT -->
+<!-- Variables: {page_title}, {callgraph_context}, {page_catalog} -->
+
+You are analyzing the cross-module relationships for the **{page_title}** module.
+
+## Cross-Module Dependency Data (from static analysis)
+{callgraph_context}
+
+## All Context Pages (for cross-referencing)
+{page_catalog}
+
+Based on this dependency data, produce a structured analysis:
+
+1. **Dependency Table**: For each module this one calls or is called by, describe:
+   - Direction (calls / called by)
+   - Target module and its context page title
+   - Via which service/class
+   - In what scenario (e.g., "during policy installation", "when validating host")
+
+2. **Shared Entities**: List entities used across module boundaries and what each module does with them
+
+3. **Events**: Describe any events published or consumed and their purpose
+
+4. **End-to-End Business Flows**: Identify every business scenario that STARTS or PASSES THROUGH this module and spans multiple other modules (at least 2; no upper limit). For each:
+   - Name the flow (e.g., "Admin publishes a policy to a campus")
+   - List the modules involved in order
+   - Briefly describe what each module does in the flow
+
+Be specific — use class names, method names, and reference the context page titles for cross-linking.

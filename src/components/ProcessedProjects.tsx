@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
 import { FaTimes, FaTh, FaList } from 'react-icons/fa';
+import GitBanner, { GitInfo } from './GitBanner';
 
 // Interface should match the structure from the API
 interface ProcessedProject {
@@ -13,6 +14,9 @@ interface ProcessedProject {
   repo_type: string;
   submittedAt: number;
   language: string;
+  title?: string;
+  description?: string;
+  git?: GitInfo | null;
 }
 
 interface ProcessedProjectsProps {
@@ -36,7 +40,7 @@ export default function ProcessedProjects({
 
   // Default messages fallback
   const defaultMessages = {
-    title: 'Processed Wiki Projects',
+    title: 'Generated Contexts',
     searchPlaceholder: 'Search projects by name, owner, or repository...',
     noProjects: 'No projects found in the server cache. The cache might be empty or the server encountered an issue.',
     noSearchResults: 'No projects match your search criteria.',
@@ -209,7 +213,7 @@ export default function ProcessedProjects({
                   className="block"
                 >
                   <h3 className="text-lg font-semibold text-[var(--link-color)] hover:underline mb-2 line-clamp-2">
-                    {project.name}
+                    {project.title || project.name}
                   </h3>
                   <div className="flex flex-wrap gap-2 mb-3">
                     <span className="px-2 py-1 text-xs bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] rounded-full border border-[var(--accent-primary)]/20">
@@ -219,6 +223,7 @@ export default function ProcessedProjects({
                       {project.language}
                     </span>
                   </div>
+                  {project.git && <GitBanner git={project.git} variant="compact" className="mb-2" />}
                   <p className="text-xs text-[var(--muted)]">
                     {t('processedOn')} {new Date(project.submittedAt).toLocaleDateString()}
                   </p>

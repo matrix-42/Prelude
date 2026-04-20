@@ -4,8 +4,8 @@ import { ThemeProvider } from "next-themes";
 import { LanguageProvider } from "@/contexts/LanguageContext";
 
 export const metadata: Metadata = {
-  title: "Deepwiki Open Source | Sheing Ng",
-  description: "Created by Sheing Ng",
+  title: "Prelude",
+  description: "Turn a large codebase into a wiki your AI can trust.",
 };
 
 export default function RootLayout({

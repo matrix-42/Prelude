@@ -2,7 +2,6 @@
 
 import React, { useState } from 'react';
 import { useLanguage } from '@/contexts/LanguageContext';
-import UserSelector from './UserSelector';
 import TokenInput from './TokenInput';
 
 interface ConfigurationModalProps {
@@ -21,16 +20,6 @@ interface ConfigurationModalProps {
   isComprehensiveView: boolean;
   setIsComprehensiveView: (value: boolean) => void;
 
-  // Model selection
-  provider: string;
-  setProvider: (value: string) => void;
-  model: string;
-  setModel: (value: string) => void;
-  isCustomModel: boolean;
-  setIsCustomModel: (value: boolean) => void;
-  customModel: string;
-  setCustomModel: (value: string) => void;
-
   // Platform selection
   selectedPlatform: 'github' | 'gitlab' | 'bitbucket';
   setSelectedPlatform: (value: 'github' | 'gitlab' | 'bitbucket') => void;
@@ -48,6 +37,10 @@ interface ConfigurationModalProps {
   setIncludedDirs: (value: string) => void;
   includedFiles: string;
   setIncludedFiles: (value: string) => void;
+
+  // Repository-specific guidance (appended to every LLM prompt)
+  guidance: string;
+  setGuidance: (value: string) => void;
 
   // Form submission
   onSubmit: () => void;
@@ -69,14 +62,6 @@ export default function ConfigurationModal({
   supportedLanguages,
   isComprehensiveView,
   setIsComprehensiveView,
-  provider,
-  setProvider,
-  model,
-  setModel,
-  isCustomModel,
-  setIsCustomModel,
-  customModel,
-  setCustomModel,
   selectedPlatform,
   setSelectedPlatform,
   accessToken,
@@ -89,6 +74,8 @@ export default function ConfigurationModal({
   setIncludedDirs,
   includedFiles,
   setIncludedFiles,
+  guidance,
+  setGuidance,
   onSubmit,
   isSubmitting,
   authRequired,
@@ -110,7 +97,7 @@ export default function ConfigurationModal({
           {/* Modal header with close button */}
           <div className="flex items-center justify-between px-6 py-4 border-b border-[var(--border-color)]">
             <h3 className="text-lg font-medium text-[var(--accent-primary)]">
-              <span className="text-[var(--accent-primary)]">{t.form?.configureWiki || 'Configure Wiki'}</span>
+              <span className="text-[var(--accent-primary)]">{t.form?.configureWiki || 'Configure Context'}</span>
             </h3>
             <button
               type="button"
@@ -138,7 +125,7 @@ export default function ConfigurationModal({
             {/* Language selection */}
             <div className="mb-4">
               <label htmlFor="language-select" className="block text-sm font-medium text-[var(--foreground)] mb-2">
-                {t.form?.wikiLanguage || 'Wiki Language'}
+                {t.form?.wikiLanguage || 'Output Language'}
               </label>
               <select
                 id="language-select"
@@ -155,7 +142,7 @@ export default function ConfigurationModal({
             {/* Wiki Type Selector - more compact version */}
             <div className="mb-4">
               <label className="block text-sm font-medium text-[var(--foreground)] mb-2">
-                {t.form?.wikiType || 'Wiki Type'}
+                {t.form?.wikiType || 'Detail Level'}
               </label>
               <div className="flex gap-3">
                 <button
@@ -208,27 +195,78 @@ export default function ConfigurationModal({
               </div>
             </div>
 
-            {/* Model Selector */}
+            {/* File filter inputs */}
+            <div className="mb-4 space-y-3">
+              <div>
+                <label htmlFor="cfg-excludedDirs" className="block text-sm font-medium text-[var(--foreground)] mb-1">
+                  Excluded directories
+                </label>
+                <textarea
+                  id="cfg-excludedDirs"
+                  value={excludedDirs}
+                  onChange={(e) => setExcludedDirs(e.target.value)}
+                  rows={2}
+                  placeholder="One path per line"
+                  className="input-japanese block w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)]"
+                />
+              </div>
+              <div>
+                <label htmlFor="cfg-excludedFiles" className="block text-sm font-medium text-[var(--foreground)] mb-1">
+                  Excluded files
+                </label>
+                <textarea
+                  id="cfg-excludedFiles"
+                  value={excludedFiles}
+                  onChange={(e) => setExcludedFiles(e.target.value)}
+                  rows={2}
+                  placeholder="One path per line"
+                  className="input-japanese block w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)]"
+                />
+              </div>
+              <div>
+                <label htmlFor="cfg-includedDirs" className="block text-sm font-medium text-[var(--foreground)] mb-1">
+                  Included directories
+                </label>
+                <textarea
+                  id="cfg-includedDirs"
+                  value={includedDirs}
+                  onChange={(e) => setIncludedDirs(e.target.value)}
+                  rows={2}
+                  placeholder="One path per line"
+                  className="input-japanese block w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)]"
+                />
+              </div>
+              <div>
+                <label htmlFor="cfg-includedFiles" className="block text-sm font-medium text-[var(--foreground)] mb-1">
+                  Included files
+                </label>
+                <textarea
+                  id="cfg-includedFiles"
+                  value={includedFiles}
+                  onChange={(e) => setIncludedFiles(e.target.value)}
+                  rows={2}
+                  placeholder="One path per line"
+                  className="input-japanese block w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)]"
+                />
+              </div>
+            </div>
+
+            {/* Repository guidance — appended to every LLM prompt */}
             <div className="mb-4">
-              <UserSelector
-                provider={provider}
-                setProvider={setProvider}
-                model={model}
-                setModel={setModel}
-                isCustomModel={isCustomModel}
-                setIsCustomModel={setIsCustomModel}
-                customModel={customModel}
-                setCustomModel={setCustomModel}
-                showFileFilters={true}
-                excludedDirs={excludedDirs}
-                setExcludedDirs={setExcludedDirs}
-                excludedFiles={excludedFiles}
-                setExcludedFiles={setExcludedFiles}
-                includedDirs={includedDirs}
-                setIncludedDirs={setIncludedDirs}
-                includedFiles={includedFiles}
-                setIncludedFiles={setIncludedFiles}
+              <label htmlFor="cfg-guidance" className="block text-sm font-medium text-[var(--foreground)] mb-1">
+                Repository Guidance <span className="text-[var(--muted)] font-normal">(optional)</span>
+              </label>
+              <textarea
+                id="cfg-guidance"
+                value={guidance}
+                onChange={(e) => setGuidance(e.target.value)}
+                rows={6}
+                placeholder="Structural hints, architectural facts, banned vocabulary — appended to every LLM prompt. Usually committed to <repo>/.prelude/guidance.md; anything you type here overrides the file for this run."
+                className="input-japanese block w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
               />
+              <p className="mt-1 text-xs text-[var(--muted)]">
+                Leave empty to fall back to the repository's <code>.prelude/guidance.md</code> file (if present).
+              </p>
             </div>
 
             {/* Access token section using TokenInput component */}
@@ -288,7 +326,7 @@ export default function ConfigurationModal({
               disabled={isSubmitting}
               className="px-4 py-2 text-sm font-medium rounded-md border border-transparent bg-[var(--accent-primary)]/90 text-white hover:bg-[var(--accent-primary)] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              {isSubmitting ? (t.common?.processing || 'Processing...') : (t.common?.generateWiki || 'Generate Wiki')}
+              {isSubmitting ? (t.common?.processing || 'Processing...') : (t.common?.generateWiki || 'Generate Context')}
             </button>
           </div>
         </div>

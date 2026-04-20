@@ -1,7 +1,7 @@
 {
   "common": {
-    "appName": "DeepWiki-Open",
-    "tagline": "Documentación impulsada por IA",
+    "appName": "Prelude",
+    "tagline": "",
     "generateWiki": "Generar Wiki",
     "processing": "Procesando...",
     "error": "Error",
@@ -18,13 +18,13 @@
     "preparingDownload": "Por favor espere mientras preparamos su descarga..."
   },
   "home": {
-    "welcome": "Bienvenido a DeepWiki",
-    "welcomeTagline": "Documentación impulsada por IA para repositorios de código",
+    "welcome": "Bienvenido a Prelude",
+    "welcomeTagline": "",
     "description": "Genera documentación completa de repositorios GitHub, GitLab o Bitbucket con solo unos clics.",
     "quickStart": "Inicio Rápido",
     "enterRepoUrl": "Ingresa una URL de repositorio en uno de estos formatos:",
     "advancedVisualization": "Visualización Avanzada con Diagramas Mermaid",
-    "diagramDescription": "DeepWiki genera automáticamente diagramas interactivos para ayudarte a entender la estructura y relaciones del código:",
+    "diagramDescription": "Prelude genera automáticamente diagramas interactivos para ayudarte a entender la estructura y las relaciones del código:",
     "flowDiagram": "Diagrama de Flujo",
     "sequenceDiagram": "Diagrama de Secuencia"
   },
@@ -84,7 +84,7 @@
     "authorizationRequired": "Generar Wiki requiere código de autorización"
   },
   "footer": {
-    "copyright": "DeepWiki - Documentación impulsada por IA para repositorios de código"
+    "copyright": "Prelude"
   },
   "ask": {
     "placeholder": "Haz una pregunta sobre este repositorio...",

@@ -1,8 +1,8 @@
 {
   "common": {
-    "appName": "DeepWiki-Open",
-    "tagline": "AI-powered documentation",
-    "generateWiki": "Generate Wiki",
+    "appName": "Prelude",
+    "tagline": "",
+    "generateWiki": "Generate Context",
     "processing": "Processing...",
     "error": "Error",
     "submit": "Submit",
@@ -11,36 +11,36 @@
     "loading": "Loading..."
   },
   "loading": {
-    "initializing": "Initializing wiki generation...",
+    "initializing": "Initializing context generation...",
     "fetchingStructure": "Fetching repository structure...",
-    "determiningStructure": "Determining wiki structure...",
+    "determiningStructure": "Determining context structure...",
     "clearingCache": "Clearing server cache...",
     "preparingDownload": "Please wait while we prepare your download..."
   },
   "home": {
-    "welcome": "Welcome to DeepWiki-Open",
-    "welcomeTagline": "AI-powered documentation for your code repositories",
+    "welcome": "Welcome to Prelude",
+    "welcomeTagline": "",
     "description": "Generate comprehensive documentation from GitHub, GitLab, or Bitbucket repositories with just a few clicks.",
     "quickStart": "Quick Start",
     "enterRepoUrl": "Enter a repository URL in one of these formats:",
     "advancedVisualization": "Advanced Visualization with Mermaid Diagrams",
-    "diagramDescription": "DeepWiki automatically generates interactive diagrams to help you understand code structure and relationships:",
+    "diagramDescription": "Prelude automatically generates interactive diagrams to help you understand code structure and relationships:",
     "flowDiagram": "Flow Diagram",
     "sequenceDiagram": "Sequence Diagram"
   },
   "form": {
     "repository": "Repository",
-    "configureWiki": "Configure Wiki",
+    "configureWiki": "Configure Context",
     "repoPlaceholder": "owner/repo or GitHub/GitLab/Bitbucket URL",
-    "wikiLanguage": "Wiki Language",
+    "wikiLanguage": "Output Language",
     "modelOptions": "Model Options",
     "modelProvider": "Model Provider",
     "modelSelection": "Model Selection",
-    "wikiType": "Wiki Type",
+    "wikiType": "Detail Level",
     "comprehensive": "Comprehensive",
     "concise": "Concise",
-    "comprehensiveDescription": "Detailed wiki with structured sections and more pages",
-    "conciseDescription": "Simplified wiki with fewer pages and essential information",
+    "comprehensiveDescription": "Detailed context with structured sections and more pages",
+    "conciseDescription": "Simplified context with fewer pages and essential information",
     "providerGoogle": "Google",
     "providerOpenAI": "OpenAI",
     "providerOpenRouter": "OpenRouter",
@@ -90,10 +90,10 @@
     "excludeModeDescription": "Specify paths to exclude from processing (default behavior)",
     "includeModeDescription": "Specify only the paths to include, ignoring all others",
     "authorizationCode": "Authorization Code",
-    "authorizationRequired": "Authentication is required to generate the wiki."
+    "authorizationRequired": "Authentication is required to generate the context."
   },
   "footer": {
-    "copyright": "DeepWiki - AI-powered documentation for code repositories"
+    "copyright": "Prelude"
   },
   "ask": {
     "placeholder": "Ask a question about this repository...",
@@ -106,7 +106,7 @@
     "viewConclusion": "View Conclusion"
   },
   "repoPage": {
-    "refreshWiki": "Refresh Wiki",
+    "refreshWiki": "Regenerate Context",
     "confirmRefresh": "Confirm Refresh",
     "cancel": "Cancel",
     "home": "Home",
@@ -114,7 +114,7 @@
     "errorMessageDefault": "Please check that your repository exists and is public. Valid formats are \"owner/repo\", \"https://github.com/owner/repo\", \"https://gitlab.com/owner/repo\", \"https://bitbucket.org/owner/repo\", or local folder paths like \"C:\\\\path\\\\to\\\\folder\" or \"/path/to/folder\".",
     "embeddingErrorDefault": "This error is related to the document embedding system used for analyzing your repository. Please verify your embedding model configuration, API keys, and try again. If the issue persists, consider switching to a different embedding provider in the model settings.",
     "backToHome": "Back to Home",
-    "exportWiki": "Export Wiki",
+    "exportWiki": "Export Context",
     "exportAsMarkdown": "Export as Markdown",
     "exportAsJson": "Export as JSON",
     "pages": "Pages",
@@ -124,10 +124,10 @@
     "askAboutRepo": "Ask questions about this repository"
   },
   "nav": {
-    "wikiProjects": "Wiki Projects"
+    "wikiProjects": "Contexts"
   },
   "projects": {
-    "title": "Processed Wiki Projects",
+    "title": "Generated Contexts",
     "searchPlaceholder": "Search projects by name, owner, or repository...",
     "noProjects": "No projects found in the server cache. The cache might be empty or the server encountered an issue.",
     "noSearchResults": "No projects match your search criteria.",

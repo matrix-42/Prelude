@@ -63,6 +63,30 @@ const nextConfig: NextConfig = {
         source: '/api/lang/config',
         destination: `${TARGET_SERVER_BASE_URL}/lang/config`,
       },
+      {
+        source: '/api/wiki/generate',
+        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/generate`,
+      },
+      {
+        source: '/api/wiki/status/:job_id',
+        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/status/:job_id`,
+      },
+      {
+        source: '/api/wiki/jobs/:job_id',
+        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/jobs/:job_id`,
+      },
+      {
+        source: '/api/wiki/guidance',
+        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/guidance`,
+      },
+      {
+        source: '/api/wiki/guidance/regenerate',
+        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/guidance/regenerate`,
+      },
+      {
+        source: '/api/wiki/projects',
+        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/projects`,
+      },
     ];
   },
 };

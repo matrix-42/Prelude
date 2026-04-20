@@ -1,7 +1,7 @@
 {
   "common": {
-    "appName": "DeepWiki-Open",
-    "tagline": "Документация с поддержкой ИИ",
+    "appName": "Prelude",
+    "tagline": "",
     "generateWiki": "Создать Wiki",
     "processing": "Обработка...",
     "error": "Ошибка",
@@ -18,13 +18,13 @@
     "preparingDownload": "Пожалуйста, подождите, идет подготовка загрузки..."
   },
   "home": {
-    "welcome": "Добро пожаловать в DeepWiki-Open",
-    "welcomeTagline": "Документация с поддержкой ИИ для ваших репозиториев кода",
+    "welcome": "Добро пожаловать в Prelude",
+    "welcomeTagline": "",
     "description": "Создавайте подробную документацию из репозиториев GitHub, GitLab или Bitbucket всего за несколько кликов.",
     "quickStart": "Быстрый старт",
     "enterRepoUrl": "Введите URL репозитория в одном из следующих форматов:",
     "advancedVisualization": "Продвинутая визуализация с диаграммами Mermaid",
-    "diagramDescription": "DeepWiki автоматически генерирует интерактивные диаграммы, чтобы помочь вам понять структуру и связи в коде:",
+    "diagramDescription": "Prelude автоматически создаёт интерактивные диаграммы, которые помогают понять структуру кода и связи между его элементами:",
     "flowDiagram": "Диаграмма потока",
     "sequenceDiagram": "Диаграмма последовательности"
   },
@@ -93,7 +93,7 @@
     "authorizationRequired": "Для генерации Wiki требуется авторизация."
   },
   "footer": {
-    "copyright": "DeepWiki — документация с поддержкой ИИ для репозиториев кода"
+    "copyright": "Prelude"
   },
   "ask": {
     "placeholder": "Задайте вопрос об этом репозитории...",

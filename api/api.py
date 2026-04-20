@@ -7,7 +7,6 @@ from typing import List, Optional, Dict, Any, Literal
 import json
 from datetime import datetime
 from pydantic import BaseModel, Field
-import google.generativeai as genai
 import asyncio
 
 # Configure logging
@@ -32,9 +31,9 @@ app.add_middleware(
     allow_headers=["*"],  # Allows all headers
 )
 
-# Helper function to get adalflow root path
-def get_adalflow_default_root_path():
-    return os.path.expanduser(os.path.join("~", ".adalflow"))
+# Helper function to get the prelude cache root path
+def get_prelude_default_root_path():
+    return os.path.expanduser(os.path.join("~", ".prelude"))
 
 # --- Pydantic Models ---
 class WikiPage(BaseModel):
@@ -56,6 +55,9 @@ class ProcessedProjectEntry(BaseModel):
     repo_type: str # Renamed from type to repo_type for clarity with existing models
     submittedAt: int # Timestamp
     language: str # Extracted from filename
+    title: Optional[str] = None  # wiki_structure.title from manifest
+    description: Optional[str] = None  # wiki_structure.description
+    git: Optional[Dict[str, Any]] = None  # Git metadata captured at generation time
 
 class RepoInfo(BaseModel):
     owner: str
@@ -97,6 +99,8 @@ class WikiCacheData(BaseModel):
     repo: Optional[RepoInfo] = None
     provider: Optional[str] = None
     model: Optional[str] = None
+    git: Optional[Dict[str, Any]] = None  # Git metadata captured at generation time
+    guidance_used: Optional[str] = None  # Frozen snapshot of guidance used at generation
 
 class WikiCacheRequest(BaseModel):
     """
@@ -116,30 +120,6 @@ class WikiExportRequest(BaseModel):
     repo_url: str = Field(..., description="URL of the repository")
     pages: List[WikiPage] = Field(..., description="List of wiki pages to export")
     format: Literal["markdown", "json"] = Field(..., description="Export format (markdown or json)")
-
-# --- Model Configuration Models ---
-class Model(BaseModel):
-    """
-    Model for LLM model configuration
-    """
-    id: str = Field(..., description="Model identifier")
-    name: str = Field(..., description="Display name for the model")
-
-class Provider(BaseModel):
-    """
-    Model for LLM provider configuration
-    """
-    id: str = Field(..., description="Provider identifier")
-    name: str = Field(..., description="Display name for the provider")
-    models: List[Model] = Field(..., description="List of available models for this provider")
-    supportsCustomModel: Optional[bool] = Field(False, description="Whether this provider supports custom models")
-
-class ModelConfig(BaseModel):
-    """
-    Model for the entire model configuration
-    """
-    providers: List[Provider] = Field(..., description="List of available model providers")
-    defaultProvider: str = Field(..., description="ID of the default provider")
 
 class AuthorizationConfig(BaseModel):
     code: str = Field(..., description="Authorization code")
@@ -164,65 +144,6 @@ async def validate_auth_code(request: AuthorizationConfig):
     """
     return {"success": WIKI_AUTH_CODE == request.code}
 
-@app.get("/models/config", response_model=ModelConfig)
-async def get_model_config():
-    """
-    Get available model providers and their models.
-
-    This endpoint returns the configuration of available model providers and their
-    respective models that can be used throughout the application.
-
-    Returns:
-        ModelConfig: A configuration object containing providers and their models
-    """
-    try:
-        logger.info("Fetching model configurations")
-
-        # Create providers from the config file
-        providers = []
-        default_provider = configs.get("default_provider", "google")
-
-        # Add provider configuration based on config.py
-        for provider_id, provider_config in configs["providers"].items():
-            models = []
-            # Add models from config
-            for model_id in provider_config["models"].keys():
-                # Get a more user-friendly display name if possible
-                models.append(Model(id=model_id, name=model_id))
-
-            # Add provider with its models
-            providers.append(
-                Provider(
-                    id=provider_id,
-                    name=f"{provider_id.capitalize()}",
-                    supportsCustomModel=provider_config.get("supportsCustomModel", False),
-                    models=models
-                )
-            )
-
-        # Create and return the full configuration
-        config = ModelConfig(
-            providers=providers,
-            defaultProvider=default_provider
-        )
-        return config
-
-    except Exception as e:
-        logger.error(f"Error creating model configuration: {str(e)}")
-        # Return some default configuration in case of error
-        return ModelConfig(
-            providers=[
-                Provider(
-                    id="google",
-                    name="Google",
-                    supportsCustomModel=True,
-                    models=[
-                        Model(id="gemini-2.5-flash", name="Gemini 2.5 Flash")
-                    ]
-                )
-            ],
-            defaultProvider="google"
-        )
 
 @app.post("/export/wiki")
 async def export_wiki(request: WikiExportRequest):
@@ -390,70 +311,288 @@ def generate_json_export(repo_url: str, pages: List[WikiPage]) -> str:
     # Convert to JSON string with pretty formatting
     return json.dumps(export_data, indent=2)
 
-# Import the simplified chat implementation
-from api.simple_chat import chat_completions_stream
-from api.websocket_wiki import handle_websocket_chat
+# --- Backend-driven wiki generation endpoints ---
+from api.wiki_generator import (
+    WikiGenerateRequest, start_generation, get_job_status, cancel_job
+)
 
-# Add the chat_completions_stream endpoint to the main app
-app.add_api_route("/chat/completions/stream", chat_completions_stream, methods=["POST"])
+@app.post("/api/wiki/generate")
+async def wiki_generate(request: WikiGenerateRequest):
+    """Start a wiki generation job. Returns job_id immediately."""
+    job_id = await start_generation(request)
+    return {"job_id": job_id, "status": "pending"}
 
-# Add the WebSocket endpoint
-app.add_websocket_route("/ws/chat", handle_websocket_chat)
+@app.get("/api/wiki/status/{job_id}")
+async def wiki_status(job_id: str):
+    """Poll the status of a wiki generation job."""
+    job = get_job_status(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {
+        "job_id": job.job_id,
+        "status": job.status.value,
+        "progress_pct": job.progress_pct,
+        "pages_total": job.pages_total,
+        "pages_completed": job.pages_completed,
+        "current_step": job.current_step,
+        "error": job.error,
+        "wiki_structure": job.wiki_structure,
+        "completed_pages": {
+            pid: {
+                "id": pid,
+                "title": ps.title,
+                "content": ps.content or "",
+                "filePaths": next((p.get("filePaths", []) for p in (job.wiki_structure or {}).get("pages", []) if p["id"] == pid), []),
+                "importance": next((p.get("importance", "medium") for p in (job.wiki_structure or {}).get("pages", []) if p["id"] == pid), "medium"),
+                "relatedPages": next((p.get("relatedPages", []) for p in (job.wiki_structure or {}).get("pages", []) if p["id"] == pid), []),
+            }
+            for pid, ps in job.pages.items()
+            if ps.status == "completed" and ps.content
+        },
+    }
+
+@app.delete("/api/wiki/jobs/{job_id}")
+async def wiki_cancel(job_id: str):
+    """Cancel a running wiki generation job."""
+    success = await cancel_job(job_id)
+    if not success:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {"status": "cancelled"}
+
+
+# --- Repo-specific guidance (for wiki generation) ---
+
+from pydantic import BaseModel as _GBaseModel
+from api.wiki_guidance import (
+    read_guidance_file, write_guidance_file, guidance_file_path, MAX_GUIDANCE_BYTES,
+)
+
+
+class GuidanceSaveRequest(_GBaseModel):
+    owner: str
+    repo: str
+    repo_type: str
+    text: str
+
+
+@app.get("/api/wiki/guidance")
+async def wiki_guidance_get(owner: str, repo: str, repo_type: str):
+    """Read stored guidance for the given repo identity."""
+    if not (owner and repo and repo_type):
+        raise HTTPException(status_code=400, detail="owner, repo, and repo_type required")
+    text = read_guidance_file(repo_type, owner, repo)
+    path = str(guidance_file_path(repo_type, owner, repo))
+    return {"text": text, "path": path, "exists": bool(text)}
+
+
+@app.post("/api/wiki/guidance")
+async def wiki_guidance_save(body: GuidanceSaveRequest):
+    """Save stored guidance for the given repo identity."""
+    if not (body.owner and body.repo and body.repo_type):
+        raise HTTPException(status_code=400, detail="owner, repo, and repo_type required")
+    if len(body.text.encode("utf-8")) > MAX_GUIDANCE_BYTES:
+        raise HTTPException(status_code=400, detail=f"Guidance exceeds {MAX_GUIDANCE_BYTES} bytes")
+    try:
+        path = write_guidance_file(body.repo_type, body.owner, body.repo, body.text)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to save: {e}")
+    return {"status": "saved", "path": str(path), "bytes": len(body.text.encode("utf-8"))}
+
+
+class GuidanceRegenerateRequest(_GBaseModel):
+    owner: str
+    repo: str
+    repo_type: str
+    language: str = "en"
+    local_path: Optional[str] = None
+    text: str                                   # new guidance (may be empty)
+    provider: str = "claude-code-subscription"
+    model: str = "sonnet"
+    is_comprehensive: bool = True
+    deep_mode: bool = True
+
+
+@app.post("/api/wiki/guidance/regenerate")
+async def wiki_guidance_regenerate(body: GuidanceRegenerateRequest):
+    """Save guidance + archive existing cache + start a fresh generation job."""
+    if len(body.text.encode("utf-8")) > MAX_GUIDANCE_BYTES:
+        raise HTTPException(status_code=400, detail=f"Guidance exceeds {MAX_GUIDANCE_BYTES} bytes")
+
+    # 1) Cancel any in-flight job for this repo
+    cancelled_jobs: List[str] = []
+    from api.wiki_generator import _jobs
+    for jid, j in list(_jobs.items()):
+        if j.owner == body.owner and j.repo == body.repo and j.language == body.language and j.status.value in ("pending", "fetching_repo", "embedding", "determining_structure", "generating_pages"):
+            try:
+                await cancel_job(jid)
+                cancelled_jobs.append(jid)
+            except Exception as e:
+                logger.warning(f"Cancel of {jid} failed: {e}")
+
+    # 2) Archive current cache (move aside, prune to 10)
+    archive_path = await asyncio.to_thread(
+        wiki_storage.archive_wiki, body.owner, body.repo, body.repo_type, body.language,
+    )
+
+    # 3) Save new guidance to disk (text may be empty — that means "clear it")
+    guidance_file_saved = None
+    try:
+        saved = write_guidance_file(body.repo_type, body.owner, body.repo, body.text or "")
+        guidance_file_saved = str(saved)
+    except Exception as e:
+        logger.warning(f"Could not write guidance file: {e}")
+
+    # 4) Start a fresh generation job with the new guidance
+    gen_req = WikiGenerateRequest(
+        owner=body.owner,
+        repo=body.repo,
+        repo_type=body.repo_type,
+        local_path=body.local_path,
+        provider=body.provider,
+        model=body.model,
+        language=body.language,
+        is_comprehensive=body.is_comprehensive,
+        deep_mode=body.deep_mode,
+        custom_guidance=body.text or None,
+    )
+    new_job_id = await start_generation(gen_req)
+    return {
+        "job_id": new_job_id,
+        "cancelled_jobs": cancelled_jobs,
+        "archive_path": archive_path,
+        "guidance_file": guidance_file_saved,
+    }
+
+
+# --- Wiki Lookup API (for external consumers: Claude Code skills, MCP servers) ---
+
+from fastapi.responses import PlainTextResponse
+from api import wiki_storage as _ws
+
+
+def _parse_wiki_key(key: str) -> tuple:
+    """Parse a wiki key into (repo_type, owner, repo, language)."""
+    parts = key.split("__")
+    if len(parts) != 4:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid wiki key. Expected 'repo_type__owner__repo__language', got: {key}",
+        )
+    return tuple(parts)
+
+
+@app.get("/api/wiki/lookup/list")
+async def wiki_lookup_list_all():
+    """List all wikis available on this server."""
+    return {"wikis": _ws.list_all_wikis()}
+
+
+@app.get("/api/wiki/lookup/list/{key}")
+async def wiki_lookup_list(key: str):
+    """
+    Get the wiki index for a specific wiki key.
+    Returns the structure (titles, descriptions, page ids, packages) without page content.
+    Key format: repo_type__owner__repo__language (e.g., local__local__fortincm_webservice__en)
+    """
+    repo_type, owner, repo, language = _parse_wiki_key(key)
+    manifest = _ws.read_manifest(owner, repo, repo_type, language)
+    if not manifest:
+        raise HTTPException(status_code=404, detail=f"Wiki not found: {key}")
+    return manifest
+
+
+@app.get("/api/wiki/lookup/page/{key}/{page_id}", response_class=PlainTextResponse)
+async def wiki_lookup_page(key: str, page_id: str):
+    """
+    Get a single page's markdown content by wiki key and page id.
+    Returns raw markdown (text/markdown content type).
+    """
+    repo_type, owner, repo, language = _parse_wiki_key(key)
+    content = _ws.read_page(owner, repo, repo_type, language, page_id)
+    if content is None:
+        raise HTTPException(status_code=404, detail=f"Page not found: {page_id}")
+    return PlainTextResponse(content=content, media_type="text/markdown")
+
+
+@app.get("/api/wiki/lookup/search/{key}")
+async def wiki_lookup_search(
+    key: str,
+    q: str = Query(..., description="Search query"),
+    limit: int = Query(20, description="Max results"),
+):
+    """
+    Search across all page .md files in a wiki.
+    Returns a list of matches with snippets, sorted by match count.
+    """
+    repo_type, owner, repo, language = _parse_wiki_key(key)
+    results = _ws.search_pages(owner, repo, repo_type, language, q, max_results=limit)
+    return {"query": q, "results": results, "total": len(results)}
 
 # --- Wiki Cache Helper Functions ---
 
-WIKI_CACHE_DIR = os.path.join(get_adalflow_default_root_path(), "wikicache")
+from api import wiki_storage
+
+WIKI_CACHE_DIR = os.path.join(get_prelude_default_root_path(), "wikicache")
 os.makedirs(WIKI_CACHE_DIR, exist_ok=True)
 
-def get_wiki_cache_path(owner: str, repo: str, repo_type: str, language: str) -> str:
-    """Generates the file path for a given wiki cache."""
-    filename = f"deepwiki_cache_{repo_type}_{owner}_{repo}_{language}.json"
+
+def _legacy_json_path(owner: str, repo: str, repo_type: str, language: str) -> str:
+    """Path to an old-format single-JSON cache file (for backward-compat migration)."""
+    filename = f"prelude_cache_{repo_type}_{owner}_{repo}_{language}.json"
     return os.path.join(WIKI_CACHE_DIR, filename)
 
+
 async def read_wiki_cache(owner: str, repo: str, repo_type: str, language: str) -> Optional[WikiCacheData]:
-    """Reads wiki cache data from the file system."""
-    cache_path = get_wiki_cache_path(owner, repo, repo_type, language)
-    if os.path.exists(cache_path):
+    """
+    Read wiki cache from file-based storage.
+    Falls back to auto-migrating old-format single-JSON caches.
+    """
+    # Try the new file-based format first
+    data = wiki_storage.read_full_wiki(owner, repo, repo_type, language)
+    if data:
         try:
-            with open(cache_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
+            return WikiCacheData(**data)
+        except Exception as e:
+            logger.error(f"Error parsing wiki cache from storage: {e}")
+            return None
+
+    # Fallback: legacy single-JSON file — migrate it to the new format
+    legacy_path = _legacy_json_path(owner, repo, repo_type, language)
+    if os.path.exists(legacy_path):
+        logger.info(f"Migrating legacy cache: {legacy_path}")
+        try:
+            wiki_storage.migrate_legacy_json(legacy_path, owner, repo, repo_type, language)
+            data = wiki_storage.read_full_wiki(owner, repo, repo_type, language)
+            if data:
                 return WikiCacheData(**data)
         except Exception as e:
-            logger.error(f"Error reading wiki cache from {cache_path}: {e}")
-            return None
+            logger.error(f"Migration failed for {legacy_path}: {e}")
+
     return None
 
+
 async def save_wiki_cache(data: WikiCacheRequest) -> bool:
-    """Saves wiki cache data to the file system."""
-    cache_path = get_wiki_cache_path(data.repo.owner, data.repo.repo, data.repo.type, data.language)
-    logger.info(f"Attempting to save wiki cache. Path: {cache_path}")
+    """Save wiki cache using file-based storage (manifest.json + per-page .md files)."""
     try:
-        payload = WikiCacheData(
-            wiki_structure=data.wiki_structure,
-            generated_pages=data.generated_pages,
-            repo=data.repo,
+        wiki_storage.save_manifest(
+            data.repo.owner, data.repo.repo, data.repo.type, data.language,
+            wiki_structure=data.wiki_structure.model_dump(),
+            repo_info=data.repo.model_dump(),
             provider=data.provider,
-            model=data.model
+            model=data.model,
         )
-        # Log size of data to be cached for debugging (avoid logging full content if large)
-        try:
-            payload_json = payload.model_dump_json()
-            payload_size = len(payload_json.encode('utf-8'))
-            logger.info(f"Payload prepared for caching. Size: {payload_size} bytes.")
-        except Exception as ser_e:
-            logger.warning(f"Could not serialize payload for size logging: {ser_e}")
-
-
-        logger.info(f"Writing cache file to: {cache_path}")
-        with open(cache_path, 'w', encoding='utf-8') as f:
-            json.dump(payload.model_dump(), f, indent=2)
-        logger.info(f"Wiki cache successfully saved to {cache_path}")
+        for page_id, page in data.generated_pages.items():
+            content = page.content if hasattr(page, 'content') else page.get('content', '')
+            if content:
+                wiki_storage.save_page(
+                    data.repo.owner, data.repo.repo, data.repo.type, data.language,
+                    page_id=page_id,
+                    content=content,
+                )
+        logger.info(f"Saved wiki: {data.repo.owner}/{data.repo.repo} ({len(data.generated_pages)} pages)")
         return True
-    except IOError as e:
-        logger.error(f"IOError saving wiki cache to {cache_path}: {e.strerror} (errno: {e.errno})", exc_info=True)
-        return False
     except Exception as e:
-        logger.error(f"Unexpected error saving wiki cache to {cache_path}: {e}", exc_info=True)
+        logger.error(f"Failed to save wiki: {e}", exc_info=True)
         return False
 
 # --- Wiki Cache API Endpoints ---
@@ -523,18 +662,22 @@ async def delete_wiki_cache(
             raise HTTPException(status_code=401, detail="Authorization code is invalid")
 
     logger.info(f"Attempting to delete wiki cache for {owner}/{repo} ({repo_type}), lang: {language}")
-    cache_path = get_wiki_cache_path(owner, repo, repo_type, language)
 
-    if os.path.exists(cache_path):
+    # Delete new file-based storage
+    deleted = wiki_storage.delete_wiki(owner, repo, repo_type, language)
+
+    # Also delete legacy single-JSON file if it exists
+    legacy_path = _legacy_json_path(owner, repo, repo_type, language)
+    if os.path.exists(legacy_path):
         try:
-            os.remove(cache_path)
-            logger.info(f"Successfully deleted wiki cache: {cache_path}")
-            return {"message": f"Wiki cache for {owner}/{repo} ({language}) deleted successfully"}
+            os.remove(legacy_path)
+            deleted = True
         except Exception as e:
-            logger.error(f"Error deleting wiki cache {cache_path}: {e}")
-            raise HTTPException(status_code=500, detail=f"Failed to delete wiki cache: {str(e)}")
+            logger.warning(f"Failed to delete legacy cache: {e}")
+
+    if deleted:
+        return {"message": f"Wiki cache for {owner}/{repo} ({language}) deleted successfully"}
     else:
-        logger.warning(f"Wiki cache not found, cannot delete: {cache_path}")
         raise HTTPException(status_code=404, detail="Wiki cache not found")
 
 @app.get("/health")
@@ -543,7 +686,7 @@ async def health_check():
     return {
         "status": "healthy",
         "timestamp": datetime.now().isoformat(),
-        "service": "deepwiki-api"
+        "service": "prelude-api"
     }
 
 @app.get("/")
@@ -578,53 +721,46 @@ async def root():
 async def get_processed_projects():
     """
     Lists all processed projects found in the wiki cache directory.
-    Projects are identified by files named like: deepwiki_cache_{repo_type}_{owner}_{repo}_{language}.json
+    Scans the new file-based storage layout (one directory per wiki).
     """
     project_entries: List[ProcessedProjectEntry] = []
-    # WIKI_CACHE_DIR is already defined globally in the file
 
     try:
         if not os.path.exists(WIKI_CACHE_DIR):
             logger.info(f"Cache directory {WIKI_CACHE_DIR} not found. Returning empty list.")
             return []
 
-        logger.info(f"Scanning for project cache files in: {WIKI_CACHE_DIR}")
-        filenames = await asyncio.to_thread(os.listdir, WIKI_CACHE_DIR) # Use asyncio.to_thread for os.listdir
+        wikis = await asyncio.to_thread(wiki_storage.list_all_wikis)
 
-        for filename in filenames:
-            if filename.startswith("deepwiki_cache_") and filename.endswith(".json"):
-                file_path = os.path.join(WIKI_CACHE_DIR, filename)
-                try:
-                    stats = await asyncio.to_thread(os.stat, file_path) # Use asyncio.to_thread for os.stat
-                    parts = filename.replace("deepwiki_cache_", "").replace(".json", "").split('_')
+        for wiki in wikis:
+            try:
+                manifest_path = wiki_storage.get_manifest_path(
+                    wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
+                )
+                stats = await asyncio.to_thread(os.stat, manifest_path)
+                manifest = await asyncio.to_thread(
+                    wiki_storage.read_manifest,
+                    wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
+                ) or {}
+                ws = manifest.get("wiki_structure") or {}
+                project_entries.append(
+                    ProcessedProjectEntry(
+                        id=wiki["key"],
+                        owner=wiki["owner"],
+                        repo=wiki["repo"],
+                        name=f"{wiki['owner']}/{wiki['repo']}",
+                        repo_type=wiki["repo_type"],
+                        submittedAt=int(stats.st_mtime * 1000),
+                        language=wiki["language"],
+                        title=ws.get("title"),
+                        description=ws.get("description"),
+                        git=manifest.get("git"),
+                    )
+                )
+            except Exception as e:
+                logger.error(f"Error reading wiki {wiki['key']}: {e}")
+                continue
 
-                    # Expecting repo_type_owner_repo_language
-                    # Example: deepwiki_cache_github_AsyncFuncAI_deepwiki-open_en.json
-                    # parts = [github, AsyncFuncAI, deepwiki-open, en]
-                    if len(parts) >= 4:
-                        repo_type = parts[0]
-                        owner = parts[1]
-                        language = parts[-1] # language is the last part
-                        repo = "_".join(parts[2:-1]) # repo can contain underscores
-
-                        project_entries.append(
-                            ProcessedProjectEntry(
-                                id=filename,
-                                owner=owner,
-                                repo=repo,
-                                name=f"{owner}/{repo}",
-                                repo_type=repo_type,
-                                submittedAt=int(stats.st_mtime * 1000), # Convert to milliseconds
-                                language=language
-                            )
-                        )
-                    else:
-                        logger.warning(f"Could not parse project details from filename: {filename}")
-                except Exception as e:
-                    logger.error(f"Error processing file {file_path}: {e}")
-                    continue # Skip this file on error
-
-        # Sort by most recent first
         project_entries.sort(key=lambda p: p.submittedAt, reverse=True)
         logger.info(f"Found {len(project_entries)} processed project entries.")
         return project_entries

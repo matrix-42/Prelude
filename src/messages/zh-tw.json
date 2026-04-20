@@ -1,7 +1,7 @@
 {
   "common": {
-    "appName": "DeepWiki-Open",
-    "tagline": "AI 驅動的文件",
+    "appName": "Prelude",
+    "tagline": "",
     "generateWiki": "產生 Wiki",
     "processing": "處理中...",
     "error": "錯誤",
@@ -18,13 +18,13 @@
     "preparingDownload": "請稍候，我們正在準備您的下載..."
   },
   "home": {
-    "welcome": "歡迎使用 DeepWiki",
-    "welcomeTagline": "為程式碼儲存庫提供 AI 驅動的文件",
+    "welcome": "歡迎使用 Prelude",
+    "welcomeTagline": "",
     "description": "只需一次點擊，即可從 GitHub、GitLab 或 Bitbucket 儲存庫產生全面的文件。",
     "quickStart": "快速開始",
     "enterRepoUrl": "請以下列格式之一輸入儲存庫 URL：",
     "advancedVisualization": "使用 Mermaid 圖表進行進階視覺化",
-    "diagramDescription": "DeepWiki 自動產生互動式圖表，協助您理解程式碼結構和關係：",
+    "diagramDescription": "Prelude 自動產生互動式圖表，協助您理解程式碼結構與關聯：",
     "flowDiagram": "流程圖",
     "sequenceDiagram": "序列圖"
   },
@@ -82,7 +82,7 @@
     "viewDefault": "檢視預設設定"
   },
   "footer": {
-    "copyright": "DeepWiki - 為程式碼儲存庫提供 AI 驅動的文件"
+    "copyright": "Prelude"
   },
   "ask": {
     "placeholder": "詢問關於此儲存庫的問題...",

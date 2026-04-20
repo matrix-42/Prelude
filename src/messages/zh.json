@@ -1,7 +1,7 @@
 {
   "common": {
-    "appName": "DeepWiki-Open",
-    "tagline": "AI驱动的文档",
+    "appName": "Prelude",
+    "tagline": "",
     "generateWiki": "生成Wiki",
     "processing": "处理中...",
     "error": "错误",
@@ -18,13 +18,13 @@
     "preparingDownload": "请等待，我们正在准备您的下载..."
   },
   "home": {
-    "welcome": "欢迎使用DeepWiki",
-    "welcomeTagline": "为代码仓库提供AI驱动的文档",
+    "welcome": "欢迎使用 Prelude",
+    "welcomeTagline": "",
     "description": "只需一次点击，即可从GitHub、GitLab或Bitbucket仓库生成全面的文档。",
     "quickStart": "快速开始",
     "enterRepoUrl": "请以下列格式之一输入仓库URL：",
     "advancedVisualization": "使用Mermaid图表进行高级可视化",
-    "diagramDescription": "DeepWiki自动生成交互式图表，帮助您理解代码结构和关系：",
+    "diagramDescription": "Prelude 自动生成交互式图表，帮助您理解代码结构和关系：",
     "flowDiagram": "流程图",
     "sequenceDiagram": "序列图"
   },
@@ -84,7 +84,7 @@
     "authorizationRequired": "生成wiki页面需要填写授权码"
   },
   "footer": {
-    "copyright": "DeepWiki - 为代码仓库提供AI驱动的文档"
+    "copyright": "Prelude"
   },
   "ask": {
     "placeholder": "询问关于此仓库的问题...",

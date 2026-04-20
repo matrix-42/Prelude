@@ -2,21 +2,12 @@
 
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '@/contexts/LanguageContext';
-import UserSelector from './UserSelector';
 import WikiTypeSelector from './WikiTypeSelector';
 import TokenInput from './TokenInput';
 
 interface ModelSelectionModalProps {
   isOpen: boolean;
   onClose: () => void;
-  provider: string;
-  setProvider: (value: string) => void;
-  model: string;
-  setModel: (value: string) => void;
-  isCustomModel: boolean;
-  setIsCustomModel: (value: boolean) => void;
-  customModel: string;
-  setCustomModel: (value: string) => void;
   onApply: (token?: string) => void;
 
   // Wiki type options
@@ -34,7 +25,7 @@ interface ModelSelectionModalProps {
   setIncludedFiles?: (value: string) => void;
   showFileFilters?: boolean;
   showWikiType: boolean;
-  
+
   // Token input for refresh
   showTokenInput?: boolean;
   repositoryType?: 'github' | 'gitlab' | 'bitbucket';
@@ -48,14 +39,6 @@ interface ModelSelectionModalProps {
 export default function ModelSelectionModal({
   isOpen,
   onClose,
-  provider,
-  setProvider,
-  model,
-  setModel,
-  isCustomModel,
-  setIsCustomModel,
-  customModel,
-  setCustomModel,
   onApply,
   isComprehensiveView,
   setIsComprehensiveView,
@@ -79,16 +62,12 @@ export default function ModelSelectionModal({
   const { messages: t } = useLanguage();
 
   // Local state for form values (to only apply changes when the user clicks "Submit")
-  const [localProvider, setLocalProvider] = useState(provider);
-  const [localModel, setLocalModel] = useState(model);
-  const [localIsCustomModel, setLocalIsCustomModel] = useState(isCustomModel);
-  const [localCustomModel, setLocalCustomModel] = useState(customModel);
   const [localIsComprehensiveView, setLocalIsComprehensiveView] = useState(isComprehensiveView);
   const [localExcludedDirs, setLocalExcludedDirs] = useState(excludedDirs);
   const [localExcludedFiles, setLocalExcludedFiles] = useState(excludedFiles);
   const [localIncludedDirs, setLocalIncludedDirs] = useState(includedDirs);
   const [localIncludedFiles, setLocalIncludedFiles] = useState(includedFiles);
-  
+
   // Token input state
   const [localAccessToken, setLocalAccessToken] = useState('');
   const [localSelectedPlatform, setLocalSelectedPlatform] = useState<'github' | 'gitlab' | 'bitbucket'>(repositoryType);
@@ -97,10 +76,6 @@ export default function ModelSelectionModal({
   // Reset local state when modal is opened
   useEffect(() => {
     if (isOpen) {
-      setLocalProvider(provider);
-      setLocalModel(model);
-      setLocalIsCustomModel(isCustomModel);
-      setLocalCustomModel(customModel);
       setLocalIsComprehensiveView(isComprehensiveView);
       setLocalExcludedDirs(excludedDirs);
       setLocalExcludedFiles(excludedFiles);
@@ -110,20 +85,16 @@ export default function ModelSelectionModal({
       setLocalAccessToken('');
       setShowTokenSection(showTokenInput);
     }
-  }, [isOpen, provider, model, isCustomModel, customModel, isComprehensiveView, excludedDirs, excludedFiles, includedDirs, includedFiles, repositoryType, showTokenInput]);
+  }, [isOpen, isComprehensiveView, excludedDirs, excludedFiles, includedDirs, includedFiles, repositoryType, showTokenInput]);
 
   // Handler for applying changes
   const handleApply = () => {
-    setProvider(localProvider);
-    setModel(localModel);
-    setIsCustomModel(localIsCustomModel);
-    setCustomModel(localCustomModel);
     setIsComprehensiveView(localIsComprehensiveView);
     if (setExcludedDirs) setExcludedDirs(localExcludedDirs);
     if (setExcludedFiles) setExcludedFiles(localExcludedFiles);
     if (setIncludedDirs) setIncludedDirs(localIncludedDirs);
     if (setIncludedFiles) setIncludedFiles(localIncludedFiles);
-    
+
     // Pass token to onApply if needed
     if (showTokenInput) {
       onApply(localAccessToken);
@@ -168,26 +139,63 @@ export default function ModelSelectionModal({
             {/* Divider */}
             <div className="my-4 border-t border-[var(--border-color)]/30"></div>
 
-            {/* Model Selector */}
-            <UserSelector
-              provider={localProvider}
-              setProvider={setLocalProvider}
-              model={localModel}
-              setModel={setLocalModel}
-              isCustomModel={localIsCustomModel}
-              setIsCustomModel={setLocalIsCustomModel}
-              customModel={localCustomModel}
-              setCustomModel={setLocalCustomModel}
-              showFileFilters={showFileFilters}
-              excludedDirs={localExcludedDirs}
-              setExcludedDirs={showFileFilters ? (value: string) => setLocalExcludedDirs(value) : undefined}
-              excludedFiles={localExcludedFiles}
-              setExcludedFiles={showFileFilters ? (value: string) => setLocalExcludedFiles(value) : undefined}
-              includedDirs={localIncludedDirs}
-              setIncludedDirs={showFileFilters ? (value: string) => setLocalIncludedDirs(value) : undefined}
-              includedFiles={localIncludedFiles}
-              setIncludedFiles={showFileFilters ? (value: string) => setLocalIncludedFiles(value) : undefined}
-            />
+            {/* File filter inputs */}
+            {showFileFilters && (
+              <div className="space-y-3">
+                <div>
+                  <label htmlFor="excludedDirs" className="block text-sm font-medium text-[var(--foreground)] mb-1">
+                    Excluded directories
+                  </label>
+                  <textarea
+                    id="excludedDirs"
+                    value={localExcludedDirs}
+                    onChange={(e) => setLocalExcludedDirs(e.target.value)}
+                    rows={2}
+                    placeholder="One path per line"
+                    className="input-japanese block w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="excludedFiles" className="block text-sm font-medium text-[var(--foreground)] mb-1">
+                    Excluded files
+                  </label>
+                  <textarea
+                    id="excludedFiles"
+                    value={localExcludedFiles}
+                    onChange={(e) => setLocalExcludedFiles(e.target.value)}
+                    rows={2}
+                    placeholder="One path per line"
+                    className="input-japanese block w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="includedDirs" className="block text-sm font-medium text-[var(--foreground)] mb-1">
+                    Included directories
+                  </label>
+                  <textarea
+                    id="includedDirs"
+                    value={localIncludedDirs}
+                    onChange={(e) => setLocalIncludedDirs(e.target.value)}
+                    rows={2}
+                    placeholder="One path per line"
+                    className="input-japanese block w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="includedFiles" className="block text-sm font-medium text-[var(--foreground)] mb-1">
+                    Included files
+                  </label>
+                  <textarea
+                    id="includedFiles"
+                    value={localIncludedFiles}
+                    onChange={(e) => setLocalIncludedFiles(e.target.value)}
+                    rows={2}
+                    placeholder="One path per line"
+                    className="input-japanese block w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)]"
+                  />
+                </div>
+              </div>
+            )}
 
             {/* Token Input Section for refresh */}
             {showTokenInput && (

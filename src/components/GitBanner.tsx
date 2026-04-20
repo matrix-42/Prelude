@@ -1,0 +1,112 @@
+'use client';
+
+import React from 'react';
+
+export interface GitInfo {
+  branch?: string | null;
+  commit_sha?: string | null;
+  commit_short?: string | null;
+  commit_subject?: string | null;
+  commit_author?: string | null;
+  commit_date?: string | null;   // ISO 8601
+  dirty?: boolean;
+  remote_url?: string | null;
+  generated_at?: string | null;  // ISO 8601
+  generator_version?: string | null;
+}
+
+interface Props {
+  git?: GitInfo | null;
+  /** 'compact' for list cards, 'full' for viewer header */
+  variant?: 'compact' | 'full';
+  className?: string;
+}
+
+function formatDate(iso?: string | null, relative = false): string | null {
+  if (!iso) return null;
+  try {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return null;
+    if (relative) {
+      const diffMs = Date.now() - d.getTime();
+      const diffH = Math.round(diffMs / 3_600_000);
+      if (diffH < 1) return 'just now';
+      if (diffH < 24) return `${diffH}h ago`;
+      const diffD = Math.round(diffH / 24);
+      if (diffD < 30) return `${diffD}d ago`;
+      const diffMo = Math.round(diffD / 30);
+      if (diffMo < 12) return `${diffMo}mo ago`;
+      return `${Math.round(diffMo / 12)}y ago`;
+    }
+    return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  } catch {
+    return null;
+  }
+}
+
+export default function GitBanner({ git, variant = 'compact', className = '' }: Props) {
+  if (!git) return null;
+
+  const branch = git.branch || '(detached)';
+  const short = git.commit_short || '(unknown)';
+  const committedOn = formatDate(git.commit_date);
+  const generatedOn = formatDate(git.generated_at);
+  const generatedAgo = formatDate(git.generated_at, true);
+  const author = git.commit_author;
+
+  if (variant === 'compact') {
+    // One-line summary for list cards
+    const parts = [
+      `${branch} @ ${short}`,
+      generatedOn ? `generated ${generatedOn}` : null,
+    ].filter(Boolean);
+
+    return (
+      <div className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--muted)] font-mono ${className}`}>
+        <span>{parts.join(' · ')}</span>
+        {git.dirty && (
+          <span className="px-1.5 py-0.5 rounded bg-[var(--highlight)]/15 text-[var(--highlight)] font-sans font-medium text-[10px] uppercase tracking-wide">
+            dirty
+          </span>
+        )}
+      </div>
+    );
+  }
+
+  // Full variant — viewer header
+  return (
+    <div className={`flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted)] font-mono ${className}`}>
+      <span>
+        <span className="text-[var(--foreground)]/80">branch</span>{' '}
+        <span className="text-[var(--accent-primary)]">{branch}</span>
+      </span>
+      <span>·</span>
+      <span>
+        <span className="text-[var(--foreground)]/80">commit</span>{' '}
+        <span className="text-[var(--accent-primary)]">{short}</span>
+      </span>
+      {author && committedOn && (
+        <>
+          <span>·</span>
+          <span className="font-sans">committed {committedOn} by {author}</span>
+        </>
+      )}
+      {generatedOn && (
+        <>
+          <span>·</span>
+          <span className="font-sans">generated {generatedOn}{generatedAgo ? ` (${generatedAgo})` : ''}</span>
+        </>
+      )}
+      {git.dirty && (
+        <span className="ml-1 px-1.5 py-0.5 rounded bg-[var(--highlight)]/15 text-[var(--highlight)] font-sans font-medium text-[10px] uppercase tracking-wide">
+          dirty
+        </span>
+      )}
+      {git.commit_subject && (
+        <div className="w-full text-[var(--muted)]/80 italic font-sans truncate mt-0.5" title={git.commit_subject}>
+          &ldquo;{git.commit_subject}&rdquo;
+        </div>
+      )}
+    </div>
+  );
+}

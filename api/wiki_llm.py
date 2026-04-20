@@ -1,0 +1,849 @@
+"""
+LLM calling and per-page generation logic for wiki generation.
+
+Contains:
+- call_llm(): Provider dispatch (openai, ollama, google, openrouter, claude-code-subscription)
+- deep_generate_page(): Multi-round page generation with direct file reading
+- generate_cross_references(): Architecture Overview + API Reference synthesis
+"""
+
+import asyncio
+import logging
+import os
+import re
+from typing import Dict, List, Any, Optional
+
+from api.wiki_guidance import append_guidance
+
+from api.wiki_analysis import collect_package_files
+from api import wiki_prompts
+from api import wiki_storage
+
+logger = logging.getLogger(__name__)
+
+
+# Per-round output floors. Responses below the floor are treated as stubs
+# (e.g., "Permission needed to write to..." responses the LLM emits when it
+# tries and fails to call a blocked Write tool). A stub neither gets used
+# nor gets cached — the round is rerun on the next resume.
+ROUND_FLOORS: Dict[str, int] = {
+    "round1_api.md":       5000,
+    "round2_data.md":      5000,
+    "round3_relations.md": 5000,
+    "round4_compose.md":   8000,
+    "round5_enhance.md":   8000,
+    "facts.md":             300,  # short-form bullet list is normal
+}
+
+
+def _round_cache_read(job, page_id: str, name: str) -> Optional[str]:
+    return wiki_storage.read_round_cache(
+        job.owner, job.repo, job.repo_type, job.language,
+        page_id, name, min_chars=ROUND_FLOORS.get(name, 0),
+    )
+
+
+def _round_cache_save(job, page_id: str, name: str, content: str) -> None:
+    """Save only if above the per-round floor. Stubs are not cached."""
+    floor = ROUND_FLOORS.get(name, 0)
+    if len(content) < floor:
+        return
+    wiki_storage.save_round_cache(
+        job.owner, job.repo, job.repo_type, job.language,
+        page_id, name, content,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Language helper
+# ---------------------------------------------------------------------------
+LANGUAGE_NAMES = {
+    'en': 'English',
+    'ja': 'Japanese (日本語)',
+    'zh': 'Mandarin Chinese (中文)',
+    'zh-tw': 'Traditional Chinese (繁體中文)',
+    'es': 'Spanish (Español)',
+    'kr': 'Korean (한국語)',
+    'vi': 'Vietnamese (Tiếng Việt)',
+    'pt-br': 'Brazilian Portuguese (Português Brasileiro)',
+    'fr': 'Français (French)',
+    'ru': 'Русский (Russian)',
+}
+
+def get_language_name(code: str) -> str:
+    return LANGUAGE_NAMES.get(code, 'English')
+
+
+# ---------------------------------------------------------------------------
+# LLM call dispatcher
+# ---------------------------------------------------------------------------
+
+async def call_llm(
+    provider: str,
+    model: str,
+    prompt: str,
+    cwd: Optional[str] = None,
+    effort: Optional[str] = None,
+) -> str:
+    """
+    Call the `claude -p` subprocess and return its text response.
+
+    `cwd` controls the working directory of the `claude -p` subprocess — set this
+    to the target codebase path so that Grep / Read / Glob tools invoked by the
+    LLM can reach its source files.
+
+    `effort` passes through to `--effort` (low|medium|high|xhigh|max). Use "max"
+    for calls whose output is expected to be large (e.g. structure XML for a
+    30-page wiki) — it raises the per-message output budget and reduces the
+    chance of the CLI returning a truncated "continuation" fragment.
+
+    Only `claude-code-subscription` is supported. The `provider` parameter is
+    preserved for API stability and must be "claude-code-subscription".
+    """
+    if provider != "claude-code-subscription":
+        raise ValueError(
+            f"Unsupported provider: {provider!r}. "
+            "Only 'claude-code-subscription' is supported."
+        )
+
+    import subprocess
+    cli_model = model or "sonnet"
+    CLI_TIMEOUT = 600
+    MAX_RETRIES = 2
+
+    cli_cmd = [
+        "claude", "-p",
+        "--model", cli_model,
+        "--output-format", "text",
+        # Whitelist ONLY the tools the LLM needs for agentic retrieval.
+        # Blocks Write / Edit / NotebookEdit / Bash (including `tee > file`
+        # routes the LLM may try) — the content must come back as response text.
+        "--allowedTools", "Read", "Grep", "Glob",
+    ]
+    if effort:
+        cli_cmd.extend(["--effort", effort])
+
+    for attempt in range(1, MAX_RETRIES + 1):
+        logger.info(
+            f"Calling Claude Code CLI (attempt {attempt}/{MAX_RETRIES}) with "
+            f"model={cli_model}, effort={effort or 'default'}, "
+            f"prompt={len(prompt)} chars, cwd={cwd}"
+        )
+        try:
+            result = await asyncio.to_thread(
+                subprocess.run,
+                cli_cmd,
+                input=prompt,
+                capture_output=True,
+                text=True,
+                timeout=CLI_TIMEOUT,
+                cwd=cwd,
+            )
+            if result.returncode != 0:
+                error_msg = result.stderr[:500] if result.stderr else "Unknown error"
+                if attempt < MAX_RETRIES:
+                    logger.warning(f"Claude CLI failed (exit {result.returncode}), retrying: {error_msg}")
+                    await asyncio.sleep(5)
+                    continue
+                raise RuntimeError(f"Claude Code CLI failed after {MAX_RETRIES} attempts (exit {result.returncode}): {error_msg}")
+            response_text = result.stdout
+            if not response_text.strip():
+                if attempt < MAX_RETRIES:
+                    logger.warning("Claude CLI returned empty response, retrying")
+                    await asyncio.sleep(5)
+                    continue
+                raise RuntimeError("Claude Code CLI returned empty response after retries")
+            logger.info(f"Claude Code CLI returned {len(response_text)} chars")
+            return response_text
+        except subprocess.TimeoutExpired:
+            if attempt < MAX_RETRIES:
+                logger.warning(f"Claude CLI timed out after {CLI_TIMEOUT}s, retrying")
+                await asyncio.sleep(5)
+                continue
+            raise RuntimeError(f"Claude Code CLI timed out after {CLI_TIMEOUT}s ({MAX_RETRIES} attempts)")
+    raise RuntimeError("Claude Code CLI failed unexpectedly")
+
+
+# ---------------------------------------------------------------------------
+# Deep mode: per-page multi-round generation
+# ---------------------------------------------------------------------------
+
+async def deep_generate_page(
+    job_id: str, job, page_info: dict,
+    rag, repo_path: str, packages_data: dict,
+    request, semaphore: asyncio.Semaphore,
+    callgraph: Dict[str, Any] = None,
+    page_catalog: Dict[str, str] = None,
+):
+    """Generate a single page using multi-round direct file reading."""
+    page_id = page_info["id"]
+    async with semaphore:
+        if job.status.value == "cancelled":
+            return
+        # Skip already-completed pages (from resume)
+        if job.pages.get(page_id) and job.pages[page_id].status == "completed" and job.pages[page_id].content:
+            logger.info(f"[{job_id}] Skipping already-completed page: {page_info['title']}")
+            return
+
+        from api.wiki_generator import PageStatus, _save_manifest, _save_page_md
+        job.pages[page_id].status = "generating"
+        job.current_step = f"Reading source: {page_info['title']}"
+        job.updated_at = __import__('time').time()
+        logger.info(f"[{job_id}] Deep generating page: {page_info['title']} (packages: {page_info.get('packages', [])})")
+
+        try:
+            # --- Step 0: Collect source files ---
+            files = collect_package_files(page_info, packages_data, repo_path)
+            total_files = sum(len(v) for v in files.values())
+            logger.info(f"[{job_id}] Collected {total_files} files for {page_info['title']}: "
+                        f"controllers={len(files['controllers'])}, services={len(files['services'])}, "
+                        f"entities={len(files['entities'])}, enums={len(files['enums'])}, "
+                        f"dtos={len(files['dtos'])}")
+
+            all_file_paths = [fp for cat in files.values() for fp, _ in cat]
+            source_files_list = '\n'.join(f"- {fp}" for fp in all_file_paths[:30])
+
+            # --- Round 1: API & Business Logic ---
+            job.current_step = f"Analyzing API: {page_info['title']}"
+            controller_content = "\n\n".join(
+                f"=== {fp} ===\n{content}" for fp, content in files["controllers"]
+            )[:60000]
+            service_content = "\n\n".join(
+                f"=== {fp} ===\n{content}" for fp, content in files["services"]
+            )[:60000]
+
+            cached = _round_cache_read(job, page_id, "round1_api.md")
+            if cached:
+                api_analysis = cached
+                logger.info(f"[{job_id}] Round 1 (API) cache hit for {page_info['title']}: {len(cached)} chars")
+            elif controller_content or service_content:
+                r1_template = wiki_prompts.load("round1_api")
+                r1_prompt = r1_template.format(
+                    page_title=page_info["title"],
+                    controller_content=controller_content or "(no controllers found)",
+                    service_content=service_content or "(no services found)",
+                )
+                api_analysis = await call_llm(request.provider, request.model, append_guidance(r1_prompt, job.guidance), cwd=repo_path)
+                logger.info(f"[{job_id}] Round 1 (API) done for {page_info['title']}: {len(api_analysis)} chars")
+                _round_cache_save(job, page_id, "round1_api.md", api_analysis)
+            else:
+                api_analysis = "(No controllers or services found for this module)"
+
+            # --- Round 2: Data Model ---
+            job.current_step = f"Analyzing data model: {page_info['title']}"
+            entity_content = "\n\n".join(
+                f"=== {fp} ===\n{content}" for fp, content in files["entities"]
+            )[:40000]
+            enum_content = "\n\n".join(
+                f"=== {fp} ===\n{content}" for fp, content in files["enums"]
+            )[:20000]
+            dto_content = "\n\n".join(
+                f"=== {fp} ===\n{content}" for fp, content in files["dtos"]
+            )[:40000]
+
+            cached = _round_cache_read(job, page_id, "round2_data.md")
+            if cached:
+                data_model_analysis = cached
+                logger.info(f"[{job_id}] Round 2 (data model) cache hit for {page_info['title']}: {len(cached)} chars")
+            elif entity_content or enum_content or dto_content:
+                r2_template = wiki_prompts.load("round2_data_model")
+                r2_prompt = r2_template.format(
+                    page_title=page_info["title"],
+                    entity_content=entity_content or "(no entities found)",
+                    enum_content=enum_content or "(no enums found)",
+                    dto_content=dto_content or "(no DTOs found)",
+                )
+                data_model_analysis = await call_llm(request.provider, request.model, append_guidance(r2_prompt, job.guidance), cwd=repo_path)
+                logger.info(f"[{job_id}] Round 2 (data model) done for {page_info['title']}: {len(data_model_analysis)} chars")
+                _round_cache_save(job, page_id, "round2_data.md", data_model_analysis)
+            else:
+                data_model_analysis = "(No entities, enums, or DTOs found for this module)"
+
+            # --- RAG supplement (no-op for tool-capable providers) ---
+            rag_context = ""
+            if rag is not None:
+                try:
+                    rag_query = f"Integration, dependencies, and cross-module usage of {page_info['title']}"
+                    retrieved = rag(rag_query, language=request.language)
+                    if retrieved and retrieved[0].documents:
+                        docs = retrieved[0].documents
+                        context_parts = []
+                        for doc in docs[:15]:
+                            fp = doc.meta_data.get('file_path', 'unknown')
+                            if fp not in [f for f, _ in sum(files.values(), [])]:
+                                context_parts.append(f"## File: {fp}\n{doc.text}")
+                        rag_context = "\n\n---\n\n".join(context_parts)
+                except Exception as e:
+                    logger.warning(f"[{job_id}] RAG retrieval failed for {page_id}: {e}")
+
+            # --- Round 3: Cross-module relations ---
+            relations_analysis = "(No cross-module data available)"
+            catalog_text = "(No page catalog available)"
+            if callgraph and page_catalog:
+                from api.wiki_analysis import format_callgraph_for_page
+                job.current_step = f"Analyzing relations: {page_info['title']}"
+                page_pkgs = page_info.get("packages", [])
+                callgraph_context = format_callgraph_for_page(page_pkgs, callgraph, page_catalog)
+                catalog_text = '\n'.join(f"- [{title}](./{ pid}.md) — packages: {pkg}"
+                                         for pkg, (pid, title) in page_catalog.items() if pkg)
+
+                cached = _round_cache_read(job, page_id, "round3_relations.md")
+                if cached:
+                    relations_analysis = cached
+                    logger.info(f"[{job_id}] Round 3 (relations) cache hit for {page_info['title']}: {len(cached)} chars")
+                elif callgraph_context and callgraph_context != "(No cross-module dependencies detected)":
+                    r3_template = wiki_prompts.load("round3_relations")
+                    r3_prompt = r3_template.format(
+                        page_title=page_info["title"],
+                        callgraph_context=callgraph_context,
+                        page_catalog=catalog_text,
+                    )
+                    relations_analysis = await call_llm(request.provider, request.model, append_guidance(r3_prompt, job.guidance), cwd=repo_path)
+                    logger.info(f"[{job_id}] Round 3 (relations) done for {page_info['title']}: {len(relations_analysis)} chars")
+                    _round_cache_save(job, page_id, "round3_relations.md", relations_analysis)
+
+            # --- Round 4: Compose final page ---
+            job.current_step = f"Writing: {page_info['title']}"
+            cached = _round_cache_read(job, page_id, "round4_compose.md")
+            if cached:
+                content = cached
+                logger.info(f"[{job_id}] Round 4 (compose) cache hit for {page_info['title']}: {len(cached)} chars")
+            else:
+                r4_template = wiki_prompts.load("round4_compose")
+                r4_prompt = r4_template.format(
+                    page_title=page_info["title"],
+                    api_analysis=api_analysis[:40000],
+                    data_model_analysis=data_model_analysis[:30000],
+                    relations_analysis=relations_analysis[:20000],
+                    rag_context=rag_context[:15000],
+                    source_files_list=source_files_list,
+                    language_name=get_language_name(request.language),
+                    page_catalog=catalog_text,
+                )
+                content = await call_llm(request.provider, request.model, append_guidance(r4_prompt, job.guidance), cwd=repo_path)
+                logger.info(f"[{job_id}] Round 4 (compose) done for {page_info['title']}: {len(content)} chars")
+                _round_cache_save(job, page_id, "round4_compose.md", content)
+
+            # --- Round 5: Enhancement (if thin) ---
+            if len(content) < 15000 and total_files > 5:
+                job.current_step = f"Enhancing: {page_info['title']}"
+                cached = _round_cache_read(job, page_id, "round5_enhance.md")
+                if cached:
+                    content = cached
+                    logger.info(f"[{job_id}] Round 5 (enhance) cache hit for {page_info['title']}: {len(cached)} chars")
+                else:
+                    enhance_template = wiki_prompts.load("page_enhance")
+                    enhance_prompt = enhance_template.format(
+                        current_content=content,
+                        additional_context=rag_context[:20000],
+                        language_name=get_language_name(request.language),
+                    )
+                    content = await call_llm(request.provider, request.model, append_guidance(enhance_prompt, job.guidance), cwd=repo_path)
+                    logger.info(f"[{job_id}] Enhancement done for {page_info['title']}: {len(content)} chars")
+                    _round_cache_save(job, page_id, "round5_enhance.md", content)
+
+            # Save result
+            job.pages[page_id].status = "completed"
+            job.pages[page_id].content = content
+
+            for p in job.wiki_structure["pages"]:
+                if p["id"] == page_id:
+                    p["content"] = content
+                    break
+
+            job.pages_completed += 1
+            job.progress_pct = 0.3 + 0.6 * (job.pages_completed / job.pages_total)
+            job.updated_at = __import__('time').time()
+            _save_page_md(job, page_id, content)
+            _save_manifest(job)
+            logger.info(f"[{job_id}] Deep page completed: {page_info['title']} ({job.pages_completed}/{job.pages_total})")
+
+        except Exception as e:
+            logger.error(f"[{job_id}] Deep page generation failed for {page_id}: {e}", exc_info=True)
+            job.pages[page_id].status = "failed"
+            job.pages[page_id].error = str(e)
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Cross-reference page generation
+# ---------------------------------------------------------------------------
+
+CROSS_CUTTING_SECTION_ID = "section-cross-cutting"
+
+
+def _attach_to_cross_cutting(job, page_id: str) -> None:
+    """Ensure the manifest has a 'Cross-cutting' section claiming this synthesis page.
+
+    Without this, synthesis pages (Architecture Overview / API Reference / Business Flows /
+    Data Aggregation Patterns) become orphans — in wiki_structure.pages but not in any
+    section.pages list — so they're invisible in the frontend tree view.
+    """
+    ws = job.wiki_structure
+    if not ws:
+        return
+    sections = ws.setdefault("sections", [])
+    root = ws.setdefault("rootSections", [s["id"] for s in sections])
+    section = next((s for s in sections if s["id"] == CROSS_CUTTING_SECTION_ID), None)
+    if section is None:
+        section = {
+            "id": CROSS_CUTTING_SECTION_ID,
+            "title": "Cross-cutting",
+            "pages": [],
+        }
+        sections.insert(0, section)
+        if CROSS_CUTTING_SECTION_ID not in root:
+            root.insert(0, CROSS_CUTTING_SECTION_ID)
+    if page_id not in section["pages"]:
+        section["pages"].append(page_id)
+
+
+async def generate_cross_references(
+    job_id: str, job, analysis_report: str, request,
+    callgraph: Dict[str, Any] = None,
+    page_catalog: Dict[str, tuple] = None,
+    repo_path: Optional[str] = None,
+):
+    """Generate Architecture Overview, Business Flows, and API Reference pages."""
+    from api.wiki_generator import PageStatus, _save_manifest, _save_page_md, MIN_PAGE_CHARS
+    import json as _json
+
+    logger.info(f"[{job_id}] Generating cross-reference pages")
+
+    def _synth_already_done(synth_id: str) -> bool:
+        """Skip a synthesis page if it's already saved on disk with full content."""
+        existing = wiki_storage.read_page(
+            job.owner, job.repo, job.repo_type, job.language, synth_id,
+        )
+        if existing and len(existing) >= MIN_PAGE_CHARS:
+            # Ensure it's tracked in job state (in case this is a resume).
+            if synth_id not in job.pages:
+                # Look up title from wiki_structure if present.
+                title = next(
+                    (p.get("title", synth_id) for p in job.wiki_structure["pages"] if p["id"] == synth_id),
+                    synth_id,
+                )
+                job.pages[synth_id] = PageStatus(
+                    page_id=synth_id, title=title,
+                    status="completed", content=existing,
+                )
+            logger.info(f"[{job_id}] Skipping already-present synthesis page: {synth_id}")
+            return True
+        return False
+
+    page_summaries = []
+    for pid, ps in job.pages.items():
+        if ps.status == "completed" and ps.content:
+            summary = ps.content[:500].replace('\n', ' ')
+            page_summaries.append(f"- **{ps.title}**: {summary}...")
+
+    # Build catalog text for prompts
+    catalog_text = ""
+    if page_catalog:
+        catalog_text = '\n'.join(f"- [{title}](./{pid}.md) — package: {pkg}"
+                                 for pkg, (pid, title) in page_catalog.items())
+
+    # Callgraph summary for prompts
+    callgraph_summary = ""
+    if callgraph:
+        cg_lines = []
+        for pkg, deps in callgraph.items():
+            calls = deps.get("calls", [])
+            called_by = deps.get("called_by", [])
+            if calls or called_by:
+                cg_lines.append(f"{pkg}: calls=[{','.join(calls)}] called_by=[{','.join(called_by)}]")
+        callgraph_summary = '\n'.join(cg_lines)
+
+    # Architecture Overview
+    arch_page_id = "architecture-overview"
+    if not _synth_already_done(arch_page_id):
+        job.current_step = "Generating Architecture Overview"
+        job.updated_at = __import__('time').time()
+        arch_template = wiki_prompts.load("arch_overview")
+        arch_prompt = arch_template.format(
+            project_title=job.wiki_structure["title"],
+            page_summaries='\n'.join(page_summaries),
+            callgraph_summary=callgraph_summary or "(No callgraph data)",
+            page_catalog=catalog_text or "(No page catalog)",
+            language_name=get_language_name(request.language),
+        )
+        arch_content = await call_llm(request.provider, request.model, append_guidance(arch_prompt, job.guidance), cwd=repo_path)
+
+        # Only append to wiki_structure if not already present.
+        if not any(p["id"] == arch_page_id for p in job.wiki_structure["pages"]):
+            job.wiki_structure["pages"].insert(0, {
+                "id": arch_page_id,
+                "title": "Architecture Overview",
+                "content": arch_content,
+                "filePaths": [],
+                "importance": "high",
+                "relatedPages": [p["id"] for p in job.wiki_structure["pages"][1:5]],
+            })
+        job.pages[arch_page_id] = PageStatus(
+            page_id=arch_page_id, title="Architecture Overview",
+            status="completed", content=arch_content
+        )
+        job.pages_total += 1
+        job.pages_completed += 1
+        _attach_to_cross_cutting(job, arch_page_id)
+        _save_page_md(job, arch_page_id, arch_content)
+        _save_manifest(job)
+        logger.info(f"[{job_id}] Architecture Overview generated: {len(arch_content)} chars")
+
+    # API Reference
+    api_page_id = "api-reference"
+    if not _synth_already_done(api_page_id):
+        job.current_step = "Generating API Reference"
+        job.updated_at = __import__('time').time()
+
+        endpoint_lines = [line.strip() for line in analysis_report.split('\n')
+                          if re.match(r'\s*(GET|POST|PUT|DELETE|PATCH|ANY)\s+/', line)]
+        endpoint_list = '\n'.join(endpoint_lines) if endpoint_lines else "No REST endpoints found in analysis."
+
+        api_template = wiki_prompts.load("api_reference")
+        api_prompt = api_template.format(
+            endpoint_list=endpoint_list,
+            language_name=get_language_name(request.language),
+        )
+        api_content = await call_llm(request.provider, request.model, append_guidance(api_prompt, job.guidance), cwd=repo_path)
+
+        if not any(p["id"] == api_page_id for p in job.wiki_structure["pages"]):
+            job.wiki_structure["pages"].append({
+                "id": api_page_id,
+                "title": "API Reference",
+                "content": api_content,
+                "filePaths": [],
+                "importance": "high",
+                "relatedPages": [],
+            })
+        job.pages[api_page_id] = PageStatus(
+            page_id=api_page_id, title="API Reference",
+            status="completed", content=api_content
+        )
+        job.pages_total += 1
+        job.pages_completed += 1
+        _attach_to_cross_cutting(job, api_page_id)
+        _save_page_md(job, api_page_id, api_content)
+        _save_manifest(job)
+        logger.info(f"[{job_id}] API Reference generated: {len(api_content)} chars")
+
+    # Business Flows
+    flows_page_id = "business-flows"
+    if callgraph_summary and not _synth_already_done(flows_page_id):
+        job.current_step = "Generating Business Flows"
+        job.updated_at = __import__('time').time()
+        flows_template = wiki_prompts.load("business_flows")
+        flows_prompt = flows_template.format(
+            project_title=job.wiki_structure["title"],
+            page_summaries='\n'.join(page_summaries),
+            callgraph_summary=callgraph_summary,
+            page_catalog=catalog_text,
+            language_name=get_language_name(request.language),
+        )
+        flows_content = await call_llm(request.provider, request.model, append_guidance(flows_prompt, job.guidance), cwd=repo_path)
+
+        if not any(p["id"] == flows_page_id for p in job.wiki_structure["pages"]):
+            job.wiki_structure["pages"].append({
+                "id": flows_page_id,
+                "title": "Business Flows",
+                "content": flows_content,
+                "filePaths": [],
+                "importance": "high",
+                "relatedPages": [],
+            })
+        job.pages[flows_page_id] = PageStatus(
+            page_id=flows_page_id, title="Business Flows",
+            status="completed", content=flows_content
+        )
+        job.pages_total += 1
+        job.pages_completed += 1
+        _attach_to_cross_cutting(job, flows_page_id)
+        _save_page_md(job, flows_page_id, flows_content)
+        _save_manifest(job)
+        logger.info(f"[{job_id}] Business Flows generated: {len(flows_content)} chars")
+
+    # Data Aggregation Patterns page (Fix C)
+    await _generate_data_aggregation_page(
+        job_id, job, request,
+        page_summaries=page_summaries,
+        page_catalog_text=catalog_text,
+        repo_path=repo_path,
+    )
+
+    # Phase 6: Page revision pass (cross-page knowledge propagation)
+    await _revise_all_pages(job_id, job, request, callgraph or {}, page_catalog or {}, repo_path=repo_path)
+
+    # INDEX page (programmatic, no LLM)
+    from api.wiki_postprocess import generate_index_page, backfill_cross_links
+    job.current_step = "Generating INDEX"
+    job.updated_at = __import__('time').time()
+    generate_index_page(job.owner, job.repo, job.repo_type, job.language)
+
+    # Backfill cross-links across all pages
+    if page_catalog:
+        job.current_step = "Backfilling cross-links"
+        backfill_cross_links(job.owner, job.repo, job.repo_type, job.language, page_catalog)
+
+    logger.info(f"[{job_id}] Cross-reference generation complete")
+
+
+# ---------------------------------------------------------------------------
+# Data Aggregation Patterns page (Fix C)
+# ---------------------------------------------------------------------------
+
+async def _generate_data_aggregation_page(
+    job_id: str, job, request,
+    page_summaries: List[str],
+    page_catalog_text: str,
+    repo_path: Optional[str] = None,
+):
+    """
+    Generate a Data Aggregation Patterns page that documents transitive
+    reference walking (how containers like install payloads, export snapshots,
+    etc. collect their contents by walking graph references).
+    """
+    from api.wiki_generator import PageStatus, _save_manifest, _save_page_md, MIN_PAGE_CHARS
+    import time as _time
+
+    agg_page_id = "data-aggregation-patterns"
+
+    # Idempotency — skip if already saved with full content.
+    existing = wiki_storage.read_page(
+        job.owner, job.repo, job.repo_type, job.language, agg_page_id,
+    )
+    if existing and len(existing) >= MIN_PAGE_CHARS:
+        if agg_page_id not in job.pages:
+            job.pages[agg_page_id] = PageStatus(
+                page_id=agg_page_id, title="Data Aggregation Patterns",
+                status="completed", content=existing,
+            )
+        logger.info(f"[{job_id}] Skipping already-present synthesis page: {agg_page_id}")
+        return
+
+    job.current_step = "Generating Data Aggregation Patterns"
+    job.updated_at = _time.time()
+
+    # Build an entity index by scanning all pages for entity names mentioned
+    # in the "Core Data Model" or "Data Model" sections. Falls back to page
+    # title + short summary per module.
+    entity_index_lines = []
+    for pid, ps in job.pages.items():
+        if ps.status != "completed" or not ps.content:
+            continue
+        # Use first 400 chars after any "data model" heading, else first 300 chars
+        content = ps.content
+        marker_idx = content.lower().find("data model")
+        if marker_idx > 0:
+            snippet = content[marker_idx:marker_idx + 800]
+        else:
+            snippet = content[:400]
+        snippet = snippet.replace("\n", " ")[:400]
+        entity_index_lines.append(f"- {ps.title}: {snippet}...")
+    entity_index = "\n".join(entity_index_lines)
+
+    prompt_template = wiki_prompts.load("data_aggregation")
+    prompt = prompt_template.format(
+        project_title=job.wiki_structure.get("title", "Project"),
+        page_summaries="\n".join(page_summaries),
+        entity_index=entity_index[:40000],
+        page_catalog=page_catalog_text,
+        language_name=get_language_name(request.language),
+    )
+
+    try:
+        content = await call_llm(request.provider, request.model, append_guidance(prompt, job.guidance), cwd=repo_path)
+    except Exception as e:
+        logger.error(f"[{job_id}] Data Aggregation Patterns page generation failed: {e}")
+        return
+
+    if not any(p["id"] == agg_page_id for p in job.wiki_structure["pages"]):
+        job.wiki_structure["pages"].append({
+            "id": agg_page_id,
+            "title": "Data Aggregation Patterns",
+            "content": content,
+            "filePaths": [],
+            "importance": "high",
+            "relatedPages": [],
+        })
+    job.pages[agg_page_id] = PageStatus(
+        page_id=agg_page_id,
+        title="Data Aggregation Patterns",
+        status="completed",
+        content=content,
+    )
+    job.pages_total += 1
+    job.pages_completed += 1
+    _attach_to_cross_cutting(job, agg_page_id)
+    _save_page_md(job, agg_page_id, content)
+    _save_manifest(job)
+    logger.info(f"[{job_id}] Data Aggregation Patterns page generated: {len(content)} chars")
+
+
+# ---------------------------------------------------------------------------
+# Phase 6: Page revision pass (cross-page knowledge propagation)
+# ---------------------------------------------------------------------------
+
+async def _revise_all_pages(
+    job_id: str, job, request,
+    callgraph: Dict[str, Any],
+    page_catalog: Dict[str, tuple],
+    repo_path: Optional[str] = None,
+):
+    """
+    Two-pass revision:
+    Pass 1: Extract key facts from each page (warnings, contracts, gotchas)
+    Pass 2: Revise each page with its neighbors' key facts
+    """
+    from api.wiki_generator import _save_page_md, _save_manifest
+    import time as _time
+
+    pages = job.wiki_structure.get("pages", [])
+    completed_pages = {pid: ps for pid, ps in job.pages.items()
+                       if ps.status == "completed" and ps.content}
+
+    if len(completed_pages) < 3:
+        logger.info(f"[{job_id}] Skipping revision pass — too few pages ({len(completed_pages)})")
+        return
+
+    logger.info(f"[{job_id}] Phase 6: Revision pass — {len(completed_pages)} pages")
+
+    # --- Pass 1: Extract key facts from each page ---
+    job.current_step = "Extracting key facts from all pages"
+    job.updated_at = _time.time()
+
+    extract_template = wiki_prompts.load("extract_key_facts")
+    key_facts: Dict[str, str] = {}  # page_id → bullet list of facts
+
+    for pid, ps in completed_pages.items():
+        if pid in ("architecture-overview", "api-reference", "business-flows", "INDEX"):
+            continue  # Skip synthesized pages
+
+        job.current_step = f"Extracting facts: {ps.title}"
+        job.updated_at = _time.time()
+
+        cached_facts = _round_cache_read(job, pid, "facts.md")
+        if cached_facts:
+            key_facts[pid] = cached_facts
+            logger.info(f"[{job_id}] Facts cache hit for {ps.title}: {len(cached_facts)} chars")
+            continue
+
+        prompt = extract_template.format(
+            page_title=ps.title,
+            page_content=ps.content[:20000],  # Cap to avoid huge prompts
+        )
+        try:
+            facts = await call_llm(request.provider, request.model, append_guidance(prompt, job.guidance), cwd=repo_path)
+            key_facts[pid] = facts
+            logger.info(f"[{job_id}] Extracted facts from {ps.title}: {len(facts)} chars")
+            _round_cache_save(job, pid, "facts.md", facts)
+        except Exception as e:
+            logger.warning(f"[{job_id}] Failed to extract facts from {ps.title}: {e}")
+            key_facts[pid] = ""
+
+    logger.info(f"[{job_id}] Pass 1 complete: extracted facts from {len(key_facts)} pages")
+
+    # Build package → page_id mapping for neighbor lookup
+    pkg_to_page: Dict[str, str] = {}
+    for p in pages:
+        for pkg in p.get("packages", []):
+            pkg_to_page[pkg] = p["id"]
+
+    # Build catalog text
+    catalog_text = '\n'.join(f"- [{title}](./{pid}.md) — package: {pkg}"
+                             for pkg, (pid, title) in page_catalog.items())
+
+    # Read business flows page for references
+    business_flows_content = ""
+    flows_ps = completed_pages.get("business-flows")
+    if flows_ps and flows_ps.content:
+        business_flows_content = flows_ps.content[:5000]
+
+    # --- Pass 2: Revise each page with neighbors' facts ---
+    revise_template = wiki_prompts.load("revise_page")
+    revised_count = 0
+
+    for pid, ps in completed_pages.items():
+        if pid in ("architecture-overview", "api-reference", "business-flows", "INDEX"):
+            continue
+
+        # Skip if this page was already revised in a prior run (the marker
+        # is touched after a successful revise write below).
+        if wiki_storage.has_revised_marker(
+            job.owner, job.repo, job.repo_type, job.language, pid,
+        ):
+            logger.info(f"[{job_id}] Skipping already-revised page: {ps.title}")
+            revised_count += 1
+            continue
+
+        job.current_step = f"Revising: {ps.title}"
+        job.updated_at = _time.time()
+
+        # Find this page's neighbor pages via callgraph
+        page_pkgs = []
+        for p in pages:
+            if p["id"] == pid:
+                page_pkgs = p.get("packages", [])
+                break
+
+        neighbor_pids = set()
+        for pkg in page_pkgs:
+            deps = callgraph.get(pkg, {})
+            for target_pkg in deps.get("calls", []):
+                target_pid = pkg_to_page.get(target_pkg)
+                if target_pid and target_pid != pid:
+                    neighbor_pids.add(target_pid)
+            for caller_pkg in deps.get("called_by", []):
+                caller_pid = pkg_to_page.get(caller_pkg)
+                if caller_pid and caller_pid != pid:
+                    neighbor_pids.add(caller_pid)
+
+        # Assemble neighbor facts
+        neighbor_facts_parts = []
+        for npid in neighbor_pids:
+            n_ps = completed_pages.get(npid)
+            facts = key_facts.get(npid, "")
+            if n_ps and facts:
+                neighbor_facts_parts.append(f"### From [{n_ps.title}](./{npid}.md):\n{facts}")
+
+        if not neighbor_facts_parts:
+            logger.debug(f"[{job_id}] No neighbor facts for {ps.title}, skipping revision")
+            continue
+
+        neighbor_facts = '\n\n'.join(neighbor_facts_parts)
+
+        # Find business flows mentioning this page
+        flows_refs = ""
+        if business_flows_content:
+            # Simple: check if page title appears in the flows page
+            if ps.title.lower() in business_flows_content.lower():
+                flows_refs = f"This module appears in [Business Flows](./business-flows.md). See the flows page for sequence diagrams."
+
+        prompt = revise_template.format(
+            page_title=ps.title,
+            page_content=ps.content[:30000],
+            neighbor_facts=neighbor_facts[:10000],
+            business_flows_refs=flows_refs or "(No business flows reference this module directly)",
+            page_catalog=catalog_text,
+        )
+
+        try:
+            revised_content = await call_llm(request.provider, request.model, append_guidance(prompt, job.guidance), cwd=repo_path)
+            if len(revised_content) > len(ps.content) * 0.8:  # Sanity check: revision shouldn't shrink page drastically
+                ps.content = revised_content
+                # Update in wiki_structure too
+                for p in job.wiki_structure["pages"]:
+                    if p["id"] == pid:
+                        p["content"] = revised_content
+                        break
+                _save_page_md(job, pid, revised_content)
+                wiki_storage.touch_revised_marker(
+                    job.owner, job.repo, job.repo_type, job.language, pid,
+                )
+                revised_count += 1
+                logger.info(f"[{job_id}] Revised {ps.title}: {len(revised_content)} chars (was {len(ps.content)})")
+            else:
+                logger.warning(f"[{job_id}] Revision for {ps.title} was too short ({len(revised_content)} vs {len(ps.content)}), keeping original")
+        except Exception as e:
+            logger.warning(f"[{job_id}] Failed to revise {ps.title}: {e}")
+
+    _save_manifest(job)
+    logger.info(f"[{job_id}] Phase 6 complete: revised {revised_count}/{len(completed_pages)} pages")
