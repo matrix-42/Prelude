@@ -170,7 +170,7 @@ async def call_llm(
 
 async def deep_generate_page(
     job_id: str, job, page_info: dict,
-    rag, repo_path: str, packages_data: dict,
+    repo_path: str, packages_data: dict,
     request, semaphore: asyncio.Semaphore,
     callgraph: Dict[str, Any] = None,
     page_catalog: Dict[str, str] = None,
@@ -259,22 +259,11 @@ async def deep_generate_page(
             else:
                 data_model_analysis = "(No entities, enums, or DTOs found for this module)"
 
-            # --- RAG supplement (no-op for tool-capable providers) ---
+            # Placeholder kept so Round 4's prompt still has a {rag_context}
+            # substitution target. RAG was removed when we locked to
+            # claude-code-subscription — the LLM's own Read/Grep/Glob tools
+            # supersede it.
             rag_context = ""
-            if rag is not None:
-                try:
-                    rag_query = f"Integration, dependencies, and cross-module usage of {page_info['title']}"
-                    retrieved = rag(rag_query, language=request.language)
-                    if retrieved and retrieved[0].documents:
-                        docs = retrieved[0].documents
-                        context_parts = []
-                        for doc in docs[:15]:
-                            fp = doc.meta_data.get('file_path', 'unknown')
-                            if fp not in [f for f, _ in sum(files.values(), [])]:
-                                context_parts.append(f"## File: {fp}\n{doc.text}")
-                        rag_context = "\n\n---\n\n".join(context_parts)
-                except Exception as e:
-                    logger.warning(f"[{job_id}] RAG retrieval failed for {page_id}: {e}")
 
             # --- Round 3: Cross-module relations ---
             relations_analysis = "(No cross-module data available)"

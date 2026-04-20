@@ -284,10 +284,8 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             logger.info(f"[{job_id}] Callgraph analysis complete: {len(callgraph)} packages with dependencies")
             job.progress_pct = 0.1
 
-        # The agentic claude-code-subscription provider does its own retrieval
-        # via Grep/Read/Glob against the target codebase, so no separate
-        # embedding/RAG step is needed.
-        rag = None
+        # claude-code-subscription does its own retrieval via Grep/Read/Glob
+        # against the target codebase — no separate embedding/RAG step needed.
         job.progress_pct = 0.3
 
         if job.status == JobStatus.CANCELLED:
@@ -520,7 +518,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
 
             logger.info(f"[{job_id}] Deep mode: generating {job.pages_total} pages (callgraph: {len(callgraph)} pkgs, catalog: {len(page_catalog)} entries)")
             tasks = [
-                deep_generate_page(job_id, job, p, rag, effective_repo_path,
+                deep_generate_page(job_id, job, p, effective_repo_path,
                                    packages_data, request, semaphore,
                                    callgraph=callgraph, page_catalog=page_catalog)
                 for p in wiki_structure["pages"]
