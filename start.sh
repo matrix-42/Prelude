@@ -51,5 +51,8 @@ echo "LLM provider: claude-code-subscription (Claude via CLI subprocess)"
 echo ""
 echo "Press Ctrl+C to stop."
 
-# Wait for either to exit
-wait -n
+# Wait for either to exit. `wait -n` needs bash 4.3+, but macOS ships 3.2 as
+# /bin/bash; poll both PIDs instead so we stay portable.
+while kill -0 "$BACKEND_PID" 2>/dev/null && kill -0 "$FRONTEND_PID" 2>/dev/null; do
+    sleep 1
+done
