@@ -76,4 +76,5 @@ certs/
 # Project-specific scratch: local test runs, design notes, validation reports.
 # Not useful to public consumers; kept local.
 docs/
+tmp/
 
