@@ -8,6 +8,7 @@ import ThemeToggle from '@/components/theme-toggle';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { RepoInfo } from '@/types/repoinfo';
 import getRepoUrl from '@/utils/getRepoUrl';
+import { backendWsUrl } from '@/utils/backendUrl';
 
 // Helper function to add tokens and other parameters to request body
 const addTokensToRequestBody = (
@@ -265,9 +266,7 @@ Give me the numbered list with brief descriptions for each slide. Be creative bu
 
       try {
         // Create WebSocket URL from the server base URL
-        const serverBaseUrl = process.env.SERVER_BASE_URL || 'http://localhost:8001';
-        const wsBaseUrl = serverBaseUrl.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
-        const wsUrl = `${wsBaseUrl}/ws/chat`;
+        const wsUrl = backendWsUrl('/ws/chat');
 
         // Create a new WebSocket connection
         const ws = new WebSocket(wsUrl);
@@ -540,10 +539,7 @@ Please return ONLY the HTML with no markdown formatting or code blocks. Just the
         let slideContent = '';
 
         try {
-          // Create WebSocket URL from the server base URL
-          const serverBaseUrl = process.env.SERVER_BASE_URL || 'http://localhost:8001';
-          const wsBaseUrl = serverBaseUrl.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
-          const wsUrl = `${wsBaseUrl}/ws/chat`;
+          const wsUrl = backendWsUrl('/ws/chat');
 
           // Create a new WebSocket connection
           const ws = new WebSocket(wsUrl);

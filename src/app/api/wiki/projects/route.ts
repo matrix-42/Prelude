@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { backendHttpUrl } from '@/utils/backendUrl';
 
 // This should match the expected structure from your Python backend
 interface ApiProcessedProject {
@@ -30,10 +31,8 @@ function isDeleteProjectCachePayload(obj: unknown): obj is DeleteProjectCachePay
   );
 }
 
-// Ensure this matches your Python backend configuration
-const PYTHON_BACKEND_URL = process.env.PYTHON_BACKEND_HOST || 'http://localhost:8001';
-const PROJECTS_API_ENDPOINT = `${PYTHON_BACKEND_URL}/api/processed_projects`;
-const CACHE_API_ENDPOINT = `${PYTHON_BACKEND_URL}/api/wiki_cache`;
+const PROJECTS_API_ENDPOINT = `${backendHttpUrl()}/api/processed_projects`;
+const CACHE_API_ENDPOINT = `${backendHttpUrl()}/api/wiki_cache`;
 
 export async function GET() {
   try {

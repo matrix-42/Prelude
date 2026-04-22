@@ -9,10 +9,28 @@
 set -e
 cd "$(dirname "$0")"
 
-# Load environment variables
-if [ -f .env ]; then
-    export $(grep -v '^#' .env | grep -v '^$' | xargs)
-fi
+# Load environment variables.
+# Convention: .env is the committed-template-friendly default; .env.local is
+# the per-machine override (both are gitignored). If both exist, .env is
+# loaded first and .env.local layers on top — matches Next.js's own .env
+# precedence so the Node + Python halves read the same values.
+load_env() {
+    [ -f "$1" ] || return 0
+    set -a
+    # shellcheck disable=SC1090
+    . "./$1"
+    set +a
+}
+load_env .env
+load_env .env.local
+
+# NEXT_PUBLIC_BACKEND_PORT is what the browser + Next.js code read to know
+# where FastAPI lives. On a same-host deploy it's always = PORT, so derive
+# it automatically if the user didn't set it explicitly.
+: "${PORT:=8001}"
+: "${FRONT_PORT:=3000}"
+: "${NEXT_PUBLIC_BACKEND_PORT:=$PORT}"
+export PORT FRONT_PORT NEXT_PUBLIC_BACKEND_PORT
 
 # Cleanup on exit
 cleanup() {
@@ -24,28 +42,28 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # Start backend (using venv created by uv)
-echo "Starting backend on port ${PORT:-8001}..."
-api/.venv/bin/python -m api.main --port ${PORT:-8001} &
+echo "Starting backend on port ${PORT}..."
+api/.venv/bin/python -m api.main --port "${PORT}" &
 BACKEND_PID=$!
 
 # Wait for backend to be ready
 for i in $(seq 1 30); do
-    if curl -s http://localhost:${PORT:-8001}/health > /dev/null 2>&1; then
+    if curl -s http://localhost:"${PORT}"/health > /dev/null 2>&1; then
         echo "Backend ready."
         break
     fi
     sleep 1
 done
 
-# Start frontend
-echo "Starting frontend on port 3000..."
+# Start frontend (FRONT_PORT is expanded by npm's /bin/sh runner via package.json)
+echo "Starting frontend on port ${FRONT_PORT}..."
 npm run dev &
 FRONTEND_PID=$!
 
 echo ""
 echo "Prelude running:"
-echo "  Frontend: http://localhost:3000"
-echo "  Backend:  http://localhost:${PORT:-8001}"
+echo "  Frontend: http://localhost:${FRONT_PORT}"
+echo "  Backend:  http://localhost:${PORT}"
 echo ""
 echo "LLM provider: claude-code-subscription (Claude via CLI subprocess)"
 echo ""
