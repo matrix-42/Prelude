@@ -1,6 +1,10 @@
 import type { NextConfig } from "next";
 
-const TARGET_SERVER_BASE_URL = process.env.SERVER_BASE_URL || 'http://localhost:8001';
+// next.config.ts is server-side Node (loaded at startup by Next.js),
+// so it always reaches FastAPI over loopback. Port comes from the same
+// env chain as the rest of the app: NEXT_PUBLIC_BACKEND_PORT (preferred),
+// else PORT, else 8001 as a last resort.
+const TARGET_SERVER_BASE_URL = `http://localhost:${process.env.NEXT_PUBLIC_BACKEND_PORT || process.env.PORT || '8001'}`;
 
 const nextConfig: NextConfig = {
   /* config options here */
