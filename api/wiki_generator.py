@@ -83,15 +83,12 @@ class WikiGenerateRequest(BaseModel):
     provider: str = "claude-code-subscription"
     model: Optional[str] = None
     language: str = "en"
-    # Tier-driven replacement for the old is_comprehensive / deep_mode flags.
-    # "large"  → WebService-style: structure_deep.md, analysis_report, 15-30 pages
-    #            including 4 cross-cutting synth pages (arch/api/biz-flow/data-agg)
-    # "medium" → structure.md with a condensed budget (~6 content pages + 1 synth)
-    # "small"  → structure.md with 1-2 content pages, no synth
-    # Single-module generator calls default to "large" (matches legacy behaviour).
+    # Tier is NOT accepted from callers — backend always computes it from file count.
+    # This field exists only so the orchestrator can read the computed value back after
+    # start_generation() returns.  Any value set here is overridden.
     tier: str = "large"
-    # Optional budget override: if set, takes precedence over the tier default.
-    # Format is the page-count range string the structure prompt expects (e.g. "6-8").
+    # Optional page-count budget hint for the structure prompt (e.g. "6-8").
+    # Intended for the multi-module orchestrator (internal use only — never from frontend).
     page_count: Optional[str] = None
     excluded_dirs: Optional[str] = None
     excluded_files: Optional[str] = None
@@ -391,7 +388,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                         content = wiki_storage.read_page(
                             job.owner, job.repo, job.repo_type, job.language, pid
                         )
-                        if content and len(content) >= MIN_PAGE_CHARS:
+                        if content and len(content) >= _MIN_PAGE_CHARS_BY_TIER.get(job.tier, MIN_PAGE_CHARS):
                             page["content"] = content
                             job.pages[pid] = PageStatus(
                                 page_id=pid, title=page.get("title", pid),
