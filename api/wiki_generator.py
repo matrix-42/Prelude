@@ -165,11 +165,15 @@ def _save_manifest(job: WikiJob):
         logger.error(f"Failed to save manifest: {e}")
 
 
-# A real page routinely comes out > 20 KB. Anything under this floor is almost
-# certainly a degraded LLM response — e.g. a "Permission needed to write to…"
-# stub the CLI emitted after failing to call a disallowed Write tool. Reject
-# those so the resume path regenerates them on the next run.
-MIN_PAGE_CHARS = 3000
+# Guard against degraded LLM responses (e.g. "Permission needed to write to…"
+# stubs). Floors are per-tier: large pages routinely exceed 20 KB; small/medium
+# pages on minimal repos can legitimately be 1-2 KB.
+_MIN_PAGE_CHARS_BY_TIER: dict[str, int] = {
+    "large": 3000,
+    "medium": 800,
+    "small": 400,
+}
+MIN_PAGE_CHARS = 3000  # kept for the resume-check path (large-tier default)
 
 
 _LLM_PREAMBLE_PATTERNS = (
@@ -216,12 +220,13 @@ def _strip_llm_preamble(content: str) -> str:
 
 
 def _save_page_md(job: WikiJob, page_id: str, content: str):
-    """Write a single page's markdown to disk. Rejects stubs below MIN_PAGE_CHARS."""
+    """Write a single page's markdown to disk. Rejects stubs below the tier floor."""
     content = _strip_llm_preamble(content)
-    if len(content) < MIN_PAGE_CHARS:
+    floor = _MIN_PAGE_CHARS_BY_TIER.get(job.tier, MIN_PAGE_CHARS)
+    if len(content) < floor:
         logger.warning(
             f"[{job.job_id}] Refusing to save stub page {page_id!r} "
-            f"({len(content)} chars < {MIN_PAGE_CHARS} floor). "
+            f"({len(content)} chars < {floor} floor for tier={job.tier!r}). "
             f"Marking as failed so resume will regenerate. Content head: "
             f"{content[:200]!r}"
         )
@@ -319,6 +324,23 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             repo_path = save_repo_dir
             logger.info(f"[{job_id}] Using cloned repo at {repo_path}")
         file_tree, readme = fetch_local_repo_structure(repo_path, excluded_dirs=ph1_excluded_dirs)
+
+        # Backend always determines tier from actual file count — callers (including
+        # the frontend) must not rely on their hint being honoured.  Mirrors the
+        # classify_tier() thresholds in wiki_modules.py.
+        _file_count = file_tree.count("\n")
+        _natural_tier = (
+            "small"  if _file_count <  30  else
+            "medium" if _file_count < 300  else
+            "large"
+        )
+        if request.tier != _natural_tier:
+            logger.info(
+                f"[{job_id}] Tier: {request.tier!r} → {_natural_tier!r} "
+                f"(backend-computed from {_file_count} files)"
+            )
+            request = request.model_copy(update={"tier": _natural_tier})
+            job.tier = _natural_tier
 
         if len(file_tree) > MAX_FILE_TREE_CHARS:
             file_tree = file_tree[:MAX_FILE_TREE_CHARS] + "\n... (file tree truncated)"

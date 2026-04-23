@@ -261,11 +261,6 @@ export default function RepoWikiPage() {
   // Default branch state
   const [defaultBranch, setDefaultBranch] = useState<string>('main');
 
-  // Legacy query-param escape hatch: ?deep_mode=true used to force the
-  // package-aware pipeline. Under the tier-driven model, that's just
-  // tier=large — which is already the default for comprehensive view.
-  // We honour the URL param by forcing "large" regardless of the toggle.
-  const forceLargeTier = searchParams.get('deep_mode') === 'true';
   const [currentJobId, setCurrentJobId] = useState<string | null>(null);
   const pollingRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -311,9 +306,6 @@ export default function RepoWikiPage() {
         provider: 'claude-code-subscription',
         model: 'sonnet',
         language,
-        // Tier-driven (replaces legacy is_comprehensive / deep_mode).
-        // Toggle maps: comprehensive view → "large" (full wiki), else → "medium".
-        tier: isComprehensiveView ? 'large' : 'medium',
       };
       if (effectiveRepoInfo.type === 'local' && effectiveRepoInfo.localPath) {
         requestBody.local_path = effectiveRepoInfo.localPath;
@@ -325,7 +317,6 @@ export default function RepoWikiPage() {
       if (modelExcludedFiles) requestBody.excluded_files = modelExcludedFiles;
       if (modelIncludedDirs) requestBody.included_dirs = modelIncludedDirs;
       if (modelIncludedFiles) requestBody.included_files = modelIncludedFiles;
-      if (forceLargeTier) requestBody.tier = 'large';
       // Only send custom_guidance when it differs from the on-disk file.
       // Otherwise leave it out so the backend reads the file itself.
       if (guidanceText.trim() && guidanceText !== guidanceFileText) {
@@ -898,7 +889,6 @@ export default function RepoWikiPage() {
           text: guidanceText,
           provider: 'claude-code-subscription',
           model: 'sonnet',
-          tier: 'large',
         }),
       });
       if (!res.ok) throw new Error(`regenerate failed: ${res.status}`);
