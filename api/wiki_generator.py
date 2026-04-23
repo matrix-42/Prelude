@@ -322,19 +322,31 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             logger.info(f"[{job_id}] Using cloned repo at {repo_path}")
         file_tree, readme = fetch_local_repo_structure(repo_path, excluded_dirs=ph1_excluded_dirs)
 
-        # Backend always determines tier from actual file count — callers (including
-        # the frontend) must not rely on their hint being honoured.  Mirrors the
-        # classify_tier() thresholds in wiki_modules.py.
-        _file_count = file_tree.count("\n")
-        _natural_tier = (
-            "small"  if _file_count <  30  else
-            "medium" if _file_count < 300  else
-            "large"
+        # Backend always determines tier from source-file count.
+        # Uses classify_tier() from wiki_modules (single source of truth).
+        # "skip" is floored to "small" here — the caller explicitly requested
+        # generation, so we always produce at least a 1-page overview.
+        # Count only source-code files (exclude docs, lock files, configs,
+        # assets) to avoid inflating the count for e.g. Node.js repos.
+        _SOURCE_EXTS = {
+            ".py", ".java", ".kt", ".scala", ".go", ".rs",
+            ".ts", ".tsx", ".js", ".jsx",
+            ".c", ".cpp", ".cc", ".h", ".hpp",
+            ".cs", ".rb", ".php", ".swift",
+            ".sh", ".bash",
+        }
+        _src_count = sum(
+            1 for line in file_tree.splitlines()
+            if any(line.rstrip().endswith(ext) for ext in _SOURCE_EXTS)
         )
+        from api.wiki_modules import classify_tier as _classify_tier
+        _natural_tier = _classify_tier(_src_count)
+        if _natural_tier == "skip":
+            _natural_tier = "small"  # user explicitly requested generation → always ≥ 1 page
         if request.tier != _natural_tier:
             logger.info(
                 f"[{job_id}] Tier: {request.tier!r} → {_natural_tier!r} "
-                f"(backend-computed from {_file_count} files)"
+                f"({_src_count} source files)"
             )
             request = request.model_copy(update={"tier": _natural_tier})
             job.tier = _natural_tier
