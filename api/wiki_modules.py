@@ -377,17 +377,20 @@ def render_mechanical_index(
         lines.append("")
 
     if pages_from_manifest:
-        lines.append("## Pages")
-        lines.append("")
-        for p in pages_from_manifest:
-            pid = p.get("id", "")
-            title = p.get("title", pid or "Untitled")
-            desc = (p.get("description") or "").strip().replace("\n", " ")
-            if desc:
-                lines.append(f"- [{title}](./{pid}.md) — {desc}")
-            else:
-                lines.append(f"- [{title}](./{pid}.md)")
-        lines.append("")
+        synth_slugs = set(module.get("synth_pages") or [])
+        content_pages = [p for p in pages_from_manifest if p.get("id", "") not in synth_slugs]
+        if content_pages:
+            lines.append("## Pages")
+            lines.append("")
+            for p in content_pages:
+                pid = p.get("id", "")
+                title = p.get("title", pid or "Untitled")
+                desc = (p.get("description") or "").strip().replace("\n", " ")
+                if desc:
+                    lines.append(f"- [{title}](./{pid}.md) — {desc}")
+                else:
+                    lines.append(f"- [{title}](./{pid}.md)")
+            lines.append("")
     elif module.get("content_pages", 0):
         # Manifest not yet written — fall back to the planned count
         lines.append("## Pages")
