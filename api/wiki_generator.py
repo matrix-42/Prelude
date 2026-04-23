@@ -322,6 +322,33 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             logger.info(f"[{job_id}] Using cloned repo at {repo_path}")
         file_tree, readme = fetch_local_repo_structure(repo_path, excluded_dirs=ph1_excluded_dirs)
 
+        # Auto-detect multi-module layout.  If the repo has ≥2 qualifying
+        # sub-directories (each with a build descriptor or ≥5 source files),
+        # delegate to the multi-module orchestrator.  Single-module dirs and
+        # flat repos fall through to the single-repo path below.
+        from api.wiki_modules import discover_modules as _discover_modules
+        _modules = _discover_modules(
+            Path(repo_path),
+            top_level_excludes=(
+                [unquote(d) for d in request.excluded_dirs.split('\n') if d.strip()]
+                if request.excluded_dirs else None
+            ),
+        )
+        if len(_modules) >= 2:
+            logger.info(
+                f"[{job_id}] Multi-module repo detected: "
+                f"{[m['display_name'] for m in _modules]}"
+            )
+            job.status = JobStatus.GENERATING_PAGES
+            job.current_step = "Multi-module generation"
+            from api.wiki_orchestrator import run_multi_module_wiki
+            await run_multi_module_wiki(job_id, job, request, repo_path, _modules)
+            job.status = JobStatus.COMPLETED
+            job.progress_pct = 1.0
+            job.current_step = "Completed"
+            job.updated_at = time.time()
+            return
+
         # Backend always determines tier from source-file count.
         # Uses classify_tier() from wiki_modules (single source of truth).
         # "skip" is floored to "small" here — the caller explicitly requested
