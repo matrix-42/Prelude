@@ -406,17 +406,23 @@ def list_all_wikis() -> List[Dict[str, str]]:
     wikis = []
     for entry in os.listdir(cache_root):
         full = os.path.join(cache_root, entry)
-        if os.path.isdir(full) and os.path.exists(os.path.join(full, "manifest.json")):
-            # Parse the directory name: {repo_type}__{owner}__{repo}__{language}
-            parts = entry.split("__")
-            if len(parts) >= 4:
-                wikis.append({
-                    "key": entry,
-                    "repo_type": parts[0],
-                    "owner": parts[1],
-                    "repo": parts[2],
-                    "language": parts[3],
-                })
+        if not os.path.isdir(full):
+            continue
+        has_manifest = os.path.exists(os.path.join(full, "manifest.json"))
+        has_generation = os.path.exists(os.path.join(full, "generation.yaml"))
+        if not (has_manifest or has_generation):
+            continue
+        # Parse the directory name: {repo_type}__{owner}__{repo}__{language}
+        parts = entry.split("__")
+        if len(parts) >= 4:
+            wikis.append({
+                "key": entry,
+                "repo_type": parts[0],
+                "owner": parts[1],
+                "repo": parts[2],
+                "language": parts[3],
+                "multi_module": has_generation and not has_manifest,
+            })
     return wikis
 
 

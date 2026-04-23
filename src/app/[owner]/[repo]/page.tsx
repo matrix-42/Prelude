@@ -89,8 +89,8 @@ const wikiStyles = `
 `;
 
 // Helper function to generate cache key for localStorage
-const getCacheKey = (owner: string, repo: string, repoType: string, language: string, isComprehensive: boolean = true): string => {
-  return `prelude_cache_${repoType}_${owner}_${repo}_${language}_${isComprehensive ? 'comprehensive' : 'concise'}`;
+const getCacheKey = (owner: string, repo: string, repoType: string, language: string): string => {
+  return `prelude_cache_${repoType}_${owner}_${repo}_${language}`;
 };
 
 // Helper function to add tokens and other parameters to request body
@@ -246,10 +246,6 @@ export default function RepoWikiPage() {
   const [modelIncludedFiles, setModelIncludedFiles] = useState(includedFiles);
 
 
-  // Wiki type state - default to comprehensive view
-  const isComprehensiveParam = searchParams.get('comprehensive') !== 'false';
-  const [isComprehensiveView, setIsComprehensiveView] = useState(isComprehensiveParam);
-
   // Create a flag to ensure the effect only runs once
   const effectRan = React.useRef(false);
 
@@ -261,10 +257,6 @@ export default function RepoWikiPage() {
   // Default branch state
   const [defaultBranch, setDefaultBranch] = useState<string>('main');
 
-  // Legacy query-param escape hatch: ?deep_mode=true used to force the
-  // package-aware pipeline. Under the tier-driven model, that's just
-  // tier=large — which is already the default for comprehensive view.
-  // We honour the URL param by forcing "large" regardless of the toggle.
   const forceLargeTier = searchParams.get('deep_mode') === 'true';
   const [currentJobId, setCurrentJobId] = useState<string | null>(null);
   const pollingRef = useRef<NodeJS.Timeout | null>(null);
@@ -311,9 +303,6 @@ export default function RepoWikiPage() {
         provider: 'claude-code-subscription',
         model: 'sonnet',
         language,
-        // Tier-driven (replaces legacy is_comprehensive / deep_mode).
-        // Toggle maps: comprehensive view → "large" (full wiki), else → "medium".
-        tier: isComprehensiveView ? 'large' : 'medium',
       };
       if (effectiveRepoInfo.type === 'local' && effectiveRepoInfo.localPath) {
         requestBody.local_path = effectiveRepoInfo.localPath;
@@ -401,9 +390,9 @@ export default function RepoWikiPage() {
       setError(err instanceof Error ? err.message : 'Failed to start generation');
       setIsLoading(false);
     }
-  }, [effectiveRepoInfo, language, isComprehensiveView, currentToken,
+  }, [effectiveRepoInfo, language, currentToken,
       modelExcludedDirs, modelExcludedFiles, modelIncludedDirs, modelIncludedFiles, currentPageId,
-      guidanceText, guidanceFileText, guidanceSaveOnRun, useDeepMode]);
+      guidanceText, guidanceFileText, guidanceSaveOnRun]);
 
   // Cleanup polling on unmount
   useEffect(() => {
@@ -574,7 +563,6 @@ export default function RepoWikiPage() {
         language: language,
         provider: 'claude-code-subscription',
         model: 'sonnet',
-        comprehensive: isComprehensiveView.toString(),
         authorization_code: authCode,
       });
 
@@ -640,7 +628,7 @@ export default function RepoWikiPage() {
     console.log('Refreshing context. Server cache will be overwritten upon new generation if not cleared.');
 
     // Clear the localStorage cache (if any remnants or if it was used before this change)
-    const localStorageCacheKey = getCacheKey(effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, language, isComprehensiveView);
+    const localStorageCacheKey = getCacheKey(effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, language);
     localStorage.removeItem(localStorageCacheKey);
 
     // Allow the main data loading useEffect to run again
@@ -654,7 +642,7 @@ export default function RepoWikiPage() {
     setEmbeddingError(false);
     setIsLoading(true);
     setLoadingMessage(messages.loading?.initializing || 'Initializing context generation...');
-  }, [effectiveRepoInfo, language, messages.loading, modelExcludedDirs, modelExcludedFiles, isComprehensiveView, authCode, authRequired]);
+  }, [effectiveRepoInfo, language, messages.loading, modelExcludedDirs, modelExcludedFiles, authCode, authRequired]);
 
   // Start context generation when component mounts
   useEffect(() => {
@@ -670,7 +658,6 @@ export default function RepoWikiPage() {
             repo: effectiveRepoInfo.repo,
             repo_type: effectiveRepoInfo.type,
             language: language,
-            comprehensive: isComprehensiveView.toString(),
           });
           const response = await fetch(`/api/wiki_cache?${params.toString()}`);
 
@@ -840,7 +827,7 @@ export default function RepoWikiPage() {
     }
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveRepoInfo, effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, language, messages.loading?.fetchingCache, isComprehensiveView, startBackendGeneration]);
+  }, [effectiveRepoInfo, effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, language, messages.loading?.fetchingCache, startBackendGeneration]);
 
   // Load stored guidance for this repo identity (any repo type).
   useEffect(() => {
@@ -1075,18 +1062,6 @@ export default function RepoWikiPage() {
               {gitInfo && <GitBanner git={gitInfo} variant="full" className="mb-3" />}
 
 
-              {/* Wiki Type Indicator */}
-              <div className="mb-3 flex items-center text-xs text-[var(--muted)]">
-                <span className="mr-2">Detail Level:</span>
-                <span className={`px-2 py-0.5 rounded-full ${isComprehensiveView
-                  ? 'bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] border border-[var(--accent-primary)]/30'
-                  : 'bg-[var(--background)] text-[var(--foreground)] border border-[var(--border-color)]'}`}>
-                  {isComprehensiveView
-                    ? (messages.form?.comprehensive || 'Comprehensive')
-                    : (messages.form?.concise || 'Concise')}
-                </span>
-              </div>
-
               {/* Refresh Wiki button */}
               <div className="mb-3">
                 <button
@@ -1226,8 +1201,6 @@ export default function RepoWikiPage() {
       <ModelSelectionModal
         isOpen={isModelSelectionModalOpen}
         onClose={() => setIsModelSelectionModalOpen(false)}
-        isComprehensiveView={isComprehensiveView}
-        setIsComprehensiveView={setIsComprehensiveView}
         showFileFilters={true}
         excludedDirs={modelExcludedDirs}
         setExcludedDirs={setModelExcludedDirs}
@@ -1238,7 +1211,6 @@ export default function RepoWikiPage() {
         includedFiles={modelIncludedFiles}
         setIncludedFiles={setModelIncludedFiles}
         onApply={confirmRefresh}
-        showWikiType={true}
         showTokenInput={effectiveRepoInfo.type !== 'local' && !currentToken} // Show token input if not local and no current token
         repositoryType={effectiveRepoInfo.type as 'github' | 'gitlab' | 'bitbucket'}
         authRequired={authRequired}
