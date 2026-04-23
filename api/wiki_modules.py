@@ -56,11 +56,22 @@ CONTENT_FORMULA_SRC = {
     "large":  "max(15, min(30, 10 + f // 100))",
 }
 
+
+# Page IDs (= on-disk filenames, hyphen-separated) of the synth pages
+# each tier produces.
+#   - medium: NONE. The concise structure pipeline's natural page-1 is
+#             already an "Architecture Overview" page — generating a
+#             second one via arch_overview_condensed would duplicate.
+#             Medium relies on structure pipeline output only.
+#             (arch_overview_condensed.md is kept on disk in case we
+#             want it back as part of a dedicated structure_medium.md.)
+#   - large:  structure_deep.md's output plan includes these four by
+#             name, and the generator writes them via rounds 1-4.
 SYNTH_PAGES = {
     "small":  [],
-    "medium": ["arch_overview_condensed"],
-    "large":  ["arch_overview", "api_reference",
-               "business_flows", "data_aggregation"],
+    "medium": [],
+    "large":  ["architecture-overview", "api-reference",
+               "business-flows", "data-aggregation-patterns"],
 }
 
 MIN_FILES_FOR_MODULE = 5
@@ -99,19 +110,28 @@ def discover_modules(
     top_level_excludes: Optional[list[str]] = None,
     nested_excludes: Optional[list[str]] = None,
     min_files: int = MIN_FILES_FOR_MODULE,
+    include: Optional[list[str]] = None,
 ) -> list[dict]:
     """Scan repo_path's direct children and return module descriptors.
 
     A directory is a module iff it has a build descriptor OR at least
     min_files source files (recursive, pruning nested_excludes).
+
+    If `include` is provided (list of module names — matched
+    case-insensitively against both display_name and lowercased name),
+    only modules in that set are returned. Useful for one-off scoped
+    runs ("regenerate only Coordinator") and for staged rollouts.
     """
     tle = top_level_excludes if top_level_excludes is not None else TOP_LEVEL_EXCLUDES
     ne = nested_excludes if nested_excludes is not None else NESTED_EXCLUDES
+    include_set = {s.lower() for s in include} if include else None
     modules = []
     for child in sorted(repo_path.iterdir()):
         if not child.is_dir() or child.name.startswith("."):
             continue
         if child.name in tle or child.name in ne:
+            continue
+        if include_set is not None and child.name.lower() not in include_set:
             continue
         fc = count_source_files(child, ne)
         hd = has_build_descriptor(child)
@@ -222,6 +242,10 @@ def _default_generation_plan(
             "module_min_files": MIN_FILES_FOR_MODULE,
             "top_level_excludes": list(TOP_LEVEL_EXCLUDES),
             "nested_excludes": list(NESTED_EXCLUDES),
+            # If set (non-empty), only these modules generate. Matched
+            # case-insensitively against directory names. Useful for
+            # scoped reruns; leave empty for whole-repo generation.
+            "include": [],
         },
         "tiers": {f"{k}_files": v for k, v in TIER_THRESHOLDS.items()},
         "content_pages": dict(CONTENT_FORMULA_SRC),
@@ -294,38 +318,36 @@ def _pick_readme_intro(module_abs_path: Path, max_chars: int = 400) -> str:
     return "(no README found)"
 
 
-def _top_level_packages(module_abs_path: Path, depth: int = 2,
-                       max_entries: int = 40) -> list[str]:
-    """Return a sorted list of package-like directories relative to the module,
-    pruning nested_excludes."""
-    out = []
-    root = module_abs_path
-    base_parts = len(root.parts)
-    for dirpath, dirnames, _ in os.walk(root):
-        dp = Path(dirpath)
-        rel_depth = len(dp.parts) - base_parts
-        if rel_depth >= depth:
-            dirnames[:] = []
-            continue
-        dirnames[:] = [d for d in dirnames
-                       if not d.startswith(".") and d not in NESTED_EXCLUDES]
-        if rel_depth > 0:
-            out.append("/".join(dp.relative_to(root).parts))
-        if len(out) >= max_entries:
-            break
-    return sorted(out)[:max_entries]
+def _read_module_manifest(module_wiki_dir: Path) -> Optional[dict]:
+    """Load <module_wiki_dir>/manifest.json if present. Used to enumerate
+    the real page titles for the mechanical index instead of printing a
+    'see the manifest' stub."""
+    path = module_wiki_dir / "manifest.json"
+    if not path.is_file():
+        return None
+    try:
+        import json
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
 
 
 def render_mechanical_index(
     module: dict, module_abs_path: Path,
+    *,
+    module_wiki_dir: Optional[Path] = None,
     repo_display_name: Optional[str] = None,
 ) -> str:
-    """Produce the module's index.md content. Zero LLM. Pure Python.
+    """Produce the module's index.md content. Zero LLM.
 
     Inputs:
-      - module: a plan_module()-annotated dict
-      - module_abs_path: absolute path to the module on disk
-      - repo_display_name: used in the "back to repo" link label
+      - module:             a plan_module()-annotated dict
+      - module_abs_path:    absolute path to the module's source on disk
+      - module_wiki_dir:    path to <wikicache>/.../modules/<name>/ — if the
+                            manifest.json has already been written there, we
+                            list the actual page titles. Otherwise we fall
+                            back to showing planned counts.
+      - repo_display_name:  label for the back-link
     """
     lines: list[str] = []
     display = module.get("display_name", module.get("name", "Module"))
@@ -335,34 +357,47 @@ def render_mechanical_index(
                  f"{module['file_count']} source files.*")
     lines.append("")
     intro = _pick_readme_intro(module_abs_path)
-    lines.append(intro)
-    lines.append("")
+    if intro and intro != "(no README found)":
+        lines.append(intro)
+        lines.append("")
+
+    # Real page listing — prefer actual manifest over planned counts
+    manifest = _read_module_manifest(module_wiki_dir) if module_wiki_dir else None
+    pages_from_manifest = None
+    if manifest:
+        pages_from_manifest = (manifest.get("wiki_structure") or {}).get("pages", [])
 
     if module.get("synth_pages"):
-        lines.append("## Overview pages")
+        lines.append("## Overview")
         lines.append("")
-        for name in module["synth_pages"]:
-            slug = name.replace("_", "-")
-            lines.append(f"- [{name.replace('_', ' ').title()}](./{slug}.md)")
-        lines.append("")
-
-    content = module.get("content_pages", 0)
-    if content:
-        lines.append("## Content pages")
-        lines.append("")
-        lines.append(f"_{content} per-topic page(s); see the manifest for titles._")
+        for slug in module["synth_pages"]:
+            # slug is a hyphen-separated page id; turn it into a readable label
+            label = " ".join(w.capitalize() for w in slug.split("-"))
+            lines.append(f"- [{label}](./{slug}.md)")
         lines.append("")
 
-    packages = _top_level_packages(module_abs_path)
-    if packages:
-        lines.append("## Top-level packages")
+    if pages_from_manifest:
+        lines.append("## Pages")
         lines.append("")
-        for p in packages:
-            lines.append(f"- `{p}`")
+        for p in pages_from_manifest:
+            pid = p.get("id", "")
+            title = p.get("title", pid or "Untitled")
+            desc = (p.get("description") or "").strip().replace("\n", " ")
+            if desc:
+                lines.append(f"- [{title}](./{pid}.md) — {desc}")
+            else:
+                lines.append(f"- [{title}](./{pid}.md)")
+        lines.append("")
+    elif module.get("content_pages", 0):
+        # Manifest not yet written — fall back to the planned count
+        lines.append("## Pages")
+        lines.append("")
+        lines.append(f"_{module['content_pages']} page(s) planned — see manifest.json once generated._")
         lines.append("")
 
     if repo_display_name:
-        lines.append(f"[← back to {repo_display_name}](../../index.md)")
+        # From modules/<name>/pages/index.md, the repo root index is 3 levels up
+        lines.append(f"[← back to {repo_display_name}](../../../pages/index.md)")
     return "\n".join(lines) + "\n"
 
 

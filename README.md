@@ -9,6 +9,7 @@ Prelude reads a source-code repository and emits a richly cross-referenced devel
 - Generates validated per-page Mermaid diagrams + `Sources: [file:line]()` citations
 - Runs as a weekly batch job; resumes cleanly from the last successful page
 - Supports per-repo **guidance** files that steer structure + content
+- LLM dispatch is **claude-code-subscription only** — Prelude shells out to `claude -p` so the host's Claude subscription handles inference; no API key needed
 
 ---
 
@@ -27,11 +28,22 @@ npm ci --legacy-peer-deps
 - API: `http://localhost:8001`
 - Cache: `~/.prelude/wikicache/`
 
+### Configuration (optional)
+
+Drop a `.env.local` at the repo root to override port defaults:
+
+```bash
+PORT=8002             # FastAPI backend port (default 8001)
+FRONT_PORT=3000       # Next.js dev port (default 3000)
+```
+
+`start.sh` sources `.env` then `.env.local`; `NEXT_PUBLIC_BACKEND_PORT` is auto-derived from `PORT` so the browser bundle reaches the right backend on a same-host deploy.
+
 ### Requirements
 
 - Node.js 20+
 - Python 3.11+ (managed with `uv`)
-- Claude Code CLI (`claude`) installed and authenticated — Prelude shells out to `claude -p` for every LLM call.
+- Claude Code CLI (`claude`) installed and authenticated — Prelude shells out to `claude -p` for every LLM call. Authenticate once with `claude /login` (OAuth via Anthropic subscription); the token is read from the macOS keychain or `CLAUDE_CODE_OAUTH_TOKEN` env var.
 
 ---
 
@@ -54,18 +66,25 @@ curl -X POST http://localhost:8001/api/wiki/generate \
     "provider": "claude-code-subscription",
     "model": "sonnet",
     "language": "en",
-    "is_comprehensive": true,
-    "deep_mode": true
+    "tier": "large"
   }'
 ```
 
-Poll status with `GET /api/wiki/status/<job_id>`. A deep-mode run on a ~2 000-file Java codebase produces ~30 pages in 3–5 hours. If Claude rate-limits, just re-POST the same body — completed pages on disk are skipped.
+`tier` selects the generation pipeline:
+
+| Tier | Pages | Cost | Best for |
+|---|---|---|---|
+| `large` | 15–30 (4 cross-cutting synth + N per-topic) | high | 300+ source files; full WebService-style wiki |
+| `medium` | 5–10 content pages | mid | 30–300 files; concise structure pipeline |
+| `small` | 1–2 content pages | low | 5–30 files; one or two focused pages |
+
+Poll status with `GET /api/wiki/status/<job_id>`. A `large`-tier run on a ~2 000-file Java codebase produces ~30 pages in 3–5 hours. If Claude rate-limits, just re-POST the same body — completed pages on disk are skipped.
 
 ---
 
 ## Per-repo guidance
 
-Place a markdown file at `<repo>/.prelude/guidance.md` to steer the structure (top-level sections, page breakdowns) and seed the LLM with architectural facts that aren't obvious from source alone. The file is appended to every LLM prompt during generation.
+Per-repo guidance lives at `~/.prelude/guidance/<repo_type>__<owner>__<repo>.md` (Prelude-managed; not in the target repo). It steers the structure (top-level sections, page breakdowns) and seeds the LLM with architectural facts that aren't obvious from source alone. The file is appended to every LLM prompt during generation.
 
 Typical guidance content:
 - **Structural hints** — "Group X and Y as a single index section with these child pages."
@@ -73,7 +92,9 @@ Typical guidance content:
 - **Skip-lists** — "Internal utility packages do not deserve their own page."
 - **Framing rules** — "This guidance overrides framing and emphasis, not facts. Verify with Grep before citing."
 
-The UI has a **Repository Guidance** button on the repo page that opens a modal with diff indicator, reset-to-file, and save-to-repo buttons. Size cap: 32 KB.
+The UI has a **Repository Guidance** button on the repo page that opens a modal with diff indicator, reset-to-file, and save-to-disk buttons. Size cap: 32 KB.
+
+> **Multi-module note:** the `feat/multi-module` branch reshapes guidance into a single per-repo `guidance.md` co-located with the wiki cache (`~/.prelude/wikicache/<key>/guidance.md`) and uses an LLM scoping pass to attribute sections to specific modules. See `docs/MULTI_MODULE_DESIGN.md`.
 
 ---
 
@@ -104,8 +125,7 @@ The fork is tuned for **large internal Java codebases** (~2 000–3 000 files, 6
 ```mermaid
 graph TD
     A[POST /api/wiki/generate] --> B[Phase 1: Fetch & analyze repo]
-    B --> C[Phase 2: Build RAG retriever]
-    C --> D[Phase 3: Determine wiki structure<br/>1 LLM call]
+    B --> D[Phase 3: Determine wiki structure<br/>1 LLM call]
     D --> E[Phase 4: Generate pages<br/>4 LLM calls per page × N pages]
     E --> F[Phase 5: Cross-reference synthesis<br/>4 LLM calls]
     F --> G[Phase 6: Revision pass<br/>2 LLM calls per page]
@@ -118,31 +138,29 @@ graph TD
     style G fill:#e1f5fe
 ```
 
-Phases 1–2 are pure static analysis. Phases 3–6 invoke the LLM. Each LLM call is a separate `claude -p` subprocess (or HTTP request for other providers) — no conversation state is shared across calls; the full prompt is resent every time.
+Phase 1 is pure static analysis. Phases 3–6 invoke the LLM. Each LLM call is a separate `claude -p` subprocess — no conversation state is shared across calls; the full prompt is resent every time.
+
+(Phase 2, an embedding/RAG retrieval step, was removed when the project locked to `claude-code-subscription` — the LLM's own Read/Grep/Glob tools subsume any benefit RAG offered. Phase numbering preserves history so logs and prompt comments stay legible.)
 
 ### Phase 1 — Fetch & analyze repo
 
 - Use the local path (currently only `repo_type=local`).
 - Build a file tree (capped at 80 000 chars for the structure prompt).
 - Extract README.
-- **Code analysis** (`wiki_analysis.py`): classifies every `.java` file into a Java package and categorises it as controller / service / entity / enum / DTO. Counts methods, endpoints. Produces a human-readable `analysis_report`.
-- **Callgraph analysis**: walks `@Autowired` / field-injected service dependencies and produces a per-package `calls` / `called_by` graph.
-
-### Phase 2 — Build RAG retriever
-
-- Indexes the source tree into a FAISS vector store for per-page supplementary retrieval in Round 4.
-- Uses the configured embedder (OpenAI, Google, or Ollama).
+- **Code analysis** (`wiki_analysis.py`, `large` tier only): classifies every `.java` file into a Java package and categorises it as controller / service / entity / enum / DTO. Counts methods, endpoints. Produces a human-readable `analysis_report`.
+- **Callgraph analysis** (`large` tier only): walks `@Autowired` / field-injected service dependencies and produces a per-package `calls` / `called_by` graph.
 
 ### Phase 3 — Determine wiki structure (1 LLM call)
 
-- Feeds the analysis report, file tree, README, and (if deep mode) the callgraph summary to a single LLM call.
-- The LLM returns an XML `<wiki_structure>` document with `<sections>` and `<pages>` — this defines the page list for the job.
+- Feeds the analysis report, file tree, README, and (for `large` tier) the callgraph summary to a single LLM call.
+- The LLM returns an XML `<wiki_structure>` document with `<sections>` (large only) and `<pages>` — this defines the page list for the job.
 - Repository guidance is appended, so structural prescriptions like "group these packages as one section" take effect here.
 - The raw response is saved to `…/debug/structure_response.xml` for diagnosis if parsing fails.
 
-### Phase 4 — Generate pages (4 LLM calls per page × N pages)
+### Phase 4 — Generate pages
 
-The heart of the system. Deep-mode detail in §3 below.
+- `large` tier: 4 LLM calls per page (the multi-round pipeline detailed in §3).
+- `medium` / `small` tier: 1 LLM call per page (the concise `page_standard.md` prompt).
 
 ### Phase 5 — Cross-reference synthesis (4 LLM calls)
 
@@ -165,15 +183,15 @@ Two passes over the per-page set to propagate cross-page knowledge:
 - `generate_index_page` emits an `INDEX.md` from the manifest.
 - `backfill_cross_links` scans every page and turns mentioned module names into Markdown links to the correct page ID.
 
-## 3. Deep-mode per-page generation
+## 3. Large-tier per-page generation
 
-Deep mode (`deep_mode=true`) runs **four LLM calls per page** plus an optional enhance call. This is a ~4× cost premium over the single-shot path but it is what distinguishes a wiki that prevents hallucinations from one that merely looks plausible.
+For `tier=large`, Phase 4 runs **four LLM calls per page** plus an optional enhance call. This is a ~4× cost premium over the single-shot path used by `medium`/`small`, but it is what distinguishes a wiki that prevents hallucinations from one that merely looks plausible.
 
 ```mermaid
 sequenceDiagram
     participant J as Job runner
     participant FS as File classifier
-    participant L as LLM (claude -p / vLLM)
+    participant L as LLM (claude -p)
     participant D as Disk
 
     J->>FS: collect_package_files(page_info, packages_data, repo_path)
@@ -183,7 +201,7 @@ sequenceDiagram
     J->>L: round1_api prompt<br/>(controllers + services, up to 60KB each)
     L-->>J: api_analysis (~15-25KB)
 
-    Note over J,L: Round 2 — Data model + reverse refs
+    Note over J,L: Round 2 — Data model + reverse refs (agentic)
     J->>L: round2_data_model prompt<br/>(entities + enums + DTOs, tool access)
     L-->>J: data_model_analysis (~15-25KB)
 
@@ -192,16 +210,13 @@ sequenceDiagram
     J->>L: round3_relations prompt<br/>(callgraph context + page catalog)
     L-->>J: relations_analysis (~10-15KB)
 
-    Note over J,L: RAG top-k supplement
-    J->>J: rag("Integration, dependencies...") → top-15 docs
-
     Note over J,L: Round 4 — Compose final page
-    J->>L: round4_compose prompt<br/>(R1 + R2 + R3 + RAG + page catalog)
+    J->>L: round4_compose prompt<br/>(R1 + R2 + R3 + page catalog, agentic)
     L-->>J: final_markdown (~25-35KB)
 
     alt length < 15KB and total_files > 5
         Note over J,L: Round 5 — Enhance (optional)
-        J->>L: page_enhance prompt<br/>(current_content + RAG context)
+        J->>L: page_enhance prompt<br/>(current_content + agentic supplements)
         L-->>J: enhanced_markdown
     end
 
@@ -223,7 +238,7 @@ Each round receives different buckets:
 | R1 API + business logic | controllers, services | 60 KB each |
 | R2 Data model + reverse refs | entities, enums, DTOs | 40 KB / 20 KB / 40 KB |
 | R3 Cross-module relations | (callgraph slice, not files) | — |
-| R4 Compose | R1 + R2 + R3 outputs + RAG supplement + `source_files_list` | 40 / 30 / 20 / 15 KB |
+| R4 Compose | R1 + R2 + R3 outputs + `source_files_list` + page catalog | 40 / 30 / 20 / 15 KB |
 
 Every round also runs with `cwd=<repo>` and `--allowedTools Read Grep Glob`, so the LLM can supplement with agentic exploration — the canonical example is Round 2's reverse-reference hunt, which greps across packages the classifier didn't tag. The classified buckets are the authoritative input; tools fill gaps.
 
@@ -253,7 +268,7 @@ Sections produced: entity list, enum list, DTO hierarchy, direct relationships, 
 
 ### Round 4 — Compose final page
 
-**Input:** R1 + R2 + R3 outputs + RAG top-15 chunks + source-files list + page catalog.
+**Input:** R1 + R2 + R3 outputs + source-files list + page catalog. Runs with `cwd=<repo>` and tool access so the LLM can Grep/Read for any details the prior rounds missed.
 
 **The LLM must emit:**
 
@@ -273,7 +288,7 @@ Sections produced: entity list, enum list, DTO hierarchy, direct relationships, 
 
 ### Round 5 — Enhance (optional)
 
-If the composed page is < 15 KB *and* the page has > 5 source files, a `page_enhance` prompt runs with the current content + additional RAG context.
+If the composed page is < 15 KB *and* the page has > 5 source files, a `page_enhance` prompt runs with the current content; the LLM uses tool access to pull in additional source detail.
 
 ### Why four rounds beats one big prompt
 
@@ -282,7 +297,7 @@ If the composed page is < 15 KB *and* the page has > 5 source files, a `page_enh
 3. **Role separation.** Each round has a narrow job (extract, analyse, relate, narrate). Reduces drift.
 4. **Partial reuse.** R1/R2 outputs are structured enough to feed into Phase 6's revision pass.
 
-Non-deep pages average 15–20 KB with shallow reverse-refs; deep pages average 25–35 KB with explicit indirect reference chains, transitive aggregations, and verified citations.
+`small`/`medium`-tier pages (single-shot `page_standard.md`) average 15–20 KB with shallow reverse-refs; `large`-tier pages (the 4-round pipeline) average 25–35 KB with explicit indirect reference chains, transitive aggregations, and verified citations.
 
 ## 4. Context pack per LLM call
 
@@ -292,22 +307,19 @@ Every per-page LLM call sees a layered context stack:
 graph TD
     A[Pre-classified source files<br/>full content, not chunks] --> P[Prompt to LLM]
     B[Callgraph slice<br/>package-level dependencies] --> P
-    C[RAG top-k supplement<br/>FAISS vector retrieval<br/>used in Round 4] --> P
-    D[Agentic tools<br/>Grep / Glob / Read / Bash<br/>live repo at cwd=repo_path] --> P
-    E[Repository guidance<br/>.prelude/guidance.md<br/>appended to every prompt] --> P
+    D[Agentic tools<br/>Grep / Glob / Read<br/>live repo at cwd=repo_path] --> P
+    E[Repository guidance<br/>~/.prelude/guidance/&lt;key&gt;.md<br/>appended to every prompt] --> P
     F[Page catalog<br/>for cross-linking] --> P
 
     style A fill:#c8e6c9
     style B fill:#c8e6c9
-    style C fill:#fff9c4
     style D fill:#ffe0b2
     style E fill:#f8bbd0
     style F fill:#c8e6c9
 ```
 
 - **Green (pre-computed, static):** classified files, callgraph, page catalog. The authoritative input.
-- **Yellow (retrieval):** RAG. Approximate, used only in Round 4. **Skipped entirely for `claude-code-subscription`** (tool access replaces it).
-- **Orange (agentic):** live tool access with `cwd` set to the target repo. The LLM can Grep/Read/Glob anything it wants.
+- **Orange (agentic):** live tool access with `cwd` set to the target repo. The LLM can Grep/Read/Glob anything it wants. This subsumes the role of an embedding/RAG retrieval step (which was removed when the project locked to `claude-code-subscription`).
 - **Pink (guidance):** the user's per-repo hints (§5).
 
 ## 5. Repository guidance — wiring
@@ -316,7 +328,7 @@ graph TD
 graph TD
     A[Request arrives] --> B{request.custom_guidance set?}
     B -- yes --> C[Use UI-supplied text]
-    B -- no --> D[Read <repo>/.prelude/guidance.md]
+    B -- no --> D[Read ~/.prelude/guidance/<key>.md]
     D -- file exists --> E[Use file text]
     D -- missing --> F[Empty guidance]
     C --> G[Store on job.guidance]
@@ -329,34 +341,29 @@ graph TD
     style G fill:#c8e6c9
 ```
 
-- **File location:** `<repo>/.prelude/guidance.md`. Checked in with the repo so weekly batch runs are reproducible.
+- **File location:** `~/.prelude/guidance/<repo_type>__<owner>__<repo>.md`. Prelude-managed (not in the target repo); back up if you want it under version control.
 - **UI override:** `custom_guidance` field on `/api/wiki/generate` wins over the file. `custom_guidance_save=true` writes the UI text back to the file.
-- **Endpoints:** `GET /api/wiki/guidance?local_path=…` returns current file text. `POST /api/wiki/guidance` saves text to the file.
+- **Endpoints:** `GET /api/wiki/guidance?local_path=…` returns current file text. `POST /api/wiki/guidance` saves text to the file. `POST /api/wiki/guidance/regenerate` archives the current cache, saves new guidance, and starts a fresh job in one call.
 - **Size cap:** 32 KB.
 - **No parser.** The guidance is appended wholesale to every prompt under the heading `## Repository-specific guidance`. No tag-based routing, no selective injection — modern LLMs ignore irrelevant sections, and the per-repo file is small enough that the token cost is negligible (~1 % of the overall prompt).
 
-## 6. LLM provider abstraction
+## 6. LLM provider
+
+Only `claude-code-subscription` is supported. `wiki_llm.call_llm` raises `ValueError` for any other provider value.
 
 ```mermaid
 graph TD
-    CALL[call_llm prompt, cwd] --> PROV{provider}
-    PROV -- openai --> OAI[OpenAI API]
-    PROV -- google --> GGL[Google Gemini API]
-    PROV -- ollama --> OLL[Local Ollama<br/>HTTP]
-    PROV -- openrouter --> OR[OpenRouter API]
-    PROV -- claude-code-subscription --> CCS[subprocess: claude -p<br/>cwd=repo_path<br/>--disallowedTools Write Edit NotebookEdit]
-    PROV -- forti-k2 / vLLM --> VLM[HTTP to internal vLLM]
+    CALL[call_llm prompt, cwd] --> CCS[subprocess: claude -p<br/>cwd=repo_path<br/>--disallowedTools Write Edit NotebookEdit]
 
     style CCS fill:#ffe0b2
-    style VLM fill:#c8e6c9
 ```
 
-- **`claude-code-subscription`** — forks a `claude -p` subprocess so the host's Claude Code subscription handles inference.
-  - `cwd=<repo_path>` so Read/Grep/Glob/Bash tools reach the target source, not the Prelude directory.
-  - `--disallowedTools Write Edit NotebookEdit` so the LLM must return the page content as text rather than calling the Write tool and producing a "please approve file write" stub.
-  - 2 retries with 5 s backoff. Rate-limit failures surface as `failed`; a re-POST of the same generate request auto-resumes.
-- **`forti-k2` via vLLM** — HTTP endpoint for internal deployments without external API access.
-- Other providers (OpenAI, Google, Ollama, OpenRouter) pass through unchanged.
+- Forks a `claude -p` subprocess so the host's Claude Code subscription handles inference. The subprocess inherits the parent process's env, so authentication uses (in priority order) `ANTHROPIC_API_KEY` → `CLAUDE_CODE_OAUTH_TOKEN` → macOS keychain.
+- `cwd=<repo_path>` so Read/Grep/Glob tools reach the target source, not the Prelude directory.
+- `--disallowedTools Write Edit NotebookEdit` so the LLM must return the page content as text rather than calling the Write tool and producing a "please approve file write" stub.
+- 2 retries with 5 s backoff. Rate-limit failures surface as `failed`; a re-POST of the same generate request auto-resumes from completed pages on disk.
+
+(Earlier versions multiplexed across openai / google / ollama / openrouter / vLLM. Those branches were removed when the agentic Round 2 reverse-reference search proved incompatible with anything but Claude Code's tool surface.)
 
 ## 7. Storage, cache, resume
 
@@ -401,33 +408,52 @@ Layout:
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/api/wiki/generate` | Start a generation job. Returns `{job_id, status: "pending"}`. Accepts `custom_guidance`, `custom_guidance_save`, `deep_mode`. |
-| `GET`  | `/api/wiki/status/{job_id}` | Poll progress. Returns status, pages completed/total, current step, wiki structure, completed page content. |
+| `POST`   | `/api/wiki/generate` | Start a generation job. Returns `{job_id, status: "pending"}`. Accepts `tier` (`large`/`medium`/`small`), `page_count`, `custom_guidance`, `custom_guidance_save`. |
+| `GET`    | `/api/wiki/status/{job_id}` | Poll progress. Returns status, pages completed/total, current step, wiki structure, completed page content. |
 | `DELETE` | `/api/wiki/jobs/{job_id}` | Cancel a running job. |
-| `GET`  | `/api/wiki/guidance?local_path=<p>` | Read `<repo>/.prelude/guidance.md`. |
-| `POST` | `/api/wiki/guidance` | Save guidance text to `<repo>/.prelude/guidance.md`. |
-| `GET`  | `/api/wiki/lookup/list` / `…/{key}` / `…/page/{key}/{id}` / `…/search/{key}` | Read-only lookup API for external consumers (Claude Code skills, MCP servers). |
+| `GET`    | `/api/wiki/guidance?local_path=<p>` | Read the per-repo guidance file. |
+| `POST`   | `/api/wiki/guidance` | Save guidance text. |
+| `POST`   | `/api/wiki/guidance/regenerate` | Atomic: cancel any running job for this repo + archive existing cache + save new guidance + start a fresh generation. |
+| `GET`    | `/api/wiki_cache?owner=&repo=&repo_type=&language=` | Read the cached wiki blob (manifest + all page content) for the UI. |
+| `POST`   | `/api/wiki_cache` | Write a wiki cache (used internally; UI doesn't normally call this). |
+| `DELETE` | `/api/wiki_cache?...` | Drop a cached wiki. |
+| `GET`    | `/api/processed_projects` | List every wiki on disk under `~/.prelude/wikicache/` (drives the home page). |
+| `POST`   | `/export/wiki` | Export a wiki as a zip. |
+| `GET`    | `/health` | Liveness probe. |
+| `GET`    | `/api/wiki/lookup/list` / `…/{key}` / `…/page/{key}/{id}` / `…/search/{key}` | Read-only lookup API for external consumers (Claude Code skills, MCP servers). |
 
 ## 9. File map
 
 ```
 api/
+  main.py                 # uvicorn entrypoint, dev-mode watchfiles patch
+  api.py                  # FastAPI routes
   wiki_generator.py       # Job orchestrator; Phases 1, 3, 4
-  wiki_llm.py             # Provider dispatch, deep_generate_page, Phases 4-6
+  wiki_llm.py             # claude -p subprocess; deep_generate_page; Phases 4-6
   wiki_analysis.py        # Phase 1 static analysis; structure XML parser
   wiki_guidance.py        # Read/write/resolve/append the guidance text
-  wiki_storage.py         # ~/.prelude/wikicache layout
+  wiki_storage.py         # ~/.prelude/wikicache layout (incl. set_storage_dir_override)
+  wiki_modules.py         # Multi-module discovery + tier classification (feat/multi-module)
   wiki_postprocess.py     # INDEX.md + cross-link backfill
   wiki_prompts/           # All LLM prompt templates
     structure.md / structure_deep.md
+    structure_format_concise.md / structure_format_comprehensive.md
     round1_api.md / round2_data_model.md / round3_relations.md / round4_compose.md
-    page_enhance.md
+    page_standard.md / page_enhance.md
     arch_overview.md / api_reference.md / business_flows.md / data_aggregation.md
+    arch_overview_condensed.md / arch_overview_repo.md   # multi-module
+    guidance_scoping.md                                   # multi-module
     extract_key_facts.md / revise_page.md
-  api.py                  # FastAPI routes
 
-src/app/[owner]/[repo]/
-  page.tsx                # Repo page; hosts the Guidance editor modal
+src/
+  app/[owner]/[repo]/page.tsx       # Repo page; hosts the Guidance editor modal
+  app/api/wiki/projects/route.ts    # Server-side proxy to /api/processed_projects
+  utils/backendUrl.ts               # Derives backend URL from window.location + NEXT_PUBLIC_BACKEND_PORT
+  utils/websocketClient.ts          # WS client for chat completions
+
+start.sh                  # Boots backend + frontend; sources .env / .env.local
+.env.example              # Template for PORT / FRONT_PORT overrides
+docs/MULTI_MODULE_DESIGN.md   # In-progress multi-module + tiered generation spec
 ```
 
 ---

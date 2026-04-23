@@ -83,8 +83,16 @@ class WikiGenerateRequest(BaseModel):
     provider: str = "claude-code-subscription"
     model: Optional[str] = None
     language: str = "en"
-    is_comprehensive: bool = True
-    deep_mode: bool = False
+    # Tier-driven replacement for the old is_comprehensive / deep_mode flags.
+    # "large"  → WebService-style: structure_deep.md, analysis_report, 15-30 pages
+    #            including 4 cross-cutting synth pages (arch/api/biz-flow/data-agg)
+    # "medium" → structure.md with a condensed budget (~6 content pages + 1 synth)
+    # "small"  → structure.md with 1-2 content pages, no synth
+    # Single-module generator calls default to "large" (matches legacy behaviour).
+    tier: str = "large"
+    # Optional budget override: if set, takes precedence over the tier default.
+    # Format is the page-count range string the structure prompt expects (e.g. "6-8").
+    page_count: Optional[str] = None
     excluded_dirs: Optional[str] = None
     excluded_files: Optional[str] = None
     included_dirs: Optional[str] = None
@@ -104,7 +112,7 @@ class WikiJob(BaseModel):
     provider: str = "claude-code-subscription"
     model: Optional[str] = None
     language: str = "en"
-    is_comprehensive: bool = True
+    tier: str = "large"
     created_at: float = 0.0
     updated_at: float = 0.0
     wiki_structure: Optional[Dict[str, Any]] = None
@@ -164,8 +172,52 @@ def _save_manifest(job: WikiJob):
 MIN_PAGE_CHARS = 3000
 
 
+_LLM_PREAMBLE_PATTERNS = (
+    "now i have", "now that i have", "i have all",
+    "let me generate", "let me compose", "let me draft", "let me write",
+    "i'll generate", "i will generate",
+    "here is the complete", "here's the complete",
+    "here is the revised", "here's the revised",
+    "here is the enhanced", "here's the enhanced",
+    "based on my", "based on the",
+    "looking at the",
+)
+
+
+def _strip_llm_preamble(content: str) -> str:
+    """The claude-code-subscription subprocess occasionally emits a line
+    or two of scratch-thinking (e.g. "Now I have all the source files.
+    Let me generate the comprehensive wiki page.") BEFORE the actual
+    page body. We detect the first meaningful anchor — either the
+    first `# ` heading or an opening `<details>` block — and drop
+    anything before it that looks like narration.
+
+    Safe-by-default: if no anchor is found, returns content unchanged.
+    """
+    stripped = content.lstrip()
+    # Find earliest of: first `# ` H1, first `<details>` block
+    anchor_markers: list[int] = []
+    for m in re.finditer(r"^#\s+\S", stripped, re.MULTILINE):
+        anchor_markers.append(m.start())
+        break
+    for m in re.finditer(r"^<details", stripped, re.MULTILINE):
+        anchor_markers.append(m.start())
+        break
+    if not anchor_markers:
+        return content
+    anchor = min(anchor_markers)
+    if anchor == 0:
+        return content  # already clean
+    # Check that what precedes the anchor is narration — only drop if so
+    preamble = stripped[:anchor].strip().lower()
+    if any(p in preamble for p in _LLM_PREAMBLE_PATTERNS):
+        return stripped[anchor:]
+    return content
+
+
 def _save_page_md(job: WikiJob, page_id: str, content: str):
     """Write a single page's markdown to disk. Rejects stubs below MIN_PAGE_CHARS."""
+    content = _strip_llm_preamble(content)
     if len(content) < MIN_PAGE_CHARS:
         logger.warning(
             f"[{job.job_id}] Refusing to save stub page {page_id!r} "
@@ -266,11 +318,11 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
         job.progress_pct = 0.05
         logger.info(f"[{job_id}] File tree: {len(file_tree)} chars, README: {len(readme)} chars")
 
-        # Deep mode: Phase 1 — Code Analysis + Callgraph
+        # Large-tier only: Phase 1 — Code Analysis + Callgraph
         analysis_report = ""
         packages_data = {}
         callgraph = {}
-        if request.deep_mode:
+        if request.tier == "large":
             job.current_step = "Analyzing codebase"
             job.updated_at = time.time()
             logger.info(f"[{job_id}] Phase 1: Analyzing codebase")
@@ -383,11 +435,13 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             job.status = JobStatus.DETERMINING_STRUCTURE
             job.current_step = "Determining wiki structure"
             job.updated_at = time.time()
-            logger.info(f"[{job_id}] Determining wiki structure (deep_mode={request.deep_mode})")
+            logger.info(f"[{job_id}] Determining wiki structure (tier={request.tier}, page_count={request.page_count!r})")
 
-            if request.deep_mode and analysis_report:
+            if request.tier == "large" and analysis_report:
                 pkg_count = analysis_report.count(" files |")
                 target_pages = max(15, min(30, pkg_count + 2))
+                default_budget = f"{target_pages - 2}-{target_pages}"
+                effective_page_count = request.page_count or default_budget
                 structure_template = wiki_prompts.load("structure_deep")
                 structure_format = wiki_prompts.load("structure_format_comprehensive")
                 structure_prompt = structure_template.format(
@@ -395,19 +449,25 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                     analysis_report=analysis_report, readme=readme,
                     language_name=get_language_name(request.language),
                     structure_format=structure_format,
-                    page_count=f"{target_pages - 2}-{target_pages}",
+                    page_count=effective_page_count,
                 )
             else:
+                # small/medium tier — use the concise structure (no sections).
+                # Defaults per docs/MULTI_MODULE_DESIGN.md §4 Rule A:
+                #   small  → 1-2 pages
+                #   medium → 6-8 pages (content; 1 synth added post-pipeline by orchestrator)
+                default_budget = "1-2" if request.tier == "small" else "6-8"
+                effective_page_count = request.page_count or default_budget
+                wiki_type_label = "small" if request.tier == "small" else "medium"
                 structure_template = wiki_prompts.load("structure")
-                sf_name = "structure_format_comprehensive" if request.is_comprehensive else "structure_format_concise"
-                structure_format = wiki_prompts.load(sf_name)
+                structure_format = wiki_prompts.load("structure_format_concise")
                 structure_prompt = structure_template.format(
                     owner=request.owner, repo=request.repo,
                     file_tree=file_tree, readme=readme,
                     language_name=get_language_name(request.language),
                     structure_format=structure_format,
-                    page_count="8-12" if request.is_comprehensive else "4-6",
-                    wiki_type="comprehensive" if request.is_comprehensive else "concise",
+                    page_count=effective_page_count,
+                    wiki_type=wiki_type_label,
                 )
 
             from api.wiki_guidance import append_guidance
@@ -471,7 +531,10 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                     continue
 
                 try:
-                    wiki_structure = parse_wiki_structure_xml(xml_response, request.is_comprehensive)
+                    # Only the large tier produces <section> tags (via
+                    # structure_format_comprehensive.md). Small/medium use
+                    # the concise format with pages only.
+                    wiki_structure = parse_wiki_structure_xml(xml_response, expect_sections=(request.tier == "large"))
                     break  # success
                 except Exception as e:
                     last_error = e
@@ -506,10 +569,13 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
 
         concurrency = 1 if request.provider == "claude-code-subscription" else MAX_CONCURRENT_PAGES
         semaphore = asyncio.Semaphore(concurrency)
-        effective_repo_path = save_repo_dir if request.deep_mode else repo_path
+        # Large tier uses the saved Phase 1 snapshot for Grep/Read tool access
+        # during page generation (stable path). Small/medium skip Phase 1 so
+        # use repo_path directly.
+        effective_repo_path = save_repo_dir if request.tier == "large" else repo_path
         wiki_structure = job.wiki_structure
 
-        if request.deep_mode:
+        if request.tier == "large":
             # Build page catalog: maps package name → (page_id, page_title) for cross-linking
             page_catalog = {}
             for p in wiki_structure["pages"]:
@@ -625,7 +691,7 @@ async def start_generation(request: WikiGenerateRequest) -> str:
         provider=request.provider,
         model=request.model,
         language=request.language,
-        is_comprehensive=request.is_comprehensive,
+        tier=request.tier,
         created_at=time.time(),
         updated_at=time.time(),
     )

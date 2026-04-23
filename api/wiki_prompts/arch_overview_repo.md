@@ -33,9 +33,10 @@ Produce ONE markdown page, ~1500-2500 words, with these sections:
 3. **`## Modules`** — one short paragraph per module, in the order
    they appear in the roster. Each paragraph: what the module does,
    its tier classification, a link to its own index (relative path:
-   `modules/<name>/index.md`). Modules in the `skip` tier get a
-   one-liner at the end of the section: *"Skipped (too small for
-   generation): ..."* — don't spend a paragraph each.
+   `./modules/<name>/pages/index.md`). **Do not add a "Skipped"
+   section.** Skipped modules are not in the roster — don't invent
+   entries for them. The mechanical repo-level `index.md` is the
+   single source of truth for skipped-module visibility.
 
 4. **`## How modules reference each other`** — 3-6 paragraphs, each
    describing a significant cross-module flow or coupling at a high
@@ -54,11 +55,16 @@ Produce ONE markdown page, ~1500-2500 words, with these sections:
 
 - Stay rough. This page is deliberately not detailed; specifics live
   inside each module's wiki.
-- Every module mention MUST link to `modules/<module>/index.md`.
+- **Only mention modules listed in the `module roster` above.** Do not
+  explore the filesystem for additional modules — the roster is the
+  authoritative list of what was generated. Modules not in the roster
+  may exist in the repo but have no wiki, so linking to them would
+  produce broken links.
+- **Link format MUST be `./modules/<name>/pages/index.md`** (note the
+  `pages/` segment — the module's own mechanical index lives at that
+  path). Do NOT write `modules/<name>/index.md`.
 - Use the provided `{dependency_edges}` as ground truth — do not
   invent edges. If a dependency isn't listed, don't assert it.
-- Skipped modules appear once (the one-liner in the Modules section)
-  and never again.
 - Citations: omit `Sources: ...` at this level — the cross-module page
   is a narrative, not a source-of-truth reference; readers go to
   module pages for that.

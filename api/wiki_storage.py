@@ -32,11 +32,36 @@ def get_prelude_root() -> str:
     return os.path.expanduser(os.path.join("~", ".prelude"))
 
 
+# Per-key storage-path overrides. The multi-module orchestrator sets
+# an entry here to redirect a module's wiki output into its parent
+# repo's `modules/<name>/` sub-folder, so the generator writes straight
+# to the nested location — no copy/move dance.
+#
+# Key format: "{repo_type}__{owner}__{repo}__{language}" (same shape as
+# the default key computed below). Value: absolute directory path.
+_STORAGE_DIR_OVERRIDES: Dict[str, str] = {}
+
+
+def set_storage_dir_override(key: str, path: str) -> None:
+    """Register an absolute path for a given wiki key. Callers of
+    get_storage_dir(owner, repo, repo_type, language) whose computed
+    key matches `key` will get `path` back instead of the default
+    `~/.prelude/wikicache/<key>/`."""
+    _STORAGE_DIR_OVERRIDES[key] = path
+
+
+def clear_storage_dir_override(key: str) -> None:
+    _STORAGE_DIR_OVERRIDES.pop(key, None)
+
+
 def get_storage_dir(owner: str, repo: str, repo_type: str, language: str) -> str:
     """Return the directory path for a wiki's storage."""
+    key = f"{repo_type}__{owner}__{repo}__{language}"
+    override = _STORAGE_DIR_OVERRIDES.get(key)
+    if override is not None:
+        return override
     root = get_prelude_root()
     cache_root = os.path.join(root, "wikicache")
-    key = f"{repo_type}__{owner}__{repo}__{language}"
     return os.path.join(cache_root, key)
 
 

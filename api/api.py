@@ -408,8 +408,10 @@ class GuidanceRegenerateRequest(_GBaseModel):
     text: str                                   # new guidance (may be empty)
     provider: str = "claude-code-subscription"
     model: str = "sonnet"
-    is_comprehensive: bool = True
-    deep_mode: bool = True
+    # Tier-driven (replaces the old is_comprehensive / deep_mode).
+    # Default "large" reproduces today's WebService generation shape.
+    tier: str = "large"
+    page_count: Optional[str] = None
 
 
 @app.post("/api/wiki/guidance/regenerate")
@@ -451,8 +453,8 @@ async def wiki_guidance_regenerate(body: GuidanceRegenerateRequest):
         provider=body.provider,
         model=body.model,
         language=body.language,
-        is_comprehensive=body.is_comprehensive,
-        deep_mode=body.deep_mode,
+        tier=body.tier,
+        page_count=body.page_count,
         custom_guidance=body.text or None,
     )
     new_job_id = await start_generation(gen_req)
