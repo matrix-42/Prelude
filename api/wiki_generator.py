@@ -28,6 +28,7 @@ import re
 import time
 import uuid
 from enum import Enum
+from pathlib import Path
 from typing import Dict, Optional, Any
 from urllib.parse import unquote
 
@@ -83,15 +84,12 @@ class WikiGenerateRequest(BaseModel):
     provider: str = "claude-code-subscription"
     model: Optional[str] = None
     language: str = "en"
-    # Tier-driven replacement for the old is_comprehensive / deep_mode flags.
-    # "large"  → WebService-style: structure_deep.md, analysis_report, 15-30 pages
-    #            including 4 cross-cutting synth pages (arch/api/biz-flow/data-agg)
-    # "medium" → structure.md with a condensed budget (~6 content pages + 1 synth)
-    # "small"  → structure.md with 1-2 content pages, no synth
-    # Single-module generator calls default to "large" (matches legacy behaviour).
+    # Tier is NOT accepted from callers — backend always computes it from file count.
+    # This field exists only so the orchestrator can read the computed value back after
+    # start_generation() returns.  Any value set here is overridden.
     tier: str = "large"
-    # Optional budget override: if set, takes precedence over the tier default.
-    # Format is the page-count range string the structure prompt expects (e.g. "6-8").
+    # Optional page-count budget hint for the structure prompt (e.g. "6-8").
+    # Intended for the multi-module orchestrator (internal use only — never from frontend).
     page_count: Optional[str] = None
     excluded_dirs: Optional[str] = None
     excluded_files: Optional[str] = None
@@ -165,11 +163,15 @@ def _save_manifest(job: WikiJob):
         logger.error(f"Failed to save manifest: {e}")
 
 
-# A real page routinely comes out > 20 KB. Anything under this floor is almost
-# certainly a degraded LLM response — e.g. a "Permission needed to write to…"
-# stub the CLI emitted after failing to call a disallowed Write tool. Reject
-# those so the resume path regenerates them on the next run.
-MIN_PAGE_CHARS = 3000
+# Guard against degraded LLM responses (e.g. "Permission needed to write to…"
+# stubs). Floors are per-tier: large pages routinely exceed 20 KB; small/medium
+# pages on minimal repos can legitimately be 1-2 KB.
+_MIN_PAGE_CHARS_BY_TIER: dict[str, int] = {
+    "large": 3000,
+    "medium": 800,
+    "small": 400,
+}
+MIN_PAGE_CHARS = 3000  # kept for the resume-check path (large-tier default)
 
 
 _LLM_PREAMBLE_PATTERNS = (
@@ -216,12 +218,13 @@ def _strip_llm_preamble(content: str) -> str:
 
 
 def _save_page_md(job: WikiJob, page_id: str, content: str):
-    """Write a single page's markdown to disk. Rejects stubs below MIN_PAGE_CHARS."""
+    """Write a single page's markdown to disk. Rejects stubs below the tier floor."""
     content = _strip_llm_preamble(content)
-    if len(content) < MIN_PAGE_CHARS:
+    floor = _MIN_PAGE_CHARS_BY_TIER.get(job.tier, MIN_PAGE_CHARS)
+    if len(content) < floor:
         logger.warning(
             f"[{job.job_id}] Refusing to save stub page {page_id!r} "
-            f"({len(content)} chars < {MIN_PAGE_CHARS} floor). "
+            f"({len(content)} chars < {floor} floor for tier={job.tier!r}). "
             f"Marking as failed so resume will regenerate. Content head: "
             f"{content[:200]!r}"
         )
@@ -304,11 +307,77 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
 
         save_repo_dir = repo_path
         if request.repo_type != "local":
-            raise ValueError(
-                f"Unsupported repo_type: {request.repo_type!r}. "
-                "Only 'local' is supported; pass a local_path."
+            # github / gitlab / bitbucket — clone (or reuse cache) into
+            # ~/.prelude/clones/<repo_type>__<owner>__<repo>/, then treat
+            # it like a local path for the rest of the pipeline.
+            from api.wiki_fetch import ensure_repo_local
+            cloned = ensure_repo_local(
+                repo_url=request.repo_url,
+                repo_type=request.repo_type,
+                owner=request.owner,
+                repo=request.repo,
+                access_token=request.token,
             )
+            save_repo_dir = str(cloned)
+            repo_path = save_repo_dir
+            logger.info(f"[{job_id}] Using cloned repo at {repo_path}")
         file_tree, readme = fetch_local_repo_structure(repo_path, excluded_dirs=ph1_excluded_dirs)
+
+        # Auto-detect multi-module layout.  If the repo has ≥2 qualifying
+        # sub-directories (each with a build descriptor or ≥5 source files),
+        # delegate to the multi-module orchestrator.  Single-module dirs and
+        # flat repos fall through to the single-repo path below.
+        from api.wiki_modules import discover_modules as _discover_modules
+        _modules = _discover_modules(
+            Path(repo_path),
+            top_level_excludes=(
+                [unquote(d) for d in request.excluded_dirs.split('\n') if d.strip()]
+                if request.excluded_dirs else None
+            ),
+        )
+        if len(_modules) >= 2:
+            logger.info(
+                f"[{job_id}] Multi-module repo detected: "
+                f"{[m['display_name'] for m in _modules]}"
+            )
+            job.status = JobStatus.GENERATING_PAGES
+            job.current_step = "Multi-module generation"
+            from api.wiki_orchestrator import run_multi_module_wiki
+            await run_multi_module_wiki(job_id, job, request, repo_path, _modules)
+            job.status = JobStatus.COMPLETED
+            job.progress_pct = 1.0
+            job.current_step = "Completed"
+            job.updated_at = time.time()
+            return
+
+        # Backend always determines tier from source-file count.
+        # Uses classify_tier() from wiki_modules (single source of truth).
+        # "skip" is floored to "small" here — the caller explicitly requested
+        # generation, so we always produce at least a 1-page overview.
+        # Count only source-code files (exclude docs, lock files, configs,
+        # assets) to avoid inflating the count for e.g. Node.js repos.
+        _SOURCE_EXTS = {
+            ".py", ".java", ".kt", ".scala", ".go", ".rs",
+            ".ts", ".tsx", ".js", ".jsx",
+            ".c", ".cpp", ".cc", ".h", ".hpp",
+            ".cs", ".rb", ".php", ".swift",
+            ".sh", ".bash",
+        }
+        _src_count = sum(
+            1 for line in file_tree.splitlines()
+            if any(line.rstrip().endswith(ext) for ext in _SOURCE_EXTS)
+        )
+        from api.wiki_modules import classify_tier as _classify_tier
+        _natural_tier = _classify_tier(_src_count)
+        if _natural_tier == "skip":
+            _natural_tier = "small"  # user explicitly requested generation → always ≥ 1 page
+        if request.tier != _natural_tier:
+            logger.info(
+                f"[{job_id}] Tier: {request.tier!r} → {_natural_tier!r} "
+                f"({_src_count} source files)"
+            )
+            request = request.model_copy(update={"tier": _natural_tier})
+            job.tier = _natural_tier
 
         if len(file_tree) > MAX_FILE_TREE_CHARS:
             file_tree = file_tree[:MAX_FILE_TREE_CHARS] + "\n... (file tree truncated)"
@@ -359,7 +428,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                         content = wiki_storage.read_page(
                             job.owner, job.repo, job.repo_type, job.language, pid
                         )
-                        if content and len(content) >= MIN_PAGE_CHARS:
+                        if content and len(content) >= _MIN_PAGE_CHARS_BY_TIER.get(job.tier, MIN_PAGE_CHARS):
                             page["content"] = content
                             job.pages[pid] = PageStatus(
                                 page_id=pid, title=page.get("title", pid),

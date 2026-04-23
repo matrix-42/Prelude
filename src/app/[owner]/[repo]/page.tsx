@@ -257,7 +257,6 @@ export default function RepoWikiPage() {
   // Default branch state
   const [defaultBranch, setDefaultBranch] = useState<string>('main');
 
-  const forceLargeTier = searchParams.get('deep_mode') === 'true';
   const [currentJobId, setCurrentJobId] = useState<string | null>(null);
   const pollingRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -314,7 +313,6 @@ export default function RepoWikiPage() {
       if (modelExcludedFiles) requestBody.excluded_files = modelExcludedFiles;
       if (modelIncludedDirs) requestBody.included_dirs = modelIncludedDirs;
       if (modelIncludedFiles) requestBody.included_files = modelIncludedFiles;
-      if (forceLargeTier) requestBody.tier = 'large';
       // Only send custom_guidance when it differs from the on-disk file.
       // Otherwise leave it out so the backend reads the file itself.
       if (guidanceText.trim() && guidanceText !== guidanceFileText) {
@@ -885,7 +883,6 @@ export default function RepoWikiPage() {
           text: guidanceText,
           provider: 'claude-code-subscription',
           model: 'sonnet',
-          tier: 'large',
         }),
       });
       if (!res.ok) throw new Error(`regenerate failed: ${res.status}`);
