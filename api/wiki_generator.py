@@ -304,10 +304,20 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
 
         save_repo_dir = repo_path
         if request.repo_type != "local":
-            raise ValueError(
-                f"Unsupported repo_type: {request.repo_type!r}. "
-                "Only 'local' is supported; pass a local_path."
+            # github / gitlab / bitbucket — clone (or reuse cache) into
+            # ~/.prelude/clones/<repo_type>__<owner>__<repo>/, then treat
+            # it like a local path for the rest of the pipeline.
+            from api.wiki_fetch import ensure_repo_local
+            cloned = ensure_repo_local(
+                repo_url=request.repo_url,
+                repo_type=request.repo_type,
+                owner=request.owner,
+                repo=request.repo,
+                access_token=request.token,
             )
+            save_repo_dir = str(cloned)
+            repo_path = save_repo_dir
+            logger.info(f"[{job_id}] Using cloned repo at {repo_path}")
         file_tree, readme = fetch_local_repo_structure(repo_path, excluded_dirs=ph1_excluded_dirs)
 
         if len(file_tree) > MAX_FILE_TREE_CHARS:
