@@ -482,9 +482,13 @@ def read_full_wiki(owner: str, repo: str, repo_type: str, language: str) -> Opti
     Assemble the full wiki (manifest + all page content) into the legacy
     WikiCacheData shape, for backward compat with existing API consumers.
     """
+    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    if os.path.isfile(os.path.join(storage_dir, "generation.yaml")):
+        return read_full_wiki_multi(owner, repo, repo_type, language)
+
     manifest = read_manifest(owner, repo, repo_type, language)
     if not manifest:
-        return read_full_wiki_multi(owner, repo, repo_type, language)
+        return None
 
     structure = manifest["wiki_structure"]
     generated_pages: Dict[str, Dict[str, Any]] = {}
