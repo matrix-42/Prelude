@@ -245,7 +245,7 @@ export default function ProcessedProjects({
                 >
                   <div className="flex-1 min-w-0">
                     <h3 className="text-base font-medium text-[var(--link-color)] hover:underline truncate">
-                      {project.name}
+                      {project.title || project.name}
                     </h3>
                     <p className="text-xs text-[var(--muted)] mt-1">
                       {t('processedOn')} {new Date(project.submittedAt).toLocaleDateString()} • {project.repo_type} • {project.language}

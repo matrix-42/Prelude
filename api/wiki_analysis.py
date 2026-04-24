@@ -208,7 +208,7 @@ def _extract_endpoints(filepath: str, endpoints: list):
 # XML parser for wiki structure
 # ---------------------------------------------------------------------------
 
-def parse_wiki_structure_xml(xml_text: str, is_comprehensive: bool) -> Dict[str, Any]:
+def parse_wiki_structure_xml(xml_text: str, expect_sections: bool) -> Dict[str, Any]:
     """Parse the XML wiki structure response into a dict matching WikiStructureModel."""
     xml_text = xml_text.strip()
     if xml_text.startswith("```"):
@@ -281,7 +281,7 @@ def parse_wiki_structure_xml(xml_text: str, is_comprehensive: bool) -> Dict[str,
 
     sections = []
     root_sections = []
-    if is_comprehensive:
+    if expect_sections:
         for section_el in root.iter('section'):
             section_id = section_el.get('id', f'section-{len(sections) + 1}')
             section_title = section_el.findtext('title', '')

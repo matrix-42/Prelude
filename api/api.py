@@ -101,6 +101,7 @@ class WikiCacheData(BaseModel):
     model: Optional[str] = None
     git: Optional[Dict[str, Any]] = None  # Git metadata captured at generation time
     guidance_used: Optional[str] = None  # Frozen snapshot of guidance used at generation
+    multi_module: Optional[bool] = False
 
 class WikiCacheRequest(BaseModel):
     """
@@ -408,8 +409,10 @@ class GuidanceRegenerateRequest(_GBaseModel):
     text: str                                   # new guidance (may be empty)
     provider: str = "claude-code-subscription"
     model: str = "sonnet"
-    is_comprehensive: bool = True
-    deep_mode: bool = True
+    # Tier-driven (replaces the old is_comprehensive / deep_mode).
+    # Default "large" reproduces today's WebService generation shape.
+    tier: str = "large"
+    page_count: Optional[str] = None
 
 
 @app.post("/api/wiki/guidance/regenerate")
@@ -451,8 +454,8 @@ async def wiki_guidance_regenerate(body: GuidanceRegenerateRequest):
         provider=body.provider,
         model=body.model,
         language=body.language,
-        is_comprehensive=body.is_comprehensive,
-        deep_mode=body.deep_mode,
+        tier=body.tier,
+        page_count=body.page_count,
         custom_guidance=body.text or None,
     )
     new_job_id = await start_generation(gen_req)
@@ -734,29 +737,60 @@ async def get_processed_projects():
 
         for wiki in wikis:
             try:
-                manifest_path = wiki_storage.get_manifest_path(
-                    wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
-                )
-                stats = await asyncio.to_thread(os.stat, manifest_path)
-                manifest = await asyncio.to_thread(
-                    wiki_storage.read_manifest,
-                    wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
-                ) or {}
-                ws = manifest.get("wiki_structure") or {}
-                project_entries.append(
-                    ProcessedProjectEntry(
-                        id=wiki["key"],
-                        owner=wiki["owner"],
-                        repo=wiki["repo"],
-                        name=f"{wiki['owner']}/{wiki['repo']}",
-                        repo_type=wiki["repo_type"],
-                        submittedAt=int(stats.st_mtime * 1000),
-                        language=wiki["language"],
-                        title=ws.get("title"),
-                        description=ws.get("description"),
-                        git=manifest.get("git"),
+                if wiki.get("multi_module"):
+                    # Multi-module wiki: use generation.yaml for metadata
+                    import yaml
+                    gen_path = os.path.join(
+                        wiki_storage.get_storage_dir(
+                            wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
+                        ),
+                        "generation.yaml"
                     )
-                )
+                    stats = await asyncio.to_thread(os.stat, gen_path)
+                    gen = {}
+                    with open(gen_path, encoding="utf-8") as f:
+                        gen = yaml.safe_load(f) or {}
+                    init = gen.get("init", {})
+                    repo_name = init.get("repo", wiki["repo"])
+                    repo_name = repo_name[:1].upper() + repo_name[1:] if repo_name else repo_name
+                    project_entries.append(
+                        ProcessedProjectEntry(
+                            id=wiki["key"],
+                            owner=wiki["owner"],
+                            repo=wiki["repo"],
+                            name=f"{wiki['owner']}/{wiki['repo']}",
+                            repo_type=wiki["repo_type"],
+                            submittedAt=int(stats.st_mtime * 1000),
+                            language=wiki["language"],
+                            title=repo_name,
+                            description=f"Multi-module repo — {len(gen.get('record', {}).get('modules', []))} modules",
+                            git=gen.get("git"),
+                        )
+                    )
+                else:
+                    manifest_path = wiki_storage.get_manifest_path(
+                        wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
+                    )
+                    stats = await asyncio.to_thread(os.stat, manifest_path)
+                    manifest = await asyncio.to_thread(
+                        wiki_storage.read_manifest,
+                        wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
+                    ) or {}
+                    ws = manifest.get("wiki_structure") or {}
+                    project_entries.append(
+                        ProcessedProjectEntry(
+                            id=wiki["key"],
+                            owner=wiki["owner"],
+                            repo=wiki["repo"],
+                            name=f"{wiki['owner']}/{wiki['repo']}",
+                            repo_type=wiki["repo_type"],
+                            submittedAt=int(stats.st_mtime * 1000),
+                            language=wiki["language"],
+                            title=ws.get("title"),
+                            description=ws.get("description"),
+                            git=manifest.get("git"),
+                        )
+                    )
             except Exception as e:
                 logger.error(f"Error reading wiki {wiki['key']}: {e}")
                 continue

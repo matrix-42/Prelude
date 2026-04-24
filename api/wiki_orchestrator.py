@@ -1,0 +1,353 @@
+"""
+wiki_orchestrator.py — multi-module wiki generation.
+
+Called from wiki_generator.run_wiki_generation() when discover_modules()
+finds ≥ 2 qualifying sub-directories in the repo.
+
+Storage layout produced:
+  ~/.prelude/wikicache/<repo_key>/
+    pages/
+      index.md                  ← mechanical atlas (all modules inlined)
+      architecture-overview.md  ← LLM landing page
+    modules/
+      <name>/
+        manifest.json
+        pages/
+          index.md              ← module mechanical index
+          page-1.md …
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from api.wiki_generator import WikiGenerateRequest, WikiJob
+
+logger = logging.getLogger(__name__)
+
+
+# ---- helpers ---------------------------------------------------------------
+
+
+def _page_count_hint(module: dict) -> str | None:
+    """Budget string for the structure prompt ("1-2", "6-7", …).
+    Large tier returns None — the generator uses its own default formula."""
+    if module["tier"] == "large":
+        return None
+    c = module["content_pages"]
+    return f"{c}-{c + 1}"
+
+
+_BACKLINK_RE = re.compile(r"^\[←[^\]]*\]\([^)]+\)\s*$", re.MULTILINE)
+_REL_LINK_RE = re.compile(r"\]\(\.?/([^)/][^)]*)\)")
+_MODULE_LINK_RE = re.compile(
+    r"\[([^\]]+)\]\(\.?/?modules/([a-zA-Z0-9_-]+)(/[^)]*)?\)"
+)
+
+
+def _inline_module_index(module_name: str, module_index_path: Path) -> str:
+    """Read a module's pages/index.md, rewrite its relative links so they
+    work when inlined into the repo-level atlas, and strip the back-link."""
+    if not module_index_path.is_file():
+        return "_(module index missing)_"
+    body = module_index_path.read_text(encoding="utf-8")
+    body = _BACKLINK_RE.sub("", body).strip()
+    if body.startswith("#"):
+        lines = body.split("\n", 1)
+        body = lines[1].lstrip("\n") if len(lines) > 1 else ""
+    body = _REL_LINK_RE.sub(
+        rf"](./modules/{module_name}/pages/\1)", body
+    )
+    body = re.sub(r"^## ", "### ", body, flags=re.MULTILINE)
+    return body.strip()
+
+
+def _write_repo_index(wiki_root: Path, results: list[dict],
+                      repo_display_name: str) -> Path:
+    """Write <repo_key>/pages/index.md — mechanical atlas inlining every
+    module's own index."""
+    generated = [r for r in results if r["module"]["tier"] != "skip"
+                 and r["status"] == "completed"]
+    skipped_names = [r["module"]["display_name"] for r in results
+                     if r["module"]["tier"] == "skip"
+                     or r["status"] != "completed"]
+
+    lines = [
+        f"# {repo_display_name}",
+        "",
+        "*Mechanical repo index — inlines every module's own index.*",
+        "",
+        "| Module | Tier | Files | Pages |",
+        "|---|---|---:|---:|",
+    ]
+    for r in generated:
+        m = r["module"]
+        lines.append(
+            f"| [{m['display_name']}](#{m['name']}) | {m['tier']} | "
+            f"{m['file_count']} | {r['pages_completed']} |"
+        )
+    if skipped_names:
+        lines += ["", f"_Not generated: {', '.join(skipped_names)}_"]
+    lines += ["", "See `architecture-overview.md` for the cross-module narrative."]
+
+    for r in generated:
+        m = r["module"]
+        idx = wiki_root / "modules" / m["name"] / "pages" / "index.md"
+        inlined = _inline_module_index(m["name"], idx)
+        lines += ["", "---", "", f"## {m['display_name']}", "", inlined]
+
+    dest = wiki_root / "pages" / "index.md"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    logger.info(f"Repo mechanical index: {dest} ({dest.stat().st_size} bytes)")
+    return dest
+
+
+def _scrub_module_links(content: str, valid_modules: set[str]) -> str:
+    """Normalise valid module links; drop links to modules not generated."""
+    def _replace(m: re.Match) -> str:
+        label, name = m.group(1), m.group(2).lower()
+        if name in valid_modules:
+            return f"[{label}](./modules/{name}/pages/index.md)"
+        return label  # unlink — keep label as plain text
+
+    return _MODULE_LINK_RE.sub(_replace, content)
+
+
+def _collect_module_overviews(results: list[dict], wiki_root: Path,
+                               max_chars_per_page: int = 2000,
+                               max_pages: int = 3) -> str:
+    """Collect overview text for each module.
+
+    Reads architecture-overview.md first; if absent reads up to max_pages
+    content pages (page-1.md … page-N.md).  More context lets the LLM
+    identify all significant inter-module interactions.
+    """
+    chunks = []
+    for r in results:
+        m = r["module"]
+        pages_dir = wiki_root / "modules" / m["name"] / "pages"
+        parts: list[str] = []
+
+        arch = pages_dir / "architecture-overview.md"
+        if arch.is_file():
+            parts.append(arch.read_text(encoding="utf-8", errors="replace")[:max_chars_per_page])
+
+        if not parts or m.get("tier") != "large":
+            # For small/medium modules, also read numbered pages for extra context
+            for i in range(1, max_pages + 1):
+                p = pages_dir / f"page-{i}.md"
+                if p.is_file():
+                    parts.append(p.read_text(encoding="utf-8", errors="replace")[:max_chars_per_page])
+
+        body = "\n\n---\n\n".join(parts) if parts else "(no overview available)"
+        chunks.append(f"## {m['display_name']}\n\n{body.strip()}\n")
+    return "\n".join(chunks)
+
+
+# ---- sub-module generation -------------------------------------------------
+
+
+async def _generate_module(
+    module: dict,
+    request: "WikiGenerateRequest",
+    repo_path: str,
+    wiki_root: Path,
+) -> dict:
+    """Generate wiki for one module and return a result dict."""
+    from api import wiki_storage, wiki_modules as wm
+    from api.wiki_generator import WikiGenerateRequest, start_generation, get_job_status
+
+    module_name = module["name"]
+    module_path = str(Path(repo_path) / module["path"])
+    flat_key = (
+        f"{request.repo_type}__{request.owner}__{request.repo}_{module_name}"
+        f"__{request.language}"
+    )
+    nested = wiki_root / "modules" / module_name
+    nested.mkdir(parents=True, exist_ok=True)
+    wiki_storage.set_storage_dir_override(flat_key, str(nested))
+
+    sub_req = WikiGenerateRequest(
+        owner=request.owner,
+        repo=f"{request.repo}_{module_name}",
+        repo_type="local",
+        local_path=module_path,
+        provider=request.provider,
+        model=request.model,
+        language=request.language,
+        page_count=_page_count_hint(module),
+    )
+
+    t0 = time.time()
+    sub_job_id = await start_generation(sub_req)
+
+    while True:
+        await asyncio.sleep(4)
+        sub_job = get_job_status(sub_job_id)
+        if sub_job is None:
+            status = "failed"
+            break
+        status = sub_job.status.value if hasattr(sub_job.status, "value") \
+                 else str(sub_job.status)
+        if status in ("completed", "failed", "cancelled"):
+            break
+
+    wiki_storage.clear_storage_dir_override(flat_key)
+    wall = time.time() - t0
+
+    pages_done = sub_job.pages_completed if sub_job else 0
+    error = sub_job.error if sub_job else "sub-job vanished"
+
+    if status == "completed":
+        idx_md = wm.render_mechanical_index(
+            module, Path(module_path),
+            module_wiki_dir=nested,
+            repo_display_name=request.repo,
+        )
+        idx_path = nested / "pages" / "index.md"
+        idx_path.parent.mkdir(parents=True, exist_ok=True)
+        idx_path.write_text(idx_md, encoding="utf-8")
+
+    return {
+        "module": module,
+        "status": status,
+        "pages_completed": pages_done,
+        "wall_s": wall,
+        "error": error if status != "completed" else None,
+    }
+
+
+# ---- landing page ----------------------------------------------------------
+
+
+async def _generate_landing(
+    request: "WikiGenerateRequest",
+    wiki_root: Path,
+    results: list[dict],
+) -> None:
+    from api.wiki_llm import call_llm
+    from api import wiki_prompts
+    from api.wiki_generator import _strip_llm_preamble
+
+    successful = [r for r in results if r["status"] == "completed"]
+    if not successful:
+        return
+    roster = "\n".join(
+        f"- {r['module']['display_name']} ({r['module']['tier']}, "
+        f"{r['module']['file_count']} files)"
+        for r in successful
+    )
+    overviews = _collect_module_overviews(successful, wiki_root)
+    tmpl = wiki_prompts.load("arch_overview_repo")
+    prompt = tmpl.format(
+        repo_display_name=request.repo,
+        module_roster=roster,
+        module_overviews=overviews,
+        dependency_edges="(not extracted)",
+        language_name="English",
+    )
+    content = await call_llm(request.provider, request.model, prompt)
+    content = _strip_llm_preamble(content)
+    valid = {r["module"]["name"] for r in successful}
+    content = _scrub_module_links(content, valid)
+
+    dest = wiki_root / "pages" / "architecture-overview.md"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(content, encoding="utf-8")
+    logger.info(f"Landing page written: {dest} ({dest.stat().st_size} bytes)")
+
+
+# ---- main entry point ------------------------------------------------------
+
+
+async def run_multi_module_wiki(
+    job_id: str,
+    job: "WikiJob",
+    request: "WikiGenerateRequest",
+    repo_path: str,
+    modules: list[dict],
+    git_info: dict | None = None,
+) -> None:
+    """Generate a multi-module wiki.  Called from run_wiki_generation() when
+    ≥2 modules are detected.  Updates job status in-place; caller marks
+    COMPLETED or FAILED."""
+    from api import wiki_modules as wm
+    from api import wiki_storage
+    from api.wiki_generator import JobStatus
+
+    wm.plan_all(modules)
+
+    to_generate = [m for m in modules if m["tier"] != "skip"]
+    total_pages = sum(m["pages_total"] for m in to_generate)
+    job.pages_total = total_pages
+    job.pages_completed = 0
+
+    wiki_root = Path(wiki_storage.get_storage_dir(
+        request.owner, request.repo, request.repo_type, request.language
+    ))
+
+    logger.info(
+        f"[{job_id}] Multi-module: {len(to_generate)} modules, "
+        f"{total_pages} pages total"
+    )
+
+    results: list[dict] = []
+    completed_pages = 0
+
+    for m in modules:
+        if job.status == JobStatus.CANCELLED:
+            break
+        if m["tier"] == "skip":
+            results.append({"module": m, "status": "skipped",
+                            "pages_completed": 0, "wall_s": 0, "error": None})
+            continue
+
+        job.current_step = (
+            f"Module {m['display_name']} ({m['tier']}, {m['file_count']} files)"
+        )
+        logger.info(f"[{job_id}] Starting module: {m['display_name']}")
+
+        r = await _generate_module(m, request, repo_path, wiki_root)
+        results.append(r)
+        completed_pages += r["pages_completed"]
+        job.pages_completed = completed_pages
+        job.progress_pct = min(0.9, completed_pages / total_pages) if total_pages else 0.5
+
+        if r["status"] != "completed":
+            logger.warning(
+                f"[{job_id}] Module {m['display_name']} failed: {r['error']}"
+            )
+
+    # Repo-level mechanical index
+    job.current_step = "Writing repo index"
+    _write_repo_index(wiki_root, results, request.repo)
+
+    # Landing page
+    job.current_step = "Generating landing page"
+    await _generate_landing(request, wiki_root, results)
+
+    # Persist git info into generation.yaml so the home page can show it
+    if git_info:
+        from api import wiki_modules as _wm
+        import yaml as _yaml
+        gen_path = wiki_root / "generation.yaml"
+        if gen_path.is_file():
+            with gen_path.open(encoding="utf-8") as _f:
+                _plan = _yaml.safe_load(_f) or {}
+            _plan["git"] = git_info
+            _wm.write_generation_yaml(gen_path, _plan)
+
+    # Summary log
+    ok = sum(1 for r in results if r["status"] == "completed")
+    total_wall = sum(r["wall_s"] for r in results)
+    logger.info(
+        f"[{job_id}] Multi-module done: {ok}/{len(to_generate)} modules OK, "
+        f"{completed_pages} pages, {total_wall:.0f}s"
+    )

@@ -2,17 +2,12 @@
 
 import React, {useEffect, useState} from 'react';
 import {useLanguage} from '@/contexts/LanguageContext';
-import WikiTypeSelector from './WikiTypeSelector';
 import TokenInput from './TokenInput';
 
 interface ModelSelectionModalProps {
   isOpen: boolean;
   onClose: () => void;
   onApply: (token?: string) => void;
-
-  // Wiki type options
-  isComprehensiveView: boolean;
-  setIsComprehensiveView: (value: boolean) => void;
 
   // File filter options - optional
   excludedDirs?: string;
@@ -24,7 +19,6 @@ interface ModelSelectionModalProps {
   includedFiles?: string;
   setIncludedFiles?: (value: string) => void;
   showFileFilters?: boolean;
-  showWikiType: boolean;
 
   // Token input for refresh
   showTokenInput?: boolean;
@@ -40,8 +34,6 @@ export default function ModelSelectionModal({
   isOpen,
   onClose,
   onApply,
-  isComprehensiveView,
-  setIsComprehensiveView,
   excludedDirs = '',
   setExcludedDirs,
   excludedFiles = '',
@@ -55,28 +47,22 @@ export default function ModelSelectionModal({
   authCode = '',
   setAuthCode,
   isAuthLoading,
-  showWikiType = true,
   showTokenInput = false,
   repositoryType = 'github',
 }: ModelSelectionModalProps) {
   const { messages: t } = useLanguage();
 
-  // Local state for form values (to only apply changes when the user clicks "Submit")
-  const [localIsComprehensiveView, setLocalIsComprehensiveView] = useState(isComprehensiveView);
   const [localExcludedDirs, setLocalExcludedDirs] = useState(excludedDirs);
   const [localExcludedFiles, setLocalExcludedFiles] = useState(excludedFiles);
   const [localIncludedDirs, setLocalIncludedDirs] = useState(includedDirs);
   const [localIncludedFiles, setLocalIncludedFiles] = useState(includedFiles);
 
-  // Token input state
   const [localAccessToken, setLocalAccessToken] = useState('');
   const [localSelectedPlatform, setLocalSelectedPlatform] = useState<'github' | 'gitlab' | 'bitbucket'>(repositoryType);
   const [showTokenSection, setShowTokenSection] = useState(showTokenInput);
 
-  // Reset local state when modal is opened
   useEffect(() => {
     if (isOpen) {
-      setLocalIsComprehensiveView(isComprehensiveView);
       setLocalExcludedDirs(excludedDirs);
       setLocalExcludedFiles(excludedFiles);
       setLocalIncludedDirs(includedDirs);
@@ -85,17 +71,14 @@ export default function ModelSelectionModal({
       setLocalAccessToken('');
       setShowTokenSection(showTokenInput);
     }
-  }, [isOpen, isComprehensiveView, excludedDirs, excludedFiles, includedDirs, includedFiles, repositoryType, showTokenInput]);
+  }, [isOpen, excludedDirs, excludedFiles, includedDirs, includedFiles, repositoryType, showTokenInput]);
 
-  // Handler for applying changes
   const handleApply = () => {
-    setIsComprehensiveView(localIsComprehensiveView);
     if (setExcludedDirs) setExcludedDirs(localExcludedDirs);
     if (setExcludedFiles) setExcludedFiles(localExcludedFiles);
     if (setIncludedDirs) setIncludedDirs(localIncludedDirs);
     if (setIncludedFiles) setIncludedFiles(localIncludedFiles);
 
-    // Pass token to onApply if needed
     if (showTokenInput) {
       onApply(localAccessToken);
     } else {
@@ -110,7 +93,6 @@ export default function ModelSelectionModal({
     <div className="fixed inset-0 z-50 overflow-y-auto">
       <div className="flex min-h-screen items-center justify-center p-4 text-center bg-black/50">
         <div className="relative transform overflow-hidden rounded-lg bg-[var(--card-bg)] text-left shadow-xl transition-all sm:my-8 sm:max-w-lg sm:w-full">
-          {/* Modal header with close button */}
           <div className="flex items-center justify-between px-6 py-4 border-b border-[var(--border-color)]">
             <h3 className="text-lg font-medium text-[var(--accent-primary)]">
               <span className="text-[var(--accent-primary)]">{t.form?.modelSelection || 'Model Selection'}</span>
@@ -126,20 +108,7 @@ export default function ModelSelectionModal({
             </button>
           </div>
 
-          {/* Modal body */}
           <div className="p-6">
-            {/* Wiki Type Selector */}
-            {
-              showWikiType && <WikiTypeSelector
-                    isComprehensiveView={localIsComprehensiveView}
-                    setIsComprehensiveView={setLocalIsComprehensiveView}
-                />
-            }
-
-            {/* Divider */}
-            <div className="my-4 border-t border-[var(--border-color)]/30"></div>
-
-            {/* File filter inputs */}
             {showFileFilters && (
               <div className="space-y-3">
                 <div>
@@ -197,7 +166,6 @@ export default function ModelSelectionModal({
               </div>
             )}
 
-            {/* Token Input Section for refresh */}
             {showTokenInput && (
               <>
                 <div className="my-4 border-t border-[var(--border-color)]/30"></div>
@@ -208,11 +176,10 @@ export default function ModelSelectionModal({
                   setAccessToken={setLocalAccessToken}
                   showTokenSection={showTokenSection}
                   onToggleTokenSection={() => setShowTokenSection(!showTokenSection)}
-                  allowPlatformChange={false} // Don't allow platform change during refresh
+                  allowPlatformChange={false}
                 />
               </>
             )}
-            {/* Authorization Code Input */}
             {isAuthLoading && (
                 <div className="mb-4 p-3 bg-[var(--background)]/50 rounded-md border border-[var(--border-color)] text-sm text-[var(--muted)]">
                   Loading authentication status...
@@ -243,7 +210,6 @@ export default function ModelSelectionModal({
             )}
           </div>
 
-          {/* Modal footer */}
           <div className="flex items-center justify-end gap-2 px-6 py-4 border-t border-[var(--border-color)]">
             <button
               type="button"

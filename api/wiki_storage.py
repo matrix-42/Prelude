@@ -32,11 +32,36 @@ def get_prelude_root() -> str:
     return os.path.expanduser(os.path.join("~", ".prelude"))
 
 
+# Per-key storage-path overrides. The multi-module orchestrator sets
+# an entry here to redirect a module's wiki output into its parent
+# repo's `modules/<name>/` sub-folder, so the generator writes straight
+# to the nested location — no copy/move dance.
+#
+# Key format: "{repo_type}__{owner}__{repo}__{language}" (same shape as
+# the default key computed below). Value: absolute directory path.
+_STORAGE_DIR_OVERRIDES: Dict[str, str] = {}
+
+
+def set_storage_dir_override(key: str, path: str) -> None:
+    """Register an absolute path for a given wiki key. Callers of
+    get_storage_dir(owner, repo, repo_type, language) whose computed
+    key matches `key` will get `path` back instead of the default
+    `~/.prelude/wikicache/<key>/`."""
+    _STORAGE_DIR_OVERRIDES[key] = path
+
+
+def clear_storage_dir_override(key: str) -> None:
+    _STORAGE_DIR_OVERRIDES.pop(key, None)
+
+
 def get_storage_dir(owner: str, repo: str, repo_type: str, language: str) -> str:
     """Return the directory path for a wiki's storage."""
+    key = f"{repo_type}__{owner}__{repo}__{language}"
+    override = _STORAGE_DIR_OVERRIDES.get(key)
+    if override is not None:
+        return override
     root = get_prelude_root()
     cache_root = os.path.join(root, "wikicache")
-    key = f"{repo_type}__{owner}__{repo}__{language}"
     return os.path.join(cache_root, key)
 
 
@@ -194,7 +219,54 @@ def save_page(
 
 
 def read_manifest(owner: str, repo: str, repo_type: str, language: str) -> Optional[Dict[str, Any]]:
-    """Read the manifest.json. Returns None if not found."""
+    """Return a manifest suitable for /api/wiki/lookup/list.
+
+    For single-module repos returns manifest.json verbatim.
+    For multi-module repos synthesises a manifest that enumerates every
+    page ID (including module index pages) so sync.sh can pull them all.
+    Page IDs follow the namespace convention:
+      __repo__<stem>  →  repo-level pages/  directory
+      <module>__<stem>  →  modules/<module>/pages/  directory
+    """
+    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+    if os.path.isfile(gen_path):
+        # Multi-module: build a synthetic manifest
+        try:
+            import yaml as _yaml
+            with open(gen_path, encoding="utf-8") as f:
+                gen = _yaml.safe_load(f) or {}
+        except Exception as e:
+            logger.error(f"Failed to read generation.yaml: {e}")
+            return None
+
+        pages = []
+        # Repo-level pages
+        repo_pages_dir = os.path.join(storage_dir, "pages")
+        if os.path.isdir(repo_pages_dir):
+            for fn in sorted(os.listdir(repo_pages_dir)):
+                if fn.endswith(".md"):
+                    stem = fn[:-3]
+                    pages.append({"id": f"__repo__{stem}", "title": stem.replace("-", " ").title()})
+
+        # Module pages
+        modules_dir = os.path.join(storage_dir, "modules")
+        if os.path.isdir(modules_dir):
+            for mod in sorted(os.listdir(modules_dir)):
+                mod_pages_dir = os.path.join(modules_dir, mod, "pages")
+                if not os.path.isdir(mod_pages_dir):
+                    continue
+                for fn in sorted(os.listdir(mod_pages_dir)):
+                    if fn.endswith(".md"):
+                        stem = fn[:-3]
+                        pages.append({"id": f"{mod}__{stem}", "title": f"{mod}/{stem}"})
+
+        repo_name = gen.get("init", {}).get("repo", owner)
+        return {
+            "wiki_structure": {"id": repo_name, "title": repo_name, "pages": pages},
+            "multi_module": True,
+        }
+
     manifest_path = get_manifest_path(owner, repo, repo_type, language)
     if not os.path.exists(manifest_path):
         return None
@@ -206,16 +278,44 @@ def read_manifest(owner: str, repo: str, repo_type: str, language: str) -> Optio
         return None
 
 
+def _resolve_multi_page_path(storage_dir: str, page_id: str) -> Optional[str]:
+    """Resolve a namespaced multi-module page ID to an absolute file path.
+
+    Conventions:
+      __repo__<stem>      →  <storage_dir>/pages/<stem>.md
+      <module>__<stem>    →  <storage_dir>/modules/<module>/pages/<stem>.md
+      index / <bare>      →  <storage_dir>/pages/<stem>.md  (fallback)
+    """
+    if page_id.startswith("__repo__"):
+        stem = page_id[len("__repo__"):]
+        return os.path.join(storage_dir, "pages", f"{stem}.md")
+    if "__" in page_id:
+        mod, stem = page_id.split("__", 1)
+        return os.path.join(storage_dir, "modules", mod, "pages", f"{stem}.md")
+    # Bare ID (e.g. "index" emitted by legacy sync.sh) — try repo-level pages/
+    return os.path.join(storage_dir, "pages", f"{page_id}.md")
+
+
 def read_page(owner: str, repo: str, repo_type: str, language: str, page_id: str) -> Optional[str]:
-    """Read a single page's markdown content. Returns None if not found."""
-    page_path = get_page_path(owner, repo, repo_type, language, page_id)
-    if not os.path.exists(page_path):
+    """Read a single page's markdown content. Returns None if not found.
+
+    Handles both single-module (flat pages/) and multi-module (namespaced IDs).
+    """
+    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+
+    if os.path.isfile(gen_path):
+        path = _resolve_multi_page_path(storage_dir, page_id)
+    else:
+        path = get_page_path(owner, repo, repo_type, language, page_id)
+
+    if path is None or not os.path.exists(path):
         return None
     try:
-        with open(page_path, 'r', encoding='utf-8') as f:
+        with open(path, 'r', encoding='utf-8') as f:
             return f.read()
     except Exception as e:
-        logger.error(f"Failed to read page {page_path}: {e}")
+        logger.error(f"Failed to read page {path}: {e}")
         return None
 
 
@@ -227,11 +327,165 @@ def list_completed_page_ids(owner: str, repo: str, repo_type: str, language: str
     return [os.path.splitext(f)[0] for f in os.listdir(pages_dir) if f.endswith('.md')]
 
 
+def read_full_wiki_multi(owner: str, repo: str, repo_type: str, language: str) -> Optional[Dict[str, Any]]:
+    """
+    Assemble a multi-module wiki into the WikiCacheData shape.
+
+    Navigation structure (2 levels):
+      Level 1 — module sections (one per module)
+      Level 2 — pages within each module
+
+    Page ID namespace: "{module_name}__{page_id}" to avoid collisions.
+    Repo-level pages use prefix "__repo__".
+    """
+    try:
+        import yaml
+    except ImportError:
+        return None
+
+    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+    if not os.path.isfile(gen_path):
+        return None
+
+    with open(gen_path, encoding="utf-8") as f:
+        gen = yaml.safe_load(f) or {}
+
+    repo_name = gen.get("init", {}).get("repo", repo)
+    repo_name = repo_name[:1].upper() + repo_name[1:] if repo_name else repo_name
+    modules_dir = os.path.join(storage_dir, "modules")
+    pages_dir = os.path.join(storage_dir, "pages")
+
+    all_pages: list[Dict[str, Any]] = []
+    sections: list[Dict[str, Any]] = []
+    root_sections: list[str] = []
+    generated_pages: Dict[str, Any] = {}
+
+    # --- Repo-level pages (architecture overview only; index.md is for skill/tool use, not UI) ---
+    repo_section_pages: list[str] = []
+    for slug, title in [("architecture-overview", "Architecture Overview")]:
+        pid = f"__repo__{slug}"
+        md_path = os.path.join(pages_dir, f"{slug}.md")
+        if os.path.isfile(md_path):
+            content = open(md_path, encoding="utf-8").read()
+            all_pages.append({"id": pid, "title": title, "content": content, "filePaths": [], "importance": "high", "relatedPages": []})
+            generated_pages[pid] = {"id": pid, "title": title, "content": content, "filePaths": [], "importance": "high", "relatedPages": []}
+            repo_section_pages.append(pid)
+
+    if repo_section_pages:
+        sections.append({"id": "__repo__", "title": repo_name, "pages": repo_section_pages})
+        root_sections.append("__repo__")
+
+    # --- Module sections ---
+    record_modules = {m["name"]: m for m in gen.get("record", {}).get("modules", [])}
+    if os.path.isdir(modules_dir):
+        for mod_dir in sorted(os.listdir(modules_dir)):
+            mod_path = os.path.join(modules_dir, mod_dir)
+            if not os.path.isdir(mod_path):
+                continue
+            mod_pages_dir = os.path.join(mod_path, "pages")
+            if not os.path.isdir(mod_pages_dir):
+                continue
+
+            # Read module manifest for page titles
+            manifest_path = os.path.join(mod_path, "manifest.json")
+            mod_manifest: Dict[str, Any] = {}
+            if os.path.isfile(manifest_path):
+                import json as _json
+                mod_manifest = _json.load(open(manifest_path, encoding="utf-8"))
+
+            ws_pages = (mod_manifest.get("wiki_structure") or {}).get("pages", [])
+            page_meta: Dict[str, Dict[str, Any]] = {p["id"]: p for p in ws_pages}
+
+            # index.md is a mechanical index for skill/tool use — exclude from UI
+            md_files = [f for f in os.listdir(mod_pages_dir) if f.endswith(".md") and f != "index.md"]
+            def _sort_key(fn: str) -> tuple:
+                stem = fn[:-3]
+                if not stem.startswith("page-"): return (0, 0, stem)
+                try: return (1, int(stem.split("-")[1]), stem)
+                except (IndexError, ValueError): return (1, 9999, stem)
+            md_files.sort(key=_sort_key)
+
+            record = record_modules.get(mod_dir, {})
+            display_name = record.get("display_name") or mod_dir.capitalize()
+
+            # Build all pages for this module
+            for fname in md_files:
+                stem = fname[:-3]
+                pid = f"{mod_dir}__{stem}"
+                meta = page_meta.get(stem, {})
+                title = meta.get("title") or " ".join(w.capitalize() for w in stem.replace("-", " ").split())
+                importance = meta.get("importance") or "medium"
+                content = open(os.path.join(mod_pages_dir, fname), encoding="utf-8").read()
+                entry = {"id": pid, "title": title, "content": content, "filePaths": [], "importance": importance, "relatedPages": []}
+                all_pages.append(entry)
+                generated_pages[pid] = entry
+
+            # Build sub-sections from module manifest if available
+            mod_sections = (mod_manifest.get("wiki_structure") or {}).get("sections") or []
+            mod_root_sections = (mod_manifest.get("wiki_structure") or {}).get("rootSections") or []
+            claimed_by_subsec: set[str] = set()
+            sub_section_ids: list[str] = []
+
+            cross_cutting_page_ids: list[str] = []
+            for ms in mod_sections:
+                sub_page_ids = [f"{mod_dir}__{orig_id}" for orig_id in (ms.get("pages") or [])]
+                # Cross-cutting pages sit directly under the module, not in a sub-group
+                if ms["id"] == "section-cross-cutting":
+                    cross_cutting_page_ids = sub_page_ids
+                    claimed_by_subsec.update(sub_page_ids)
+                    continue
+                sub_id = f"{mod_dir}__{ms['id']}"
+                claimed_by_subsec.update(sub_page_ids)
+                sections.append({"id": sub_id, "title": ms["title"], "pages": sub_page_ids})
+                if ms["id"] in (mod_root_sections or [ms["id"]]):
+                    sub_section_ids.append(sub_id)
+
+            # Pages not covered by any sub-section go directly on the module section;
+            # cross-cutting pages are prepended so they appear at the top
+            all_mod_page_ids = [f"{mod_dir}__{fname[:-3]}" for fname in md_files]
+            orphan_page_ids = cross_cutting_page_ids + [pid for pid in all_mod_page_ids if pid not in claimed_by_subsec]
+
+            if all_mod_page_ids:
+                mod_sec: Dict[str, Any] = {"id": mod_dir, "title": display_name, "pages": orphan_page_ids}
+                if sub_section_ids:
+                    mod_sec["subsections"] = sub_section_ids
+                sections.append(mod_sec)
+                root_sections.append(mod_dir)
+
+    if not all_pages:
+        return None
+
+    wiki_structure = {
+        "id": repo_name,
+        "title": repo_name,
+        "description": f"Multi-module repository — {len(root_sections) - (1 if '__repo__' in root_sections else 0)} modules",
+        "pages": all_pages,
+        "sections": sections,
+        "rootSections": root_sections,
+    }
+
+    return {
+        "wiki_structure": wiki_structure,
+        "generated_pages": generated_pages,
+        "repo": {"owner": owner, "repo": repo, "type": repo_type, "localPath": gen.get("init", {}).get("repo_path"), "repoUrl": None},
+        "provider": None,
+        "model": None,
+        "git": gen.get("git"),
+        "guidance_used": None,
+        "multi_module": True,
+    }
+
+
 def read_full_wiki(owner: str, repo: str, repo_type: str, language: str) -> Optional[Dict[str, Any]]:
     """
     Assemble the full wiki (manifest + all page content) into the legacy
     WikiCacheData shape, for backward compat with existing API consumers.
     """
+    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    if os.path.isfile(os.path.join(storage_dir, "generation.yaml")):
+        return read_full_wiki_multi(owner, repo, repo_type, language)
+
     manifest = read_manifest(owner, repo, repo_type, language)
     if not manifest:
         return None
@@ -381,17 +635,23 @@ def list_all_wikis() -> List[Dict[str, str]]:
     wikis = []
     for entry in os.listdir(cache_root):
         full = os.path.join(cache_root, entry)
-        if os.path.isdir(full) and os.path.exists(os.path.join(full, "manifest.json")):
-            # Parse the directory name: {repo_type}__{owner}__{repo}__{language}
-            parts = entry.split("__")
-            if len(parts) >= 4:
-                wikis.append({
-                    "key": entry,
-                    "repo_type": parts[0],
-                    "owner": parts[1],
-                    "repo": parts[2],
-                    "language": parts[3],
-                })
+        if not os.path.isdir(full):
+            continue
+        has_manifest = os.path.exists(os.path.join(full, "manifest.json"))
+        has_generation = os.path.exists(os.path.join(full, "generation.yaml"))
+        if not (has_manifest or has_generation):
+            continue
+        # Parse the directory name: {repo_type}__{owner}__{repo}__{language}
+        parts = entry.split("__")
+        if len(parts) >= 4:
+            wikis.append({
+                "key": entry,
+                "repo_type": parts[0],
+                "owner": parts[1],
+                "repo": parts[2],
+                "language": parts[3],
+                "multi_module": has_generation and not has_manifest,
+            })
     return wikis
 
 

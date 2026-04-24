@@ -87,7 +87,6 @@ export default function Home() {
         const config = configs[repoUrl.trim()];
         if (config) {
           setSelectedLanguage(config.selectedLanguage || language);
-          setIsComprehensiveView(config.isComprehensiveView === undefined ? true : config.isComprehensiveView);
           setSelectedPlatform(config.selectedPlatform || 'github');
           setExcludedDirs(config.excludedDirs || '');
           setExcludedFiles(config.excludedFiles || '');
@@ -115,9 +114,6 @@ export default function Home() {
       loadConfigFromCache(repositoryInput);
     }
   }, []);
-
-  // Wiki type state - default to comprehensive view
-  const [isComprehensiveView, setIsComprehensiveView] = useState<boolean>(true);
 
   const [excludedDirs, setExcludedDirs] = useState('');
   const [excludedFiles, setExcludedFiles] = useState('');
@@ -302,7 +298,6 @@ export default function Home() {
         const existingConfigs = JSON.parse(localStorage.getItem(REPO_CONFIG_CACHE_KEY) || '{}');
         const configToSave = {
           selectedLanguage,
-          isComprehensiveView,
           selectedPlatform,
           excludedDirs,
           excludedFiles,
@@ -361,9 +356,6 @@ export default function Home() {
 
     // Add language parameter
     params.append('language', selectedLanguage);
-
-    // Add comprehensive parameter
-    params.append('comprehensive', isComprehensiveView.toString());
 
     const queryString = params.toString() ? `?${params.toString()}` : '';
 
@@ -443,8 +435,6 @@ export default function Home() {
             selectedLanguage={selectedLanguage}
             setSelectedLanguage={setSelectedLanguage}
             supportedLanguages={supportedLanguages}
-            isComprehensiveView={isComprehensiveView}
-            setIsComprehensiveView={setIsComprehensiveView}
             selectedPlatform={selectedPlatform}
             setSelectedPlatform={setSelectedPlatform}
             accessToken={accessToken}
