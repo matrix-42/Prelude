@@ -121,13 +121,32 @@ def _scrub_module_links(content: str, valid_modules: set[str]) -> str:
 
 
 def _collect_module_overviews(results: list[dict], wiki_root: Path,
-                               max_chars: int = 1200) -> str:
+                               max_chars_per_page: int = 2000,
+                               max_pages: int = 3) -> str:
+    """Collect overview text for each module.
+
+    Reads architecture-overview.md first; if absent reads up to max_pages
+    content pages (page-1.md … page-N.md).  More context lets the LLM
+    identify all significant inter-module interactions.
+    """
     chunks = []
     for r in results:
         m = r["module"]
-        arch = wiki_root / "modules" / m["name"] / "pages" / "architecture-overview.md"
-        body = arch.read_text(encoding="utf-8", errors="replace")[:max_chars] \
-               if arch.is_file() else "(no architecture overview)"
+        pages_dir = wiki_root / "modules" / m["name"] / "pages"
+        parts: list[str] = []
+
+        arch = pages_dir / "architecture-overview.md"
+        if arch.is_file():
+            parts.append(arch.read_text(encoding="utf-8", errors="replace")[:max_chars_per_page])
+
+        if not parts or m.get("tier") != "large":
+            # For small/medium modules, also read numbered pages for extra context
+            for i in range(1, max_pages + 1):
+                p = pages_dir / f"page-{i}.md"
+                if p.is_file():
+                    parts.append(p.read_text(encoding="utf-8", errors="replace")[:max_chars_per_page])
+
+        body = "\n\n---\n\n".join(parts) if parts else "(no overview available)"
         chunks.append(f"## {m['display_name']}\n\n{body.strip()}\n")
     return "\n".join(chunks)
 
@@ -254,6 +273,7 @@ async def run_multi_module_wiki(
     request: "WikiGenerateRequest",
     repo_path: str,
     modules: list[dict],
+    git_info: dict | None = None,
 ) -> None:
     """Generate a multi-module wiki.  Called from run_wiki_generation() when
     ≥2 modules are detected.  Updates job status in-place; caller marks
@@ -312,6 +332,17 @@ async def run_multi_module_wiki(
     # Landing page
     job.current_step = "Generating landing page"
     await _generate_landing(request, wiki_root, results)
+
+    # Persist git info into generation.yaml so the home page can show it
+    if git_info:
+        from api import wiki_modules as _wm
+        import yaml as _yaml
+        gen_path = wiki_root / "generation.yaml"
+        if gen_path.is_file():
+            with gen_path.open(encoding="utf-8") as _f:
+                _plan = _yaml.safe_load(_f) or {}
+            _plan["git"] = git_info
+            _wm.write_generation_yaml(gen_path, _plan)
 
     # Summary log
     ok = sum(1 for r in results if r["status"] == "completed")

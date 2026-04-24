@@ -93,6 +93,42 @@ const getCacheKey = (owner: string, repo: string, repoType: string, language: st
   return `prelude_cache_${repoType}_${owner}_${repo}_${language}`;
 };
 
+// Resolve a relative .md href to a page ID in generatedPages.
+// Handles: ./page-1.md, ./arch.md (same-module), ./modules/webservice/pages/page-1.md (cross-module)
+function resolveWikiHref(
+  href: string,
+  currentPageId: string | undefined,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  generatedPages: Record<string, any>,
+): string | undefined {
+  if (!href) return undefined;
+  const stem = href.split('/').pop()?.replace(/\.md$/, '');
+  if (!stem) return undefined;
+
+  // Cross-module: ./modules/{mod}/pages/{stem}.md
+  const modMatch = href.match(/\/modules\/([^/]+)\/pages\/([^/]+)\.md$/i);
+  if (modMatch) {
+    const mod = modMatch[1].toLowerCase();
+    const s = modMatch[2];
+    if (generatedPages[`${mod}__${s}`]) return `${mod}__${s}`;
+    // index.md removed from UI — fall back to first page of that module
+    if (s === 'index') {
+      const firstPage = Object.keys(generatedPages).find(id => id.startsWith(`${mod}__`));
+      if (firstPage) return firstPage;
+    }
+  }
+
+  // Same-module: if current page is namespaced, try same prefix
+  if (currentPageId?.includes('__')) {
+    const prefix = currentPageId.split('__')[0];
+    if (generatedPages[`${prefix}__${stem}`]) return `${prefix}__${stem}`;
+  }
+
+  // Single-module: stem is the page ID
+  if (generatedPages[stem]) return stem;
+  return undefined;
+}
+
 // Helper function to add tokens and other parameters to request body
 const addTokensToRequestBody = (
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1140,6 +1176,10 @@ export default function RepoWikiPage() {
                   <div className="prose prose-sm md:prose-base lg:prose-lg max-w-none">
                     <Markdown
                       content={generatedPages[currentPageId].content}
+                      onWikiLinkClick={(href) => {
+                        const target = resolveWikiHref(href, currentPageId, generatedPages);
+                        if (target) setCurrentPageId(target);
+                      }}
                     />
                   </div>
 

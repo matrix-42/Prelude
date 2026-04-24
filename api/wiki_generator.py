@@ -343,7 +343,8 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             job.status = JobStatus.GENERATING_PAGES
             job.current_step = "Multi-module generation"
             from api.wiki_orchestrator import run_multi_module_wiki
-            await run_multi_module_wiki(job_id, job, request, repo_path, _modules)
+            await run_multi_module_wiki(job_id, job, request, repo_path, _modules,
+                                        git_info=job.git_info)
             job.status = JobStatus.COMPLETED
             job.progress_pct = 1.0
             job.current_step = "Completed"

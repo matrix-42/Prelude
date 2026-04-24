@@ -101,6 +101,7 @@ class WikiCacheData(BaseModel):
     model: Optional[str] = None
     git: Optional[Dict[str, Any]] = None  # Git metadata captured at generation time
     guidance_used: Optional[str] = None  # Frozen snapshot of guidance used at generation
+    multi_module: Optional[bool] = False
 
 class WikiCacheRequest(BaseModel):
     """
@@ -751,6 +752,7 @@ async def get_processed_projects():
                         gen = yaml.safe_load(f) or {}
                     init = gen.get("init", {})
                     repo_name = init.get("repo", wiki["repo"])
+                    repo_name = repo_name[:1].upper() + repo_name[1:] if repo_name else repo_name
                     project_entries.append(
                         ProcessedProjectEntry(
                             id=wiki["key"],
@@ -762,7 +764,7 @@ async def get_processed_projects():
                             language=wiki["language"],
                             title=repo_name,
                             description=f"Multi-module repo — {len(gen.get('record', {}).get('modules', []))} modules",
-                            git=None,
+                            git=gen.get("git"),
                         )
                     )
                 else:

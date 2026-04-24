@@ -26,9 +26,36 @@ Produce ONE markdown page, ~1500-2500 words, with these sections:
    opening that states the repo's purpose and the division of
    responsibility between modules.
 
-2. **`## Module map`** — a Mermaid `graph TD` diagram showing every
-   non-skip module as a node, with arrows for the dependency edges
-   provided. Skipped modules should not appear.
+2. **`## Module map`** — a Mermaid `flowchart LR` diagram that shows
+   **only the modules** in the roster and how they communicate.
+   Concrete requirements:
+   - **One node per module, nothing else.** No `Client` node, no
+     external system nodes, no internal sub-components. The diagram
+     must contain exactly the modules listed in the roster.
+   - **List every specific call, but merge edges with the same source
+     and target into one arrow.** If Module A calls Module B with 5
+     different gRPC methods, write ONE arrow with all names separated
+     by ` / `: `A -->|"gRPC: method1 / method2 / method3"| B`.
+     Never produce multiple arrows between the same pair of nodes.
+     A diagram with only 2-3 total edges is wrong for a real system —
+     expect 8-15 merged edges covering all module pairs.
+   - Labels must be **human-readable business descriptions**, not raw
+     method or event names. Translate each call into what it *does*
+     in plain English. Examples: `getCAList` → `Fetch CA cert list`;
+     `ADMIN_USER_LOGGED_IN` → `Admin login`;
+     `notifyCAStatusChange` → `Notify CA status changed`.
+   - When a merged edge has multiple calls, format the label as a
+     bullet list using `<br>` line breaks (supported by mermaid.js):
+     `WS -->|"gRPC:<br>• Fetch CA cert list<br>• Query node health"| CO`
+     Single-call edges use a plain one-liner without bullets.
+   - Do NOT use raw method/event/class names on arrows. Business
+     purpose only. Do NOT put transport details (no "Redis Streams",
+     no "async queue").
+   - Omit `subgraph` blocks unless there are ≥6 modules.
+   - Use the provided `{dependency_edges}` where available; where not,
+     infer from the per-module overview excerpts. Do **not** add a
+     disclaimer about unverified edges — include an arrow or omit it.
+   - Do NOT produce a plain `graph TD` with unlabelled arrows.
 
 3. **`## Modules`** — one short paragraph per module, in the order
    they appear in the roster. Each paragraph: what the module does,
@@ -39,11 +66,19 @@ Produce ONE markdown page, ~1500-2500 words, with these sections:
    single source of truth for skipped-module visibility.
 
 4. **`## How modules reference each other`** — 3-6 paragraphs, each
-   describing a significant cross-module flow or coupling at a high
-   level. Examples: "control plane to data plane", "request flow
-   from UI to storage", "async notification pipeline". Name each flow
-   and list the modules involved in call order. **Do not dive into
-   class-level detail** — that's what each module's wiki is for.
+   describing a significant **cross-module** flow: a flow that crosses
+   the boundary between at least two different modules in the roster.
+   Name each flow and list the modules involved in call order.
+   **Strict rules for this section:**
+   - Every paragraph must name ≥2 distinct modules from the roster.
+   - **Do not describe internal flows within a single module** — those
+     belong in that module's own wiki, not here.
+   - If the roster has only one module, write one short paragraph
+     acknowledging that no cross-module flows exist yet, and skip the
+     remaining paragraphs. Do not fill the section with intra-module
+     detail to compensate.
+   - Do not dive into class-level detail — that's what each module's
+     wiki is for.
 
 5. **`## Where to look`** — a routing table:
    | Question shape | Start here |
@@ -63,8 +98,9 @@ Produce ONE markdown page, ~1500-2500 words, with these sections:
 - **Link format MUST be `./modules/<name>/pages/index.md`** (note the
   `pages/` segment — the module's own mechanical index lives at that
   path). Do NOT write `modules/<name>/index.md`.
-- Use the provided `{dependency_edges}` as ground truth — do not
-  invent edges. If a dependency isn't listed, don't assert it.
+- Use the provided `{dependency_edges}` as ground truth where available;
+  otherwise infer from module overviews. Do not invent edges with no
+  basis in the provided material.
 - Citations: omit `Sources: ...` at this level — the cross-module page
   is a narrative, not a source-of-truth reference; readers go to
   module pages for that.

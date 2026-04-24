@@ -82,6 +82,31 @@ const WikiTreeView: React.FC<WikiTreeViewProps> = ({
     new Set(effectiveRootSections)
   );
 
+  // Auto-expand any section (including subsections) that contains the active page
+  React.useEffect(() => {
+    if (!currentPageId) return;
+    const toExpand = new Set<string>();
+    const findAncestors = (sectionId: string): boolean => {
+      const sec = effectiveSections?.find(s => s.id === sectionId);
+      if (!sec) return false;
+      if (sec.pages.includes(currentPageId)) {
+        toExpand.add(sectionId);
+        return true;
+      }
+      for (const subId of sec.subsections ?? []) {
+        if (findAncestors(subId)) {
+          toExpand.add(sectionId);
+          return true;
+        }
+      }
+      return false;
+    };
+    for (const sid of effectiveRootSections ?? []) findAncestors(sid);
+    if (toExpand.size > 0) {
+      setExpandedSections(prev => new Set([...prev, ...toExpand]));
+    }
+  }, [currentPageId, effectiveSections, effectiveRootSections]);
+
   const toggleSection = (sectionId: string, event: React.MouseEvent) => {
     event.stopPropagation();
     setExpandedSections(prev => {

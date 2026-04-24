@@ -8,9 +8,10 @@ import Mermaid from './Mermaid';
 
 interface MarkdownProps {
   content: string;
+  onWikiLinkClick?: (href: string) => void;
 }
 
-const Markdown: React.FC<MarkdownProps> = ({ content }) => {
+const Markdown: React.FC<MarkdownProps> = ({ content, onWikiLinkClick }) => {
   // Define markdown components
   const MarkdownComponents: React.ComponentProps<typeof ReactMarkdown>['components'] = {
     p({ children, ...props }: { children?: React.ReactNode }) {
@@ -58,6 +59,29 @@ const Markdown: React.FC<MarkdownProps> = ({ content }) => {
       return <li className="mb-2 text-sm leading-relaxed dark:text-white" {...props}>{children}</li>;
     },
     a({ children, href, ...props }: { children?: React.ReactNode; href?: string }) {
+      const isWikiLink = href && !href.startsWith('http') && !href.startsWith('#') && href.endsWith('.md');
+      if (isWikiLink && onWikiLinkClick) {
+        // If the link text is the raw path, derive a human-readable label
+        const rawText = typeof children === 'string' ? children : null;
+        const isPathText = rawText && (rawText.includes('/') || rawText.endsWith('.md'));
+        let label: React.ReactNode = children;
+        if (isPathText && href) {
+          const modMatch = href.match(/\/modules\/([^/]+)\/pages\//i);
+          if (modMatch) {
+            label = modMatch[1].charAt(0).toUpperCase() + modMatch[1].slice(1).toLowerCase();
+          } else {
+            label = href.split('/').pop()?.replace(/\.md$/, '') ?? children;
+          }
+        }
+        return (
+          <button
+            onClick={() => onWikiLinkClick(href!)}
+            className="text-purple-600 dark:text-purple-400 hover:underline font-medium cursor-pointer"
+          >
+            {label}
+          </button>
+        );
+      }
       return (
         <a
           href={href}
