@@ -219,7 +219,54 @@ def save_page(
 
 
 def read_manifest(owner: str, repo: str, repo_type: str, language: str) -> Optional[Dict[str, Any]]:
-    """Read the manifest.json. Returns None if not found."""
+    """Return a manifest suitable for /api/wiki/lookup/list.
+
+    For single-module repos returns manifest.json verbatim.
+    For multi-module repos synthesises a manifest that enumerates every
+    page ID (including module index pages) so sync.sh can pull them all.
+    Page IDs follow the namespace convention:
+      __repo__<stem>  →  repo-level pages/  directory
+      <module>__<stem>  →  modules/<module>/pages/  directory
+    """
+    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+    if os.path.isfile(gen_path):
+        # Multi-module: build a synthetic manifest
+        try:
+            import yaml as _yaml
+            with open(gen_path, encoding="utf-8") as f:
+                gen = _yaml.safe_load(f) or {}
+        except Exception as e:
+            logger.error(f"Failed to read generation.yaml: {e}")
+            return None
+
+        pages = []
+        # Repo-level pages
+        repo_pages_dir = os.path.join(storage_dir, "pages")
+        if os.path.isdir(repo_pages_dir):
+            for fn in sorted(os.listdir(repo_pages_dir)):
+                if fn.endswith(".md"):
+                    stem = fn[:-3]
+                    pages.append({"id": f"__repo__{stem}", "title": stem.replace("-", " ").title()})
+
+        # Module pages
+        modules_dir = os.path.join(storage_dir, "modules")
+        if os.path.isdir(modules_dir):
+            for mod in sorted(os.listdir(modules_dir)):
+                mod_pages_dir = os.path.join(modules_dir, mod, "pages")
+                if not os.path.isdir(mod_pages_dir):
+                    continue
+                for fn in sorted(os.listdir(mod_pages_dir)):
+                    if fn.endswith(".md"):
+                        stem = fn[:-3]
+                        pages.append({"id": f"{mod}__{stem}", "title": f"{mod}/{stem}"})
+
+        repo_name = gen.get("init", {}).get("repo", owner)
+        return {
+            "wiki_structure": {"id": repo_name, "title": repo_name, "pages": pages},
+            "multi_module": True,
+        }
+
     manifest_path = get_manifest_path(owner, repo, repo_type, language)
     if not os.path.exists(manifest_path):
         return None
@@ -231,16 +278,44 @@ def read_manifest(owner: str, repo: str, repo_type: str, language: str) -> Optio
         return None
 
 
+def _resolve_multi_page_path(storage_dir: str, page_id: str) -> Optional[str]:
+    """Resolve a namespaced multi-module page ID to an absolute file path.
+
+    Conventions:
+      __repo__<stem>      →  <storage_dir>/pages/<stem>.md
+      <module>__<stem>    →  <storage_dir>/modules/<module>/pages/<stem>.md
+      index / <bare>      →  <storage_dir>/pages/<stem>.md  (fallback)
+    """
+    if page_id.startswith("__repo__"):
+        stem = page_id[len("__repo__"):]
+        return os.path.join(storage_dir, "pages", f"{stem}.md")
+    if "__" in page_id:
+        mod, stem = page_id.split("__", 1)
+        return os.path.join(storage_dir, "modules", mod, "pages", f"{stem}.md")
+    # Bare ID (e.g. "index" emitted by legacy sync.sh) — try repo-level pages/
+    return os.path.join(storage_dir, "pages", f"{page_id}.md")
+
+
 def read_page(owner: str, repo: str, repo_type: str, language: str, page_id: str) -> Optional[str]:
-    """Read a single page's markdown content. Returns None if not found."""
-    page_path = get_page_path(owner, repo, repo_type, language, page_id)
-    if not os.path.exists(page_path):
+    """Read a single page's markdown content. Returns None if not found.
+
+    Handles both single-module (flat pages/) and multi-module (namespaced IDs).
+    """
+    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+
+    if os.path.isfile(gen_path):
+        path = _resolve_multi_page_path(storage_dir, page_id)
+    else:
+        path = get_page_path(owner, repo, repo_type, language, page_id)
+
+    if path is None or not os.path.exists(path):
         return None
     try:
-        with open(page_path, 'r', encoding='utf-8') as f:
+        with open(path, 'r', encoding='utf-8') as f:
             return f.read()
     except Exception as e:
-        logger.error(f"Failed to read page {page_path}: {e}")
+        logger.error(f"Failed to read page {path}: {e}")
         return None
 
 
