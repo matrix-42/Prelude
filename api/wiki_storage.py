@@ -396,7 +396,7 @@ def read_full_wiki_multi(owner: str, repo: str, repo_type: str, language: str) -
         "repo": {"owner": owner, "repo": repo, "type": repo_type, "localPath": gen.get("init", {}).get("repo_path"), "repoUrl": None},
         "provider": None,
         "model": None,
-        "git": None,
+        "git": gen.get("git"),
         "guidance_used": None,
         "multi_module": True,
     }
