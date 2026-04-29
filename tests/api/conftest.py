@@ -162,11 +162,19 @@ def llm_stub(monkeypatch) -> LLMStub:
 
 
 @pytest.fixture(autouse=True)
-def _disarmed_llm(monkeypatch):
+def _disarmed_llm(monkeypatch, request):
     """If a test forgets the `llm_stub` fixture, any LLM call raises loudly.
 
     The explicit `llm_stub` fixture overrides this with a controllable stub.
+    Tests that want the REAL `call_llm` (e.g. subprocess-cancel coverage that
+    stubs at the `subprocess.Popen` boundary) opt out via
+    `@pytest.mark.real_llm`. The `subprocess.Popen` autouse stub still
+    prevents the real `claude` binary from being spawned.
     """
+    if "real_llm" in request.keywords:
+        yield
+        return
+
     async def explode(*_a, **_kw):
         raise RuntimeError(
             "Test triggered api.wiki_llm.call_llm without using the "
