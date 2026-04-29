@@ -245,18 +245,14 @@ async def test_put_schedule_unknown_repo_returns_404(client, app, store):
 
 
 # ---------------------------------------------------------------------------
-# Open contract question: TEST_COVERAGE.md §4.2 says "invalid cron → 422".
-# Current impl persists invalid cron silently; scheduler tick logs and skips.
-# Skipped pending IMPL decision — see QA_HANDOFF.md.
+# Cron validation. Resolved in commit d130a16 — QA recommendation accepted:
+# PUT validates via croniter() round-trip and returns 422 on failure with
+# body {error: "invalid_cron", cron, message}. Runtime catch stays as
+# safety net for legacy rows.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skip(
-    reason="awaiting QA_HANDOFF.md decision: should PUT /api/schedules "
-           "validate cron and 422, or persist + skip at fire time?"
-)
 async def test_put_schedule_invalid_cron_returns_422(client, app, store):
-    """If accepted: this test asserts the spec'd 422 behavior. Current impl
-    accepts the value and logs at fire time."""
+    """TEST_COVERAGE.md §4.2: invalid cron → 422."""
     app.state.store = store
     await store.upsert_schedule(
         job_type=JobType.GENERATE_WIKI, repo_key=REPO_A,
@@ -267,24 +263,32 @@ async def test_put_schedule_invalid_cron_returns_422(client, app, store):
         json={"cron": "not a cron string"},
     )
     assert resp.status_code == 422
+    body = resp.json()
+    detail = body.get("detail", body)
+    assert detail["error"] == "invalid_cron"
+    assert detail["cron"] == "not a cron string"
+    assert detail["message"]  # croniter's parse error message
 
 
-async def test_put_schedule_invalid_cron_currently_accepted(client, app, store):
-    """Documents current impl behavior pending the QA_HANDOFF.md decision
-    above. If IMPL decides to validate, delete this and un-skip the 422 test.
+async def test_put_schedule_invalid_cron_does_not_overwrite_existing(
+    client, app, store,
+):
+    """Validation must reject BEFORE writing; the existing cron must remain.
+
+    Belt-and-suspenders check: a pure validation 422 is correct, but a
+    sloppy implementation could write the bad value AND then 422. Verify
+    the row is unchanged.
     """
     app.state.store = store
     await store.upsert_schedule(
         job_type=JobType.GENERATE_WIKI, repo_key=REPO_A,
         cron="0 1 * * 0", params=PARAMS_A, enabled=True,
     )
-    resp = await client.put(
+    await client.put(
         f"/api/schedules/GENERATE_WIKI/{REPO_A}",
         json={"cron": "not a cron string"},
     )
-    # Currently the endpoint persists without validation; the scheduler
-    # logs the croniter error at fire time and skips. Either is defensible.
-    assert resp.status_code in (200, 422), (
-        f"unexpected status {resp.status_code}; "
-        f"see QA_HANDOFF.md open contract question"
+    listed = (await client.get("/api/schedules")).json()
+    assert listed[0]["cron"] == "0 1 * * 0", (
+        "invalid-cron PUT corrupted the existing schedule"
     )
