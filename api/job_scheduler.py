@@ -66,11 +66,18 @@ class JobScheduler:
             except asyncio.TimeoutError:
                 pass
 
+            # Independent try/except per pass: a transient bug in one
+            # responsibility must not pause the other across the tick.
+            # See QA_HANDOFF.md "Should _promote_rate_limited and
+            # _fire_cron_schedules be independent passes within a tick?".
             try:
                 await self._promote_rate_limited()
+            except Exception:
+                logger.exception("_promote_rate_limited error")
+            try:
                 await self._fire_cron_schedules()
             except Exception:
-                logger.exception("scheduler tick error")
+                logger.exception("_fire_cron_schedules error")
 
     def stop(self) -> None:
         self._stop.set()
