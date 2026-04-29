@@ -1,0 +1,267 @@
+"""JobExecutor — the asyncio loop that dispatches jobs from the store.
+
+Responsible for:
+- dequeue → dispatch (one job at a time per provider for LLM jobs)
+- catching RateLimitError / RetryableError / CancelledError / Exception
+  and routing them through transition()
+- per-provider LLM lock so two LLM jobs never burn the same provider's
+  quota concurrently
+- two-phase shutdown with a grace window — `shutdown_clean=true` ONLY if
+  every in-flight task drained inside the grace window
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import random
+from datetime import timedelta
+from typing import Optional
+
+from api.job_model import (
+    JobStatus,
+    PreludeJob,
+    Priority,
+    RateLimitError,
+    RetryableError,
+    now_aware,
+)
+from api.job_store import JobStore
+from api.jobs import JOB_HANDLERS, LLM_JOB_TYPES
+
+
+logger = logging.getLogger(__name__)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# Rate-limit fallback delay (used when the error doesn't carry retry_at).
+DEFAULT_RATE_LIMIT_DELAY_SECONDS = _env_int(
+    "PRELUDE_RATE_LIMIT_DEFAULT_DELAY_SECONDS", 3600
+)
+
+# Transient-retry exponential backoff knobs.
+RETRY_BASE_SECONDS    = _env_int("PRELUDE_RETRY_BASE_SECONDS",   5)
+RETRY_BACKOFF_FACTOR  = _env_int("PRELUDE_RETRY_BACKOFF_FACTOR", 4)
+RETRY_MAX_SECONDS     = _env_int("PRELUDE_RETRY_MAX_SECONDS",    300)
+
+DEQUEUE_IDLE_SLEEP_SECONDS = 5
+
+
+def backoff_delay(retry_count: int) -> timedelta:
+    """Exponential backoff with ≤10% jitter, capped at RETRY_MAX_SECONDS.
+
+    retry_count is the number of *prior* retries: 0 for the first retry.
+    """
+    capped = min(
+        RETRY_BASE_SECONDS * (RETRY_BACKOFF_FACTOR ** max(retry_count, 0)),
+        RETRY_MAX_SECONDS,
+    )
+    jitter = random.uniform(0, capped * 0.1)
+    return timedelta(seconds=capped + jitter)
+
+
+# ---------------------------------------------------------------------------
+# JobExecutor
+# ---------------------------------------------------------------------------
+
+class JobExecutor:
+    def __init__(self, store: JobStore,
+                 candidate_providers: Optional[set[str]] = None):
+        self._store = store
+        # The set of providers this server can run jobs for. Tests may pass
+        # a small set; production wires it up from configured providers.
+        self._candidate_providers = (
+            candidate_providers or {"claude-code-subscription"}
+        )
+        self._running: dict[str, asyncio.Task] = {}
+        self._llm_locks: dict[str, asyncio.Lock] = {}
+        self._draining = asyncio.Event()
+        self._shutdown_done = asyncio.Event()
+
+    # ------------------------------------------------------------------
+    # Main loop
+    # ------------------------------------------------------------------
+
+    async def run(self) -> None:
+        """Loop: dequeue and dispatch until shutdown is requested."""
+        while not self._draining.is_set():
+            try:
+                available = await self._store.filter_providers(
+                    self._candidate_providers
+                )
+                job = await self._store.dequeue_next(available)
+            except Exception:
+                logger.exception("dequeue error")
+                await asyncio.sleep(DEQUEUE_IDLE_SLEEP_SECONDS)
+                continue
+
+            if job is None:
+                await asyncio.sleep(DEQUEUE_IDLE_SLEEP_SECONDS)
+                continue
+
+            self._spawn(job)
+
+    def _spawn(self, job: PreludeJob) -> None:
+        task = asyncio.create_task(self._run_with_provider_lock(job),
+                                   name=f"job:{job.job_id}")
+        self._running[job.job_id] = task
+        task.add_done_callback(
+            lambda _t, jid=job.job_id: self._running.pop(jid, None)
+        )
+
+    async def _run_with_provider_lock(self, job: PreludeJob) -> None:
+        if job.job_type in LLM_JOB_TYPES:
+            lock = self._llm_locks.setdefault(job.provider, asyncio.Lock())
+            async with lock:
+                await self._run(job)
+        else:
+            await self._run(job)
+
+    async def _run(self, job: PreludeJob) -> None:
+        try:
+            handler = JOB_HANDLERS.get(job.job_type)
+            if handler is None:
+                raise RuntimeError(
+                    f"no handler registered for job_type={job.job_type.value}"
+                )
+            await handler(job, self._store)
+            await self._store.transition(
+                job.job_id, JobStatus.COMPLETED, completed_at=now_aware(),
+            )
+            # On a successful run, the provider is healthy.
+            await self._store.set_provider_available(job.provider)
+        except RateLimitError as e:
+            # Handler must have written resume_context first; transition()
+            # will raise ValueError if it didn't, surfacing the bug.
+            retry_at = e.retry_at or (
+                now_aware() + timedelta(seconds=DEFAULT_RATE_LIMIT_DELAY_SECONDS)
+            )
+            try:
+                await self._store.transition(
+                    job.job_id, JobStatus.RATE_LIMITED,
+                    resume_context=job.resume_dict(),  # latest written
+                    retry_at=retry_at, error=str(e),
+                )
+            except Exception:
+                logger.exception(
+                    f"[{job.job_id}] failed to transition to RATE_LIMITED"
+                )
+                # Best-effort rescue: mark FAILED so the job doesn't stay RUNNING.
+                try:
+                    await self._store.transition(
+                        job.job_id, JobStatus.FAILED,
+                        completed_at=now_aware(),
+                        error=f"rate-limit transition failed: {e}",
+                    )
+                except Exception:
+                    logger.exception(f"[{job.job_id}] rescue transition failed")
+                return
+            if e.scope in ("global", "provider"):
+                await self._store.set_provider_unavailable(
+                    e.provider, reset_at=retry_at,
+                )
+            logger.info(json.dumps({
+                "event": "job_rate_limited",
+                "job_id": job.job_id,
+                "provider": e.provider,
+                "retry_at": retry_at.isoformat(),
+            }))
+        except RetryableError as e:
+            retry_at = now_aware() + backoff_delay(job.retry_count)
+            try:
+                await self._store.transition(
+                    job.job_id, JobStatus.PENDING,
+                    retry_at=retry_at, error=str(e),
+                )
+            except Exception:
+                logger.exception(
+                    f"[{job.job_id}] failed to transition for retry; "
+                    f"forcing FAILED"
+                )
+                try:
+                    await self._store.transition(
+                        job.job_id, JobStatus.FAILED,
+                        completed_at=now_aware(),
+                        error=f"retry transition failed: {e}",
+                    )
+                except Exception:
+                    logger.exception(f"[{job.job_id}] rescue transition failed")
+        except asyncio.CancelledError:
+            await self._store.transition(
+                job.job_id, JobStatus.CANCELLED, completed_at=now_aware(),
+            )
+            # Do not re-raise: the task is being cancelled by the caller.
+        except Exception as e:
+            logger.exception(f"[{job.job_id}] handler raised")
+            await self._store.transition(
+                job.job_id, JobStatus.FAILED,
+                completed_at=now_aware(), error=str(e),
+            )
+
+    # ------------------------------------------------------------------
+    # Cancel + shutdown
+    # ------------------------------------------------------------------
+
+    async def cancel(self, job_id: str) -> bool:
+        """Cancel a job in any cancellable state.
+
+        Returns True if a cancellation was issued or the job was put into
+        CANCELLED in the DB. False if no such job exists or it is already
+        terminal.
+        """
+        task = self._running.get(job_id)
+        if task is not None:
+            task.cancel()
+            return True
+
+        job = await self._store.get_job(job_id)
+        if job is None:
+            return False
+        if job.status in (JobStatus.PENDING, JobStatus.RATE_LIMITED):
+            try:
+                await self._store.transition(
+                    job_id, JobStatus.CANCELLED, completed_at=now_aware(),
+                )
+                return True
+            except Exception:
+                logger.exception(f"[{job_id}] cancel transition failed")
+                return False
+        return False
+
+    async def shutdown(self, grace_seconds: int = 300) -> bool:
+        """Two-phase shutdown.
+
+        Phase 1: stop dequeuing (set _draining).
+        Phase 2: wait up to grace_seconds for in-flight tasks to finish.
+
+        Returns True iff every in-flight task reached a terminal/checkpointed
+        state inside the grace window. Only then is shutdown_clean=true set
+        in the DB. A timeout = unclean shutdown (next startup treats RUNNING
+        jobs as crash).
+        """
+        self._draining.set()
+        drained = True
+        if self._running:
+            done, pending = await asyncio.wait(
+                list(self._running.values()), timeout=grace_seconds,
+            )
+            drained = not pending
+            for task in pending:
+                # Best-effort: try to push them through CancelledError so
+                # any subprocess `finally` blocks fire.
+                task.cancel()
+            # Brief wait to let the cancellations complete; do not block forever.
+            if pending:
+                await asyncio.wait(list(pending), timeout=2)
+
+        self._shutdown_done.set()
+        if drained:
+            await self._store.mark_clean_shutdown()
+        return drained
