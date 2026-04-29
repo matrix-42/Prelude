@@ -1,0 +1,36 @@
+import { defineConfig, devices } from '@playwright/test';
+
+/**
+ * Prelude end-to-end tests.
+ *
+ * Single-browser (chromium) per docs/TEST_COVERAGE.md §12. The test runner
+ * starts the backend + frontend via `start.sh` with a tmp .env.local that
+ * points at an isolated wiki cache dir and a stubbed LLM (the python-side
+ * stub is set via PRELUDE_TEST_STUB_LLM=1, see tests/e2e/fixtures/).
+ */
+export default defineConfig({
+    testDir: './specs',
+    timeout: 60_000,
+    retries: 0,
+    fullyParallel: false,
+    reporter: [['list'], ['html', { open: 'never', outputFolder: '../playwright-report' }]],
+    use: {
+        baseURL: process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:3000',
+        trace: 'retain-on-failure',
+        video: 'retain-on-failure',
+    },
+    projects: [
+        {
+            name: 'chromium',
+            use: { ...devices['Desktop Chrome'] },
+        },
+    ],
+    // Optional: spin up start.sh automatically. For now we expect the dev
+    // to start the stack manually so they can watch logs.
+    // webServer: {
+    //   command: './start.sh',
+    //   port: 3000,
+    //   reuseExistingServer: !process.env.CI,
+    //   timeout: 120_000,
+    // },
+});

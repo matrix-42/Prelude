@@ -1,0 +1,507 @@
+"""Tests for api.job_store.
+
+Async API tests + state-machine fuzz. No HTTP, no LLM. Each test gets a tmp
+SQLite path via the autouse env-isolation fixture in conftest.
+"""
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+
+import pytest
+
+from api.job_model import (
+    IdempotencyConflict,
+    InvalidTransitionError,
+    JobProgress,
+    JobStatus,
+    JobType,
+    PoisonPillError,
+    Priority,
+    RateLimitError,
+    TriggerType,
+    VALID_TRANSITIONS,
+    make_repo_key,
+    now_aware,
+)
+from api.job_store import JobStore, POISON_PILL_CAP, RETRY_MAX
+
+
+pytestmark = pytest.mark.api
+
+
+REPO = make_repo_key("local", "alice", "myrepo", "en")
+PROVIDER = "claude-code-subscription"
+PARAMS = {"owner": "alice", "repo": "myrepo", "repo_type": "local",
+          "language": "en", "local_path": "/tmp/x", "provider": PROVIDER}
+
+
+@pytest.fixture
+def store(db_path):
+    return JobStore(db_path=str(db_path))
+
+
+# ---------------------------------------------------------------------------
+# Schema / startup
+# ---------------------------------------------------------------------------
+
+async def test_construction_creates_db(store, db_path):
+    assert db_path.exists()
+
+
+async def test_reconcile_on_empty_db_does_nothing(store):
+    await store.reconcile_on_startup()  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# create_job + idempotency
+# ---------------------------------------------------------------------------
+
+async def test_create_job_inserts_row(store):
+    job = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS,
+    )
+    assert job.job_id
+    assert job.status == JobStatus.PENDING
+    assert job.params_hash
+    assert job.created_at  # non-empty ISO
+
+
+async def test_create_job_same_params_returns_existing(store):
+    a = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS,
+    )
+    b = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS,
+    )
+    assert a.job_id == b.job_id
+    listed = await store.list_jobs(repo_key=REPO)
+    assert len(listed) == 1
+
+
+async def test_create_job_different_params_raises_conflict(store):
+    a = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS,
+    )
+    with pytest.raises(IdempotencyConflict) as ei:
+        await store.create_job(
+            job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+            trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+            provider=PROVIDER,
+            params={**PARAMS, "custom_guidance": "focus on auth"},
+        )
+    assert ei.value.existing_job_id == a.job_id
+    assert "custom_guidance" not in ei.value.existing_params or \
+           ei.value.existing_params.get("custom_guidance") in (None, "")
+
+
+async def test_create_job_cosmetic_param_not_a_conflict(store):
+    a = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS,
+    )
+    # repo_url is excluded from the relevant set → same hash → 200 same id.
+    b = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER,
+        params={**PARAMS, "repo_url": "https://example.com/whatever"},
+    )
+    assert a.job_id == b.job_id
+
+
+async def test_create_job_after_terminal_creates_new(store):
+    a = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS,
+    )
+    await store.transition(a.job_id, JobStatus.RUNNING)
+    await store.transition(a.job_id, JobStatus.COMPLETED)
+    b = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS,
+    )
+    assert b.job_id != a.job_id
+
+
+# ---------------------------------------------------------------------------
+# transition: state machine
+# ---------------------------------------------------------------------------
+
+async def _new_job(store, **overrides):
+    return await store.create_job(
+        job_type=overrides.get("job_type", JobType.GENERATE_WIKI),
+        repo_key=overrides.get("repo_key", REPO),
+        trigger=TriggerType.MANUAL,
+        priority=Priority.NORMAL,
+        provider=PROVIDER,
+        params={**PARAMS, **overrides.get("params_override", {})},
+    )
+
+
+async def test_transition_pending_to_running(store):
+    job = await _new_job(store)
+    out = await store.transition(job.job_id, JobStatus.RUNNING)
+    assert out.status == JobStatus.RUNNING
+
+
+async def test_transition_running_to_completed_sets_completed_at(store):
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    out = await store.transition(job.job_id, JobStatus.COMPLETED)
+    assert out.status == JobStatus.COMPLETED
+    assert out.completed_at is not None
+
+
+async def test_transition_to_rate_limited_requires_resume_context(store):
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    with pytest.raises(ValueError):
+        await store.transition(job.job_id, JobStatus.RATE_LIMITED,
+                               retry_at=now_aware() + timedelta(hours=1))
+
+
+async def test_transition_running_to_rate_limited_with_context(store):
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    out = await store.transition(
+        job.job_id, JobStatus.RATE_LIMITED,
+        resume_context={"current_module": "x", "pages_done": []},
+        retry_at=now_aware() + timedelta(hours=1),
+    )
+    assert out.status == JobStatus.RATE_LIMITED
+    assert out.resume_context is not None
+    assert json.loads(out.resume_context)["current_module"] == "x"
+
+
+async def test_transition_running_to_pending_requires_retry_at(store):
+    """RetryableError path must supply retry_at, otherwise dequeue hot-loops."""
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    with pytest.raises(ValueError):
+        await store.transition(job.job_id, JobStatus.PENDING)
+
+
+async def test_transition_running_to_pending_with_retry_at_increments_retry_count(store):
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    out = await store.transition(
+        job.job_id, JobStatus.PENDING,
+        retry_at=now_aware() + timedelta(seconds=5),
+    )
+    assert out.status == JobStatus.PENDING
+    assert out.retry_count == 1
+
+
+async def test_invalid_transition_raises(store):
+    job = await _new_job(store)
+    # PENDING → COMPLETED is illegal.
+    with pytest.raises(InvalidTransitionError):
+        await store.transition(job.job_id, JobStatus.COMPLETED)
+
+
+@pytest.mark.parametrize("src,dst", sorted(VALID_TRANSITIONS,
+                                           key=lambda x: (x[0].value, x[1].value)))
+async def test_valid_transitions_table(store, src, dst):
+    """Smoke: every (src, dst) in VALID_TRANSITIONS should be reachable.
+
+    We construct a job, drive it to `src`, then attempt the transition.
+    """
+    job = await _new_job(store)
+    # Drive to src.
+    if src == JobStatus.RUNNING:
+        await store.transition(job.job_id, JobStatus.RUNNING)
+    elif src == JobStatus.RATE_LIMITED:
+        await store.transition(job.job_id, JobStatus.RUNNING)
+        await store.transition(
+            job.job_id, JobStatus.RATE_LIMITED,
+            resume_context={}, retry_at=now_aware() + timedelta(hours=1),
+        )
+    # PENDING is the initial state; nothing to do.
+
+    kwargs: dict = {}
+    if dst == JobStatus.RATE_LIMITED:
+        kwargs.update(resume_context={},
+                      retry_at=now_aware() + timedelta(hours=1))
+    if dst == JobStatus.PENDING and src == JobStatus.RUNNING:
+        kwargs.update(retry_at=now_aware() + timedelta(seconds=5))
+
+    out = await store.transition(job.job_id, dst, **kwargs)
+    assert out.status == dst
+
+
+# ---------------------------------------------------------------------------
+# transition: poison-pill + retry-max routing
+# ---------------------------------------------------------------------------
+
+async def test_poison_pill_routes_to_failed(store):
+    job = await _new_job(store)
+    # POISON_PILL_CAP requeues are allowed; the (CAP+1)-th re-enqueue fails.
+    for _ in range(POISON_PILL_CAP):
+        await store.transition(job.job_id, JobStatus.RUNNING)
+        await store.transition(
+            job.job_id, JobStatus.RATE_LIMITED,
+            resume_context={}, retry_at=now_aware() + timedelta(hours=1),
+        )
+        await store.transition(job.job_id, JobStatus.PENDING)
+
+    # One more cycle: this will trip the cap.
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await store.transition(
+        job.job_id, JobStatus.RATE_LIMITED,
+        resume_context={}, retry_at=now_aware() + timedelta(hours=1),
+    )
+    with pytest.raises(PoisonPillError):
+        await store.transition(job.job_id, JobStatus.PENDING)
+    final = await store.get_job(job.job_id)
+    assert final.status == JobStatus.FAILED
+    assert final.error == "poison_pill"
+
+
+async def test_retry_max_routes_to_failed(store):
+    job = await _new_job(store)
+    for _ in range(RETRY_MAX):
+        await store.transition(job.job_id, JobStatus.RUNNING)
+        await store.transition(
+            job.job_id, JobStatus.PENDING,
+            retry_at=now_aware() + timedelta(seconds=5),
+        )
+
+    # One more retry trips the max — should reroute to FAILED.
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    out = await store.transition(
+        job.job_id, JobStatus.PENDING,
+        retry_at=now_aware() + timedelta(seconds=5),
+        error="net glitch",
+    )
+    assert out.status == JobStatus.FAILED
+    assert out.error in ("retry_max_exceeded", "net glitch")
+
+
+# ---------------------------------------------------------------------------
+# Progress + events
+# ---------------------------------------------------------------------------
+
+async def test_update_progress_writes_snapshot_and_event(store):
+    job = await _new_job(store)
+    p = JobProgress(steps_total=4, steps_done=2,
+                    current_step="generating", pages_total=5,
+                    pages_completed=2, pages_done=["a", "b"])
+    await store.update_progress(job.job_id, p)
+
+    refreshed = await store.get_job(job.job_id)
+    parsed = JobProgress.from_json(refreshed.progress)
+    assert parsed.steps_done == 2
+    assert parsed.pages_done == ["a", "b"]
+
+    events = await store.list_events(job.job_id)
+    kinds = [e.kind for e in events]
+    assert "progress" in kinds
+    # transition + progress were both written.
+    assert any(e.kind == "transition" for e in events) is False
+    # (No transition has happened yet for this job — only create.)
+
+
+async def test_transition_emits_transition_event(store):
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    events = await store.list_events(job.job_id)
+    assert any(e.kind == "transition" for e in events)
+
+
+# ---------------------------------------------------------------------------
+# dequeue_next
+# ---------------------------------------------------------------------------
+
+async def test_dequeue_next_picks_pending(store):
+    job = await _new_job(store)
+    out = await store.dequeue_next({PROVIDER})
+    assert out is not None
+    assert out.job_id == job.job_id
+    assert out.status == JobStatus.RUNNING
+
+
+async def test_dequeue_next_nothing_returns_none(store):
+    out = await store.dequeue_next({PROVIDER})
+    assert out is None
+
+
+async def test_dequeue_next_skips_unavailable_provider(store):
+    await _new_job(store)
+    await store.set_provider_unavailable(
+        PROVIDER, reset_at=now_aware() + timedelta(hours=1)
+    )
+    available = await store.filter_providers({PROVIDER})
+    out = await store.dequeue_next(available)
+    assert out is None
+
+
+async def test_dequeue_next_skips_pending_in_backoff(store):
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    # Backoff to a future retry_at.
+    await store.transition(
+        job.job_id, JobStatus.PENDING,
+        retry_at=now_aware() + timedelta(minutes=5),
+    )
+    out = await store.dequeue_next({PROVIDER})
+    assert out is None
+
+
+async def test_dequeue_next_priority_first(store):
+    # Two PENDING jobs, second has URGENT priority — must come first even
+    # though it was created later.
+    jobA = await _new_job(store)
+    # Create a *different* repo so idempotency doesn't merge them.
+    jobB = await store.create_job(
+        job_type=JobType.GENERATE_WIKI,
+        repo_key=make_repo_key("local", "bob", "another", "en"),
+        trigger=TriggerType.MANUAL, priority=Priority.URGENT,
+        provider=PROVIDER, params={**PARAMS, "owner": "bob", "repo": "another"},
+    )
+    out = await store.dequeue_next({PROVIDER})
+    assert out.job_id == jobB.job_id
+    out2 = await store.dequeue_next({PROVIDER})
+    assert out2.job_id == jobA.job_id
+
+
+# ---------------------------------------------------------------------------
+# get_due_retries
+# ---------------------------------------------------------------------------
+
+async def test_get_due_retries_includes_rate_limited(store, monkeypatch):
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await store.transition(
+        job.job_id, JobStatus.RATE_LIMITED,
+        resume_context={}, retry_at=now_aware() - timedelta(seconds=1),
+    )
+    due = await store.get_due_retries()
+    assert any(j.job_id == job.job_id for j in due)
+
+
+async def test_get_due_retries_excludes_future(store):
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await store.transition(
+        job.job_id, JobStatus.RATE_LIMITED,
+        resume_context={}, retry_at=now_aware() + timedelta(hours=1),
+    )
+    due = await store.get_due_retries()
+    assert not any(j.job_id == job.job_id for j in due)
+
+
+# ---------------------------------------------------------------------------
+# reconcile_on_startup
+# ---------------------------------------------------------------------------
+
+async def test_reconcile_treats_clean_shutdown_as_resume(store):
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await store.mark_clean_shutdown()
+    await store.reconcile_on_startup()
+    out = await store.get_job(job.job_id)
+    assert out.status == JobStatus.PENDING
+    assert out.priority == Priority.URGENT
+
+
+async def test_reconcile_treats_unclean_shutdown_as_crash(store):
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    # No mark_clean_shutdown → next startup sees shutdown_clean=0.
+    await store.reconcile_on_startup()
+    out = await store.get_job(job.job_id)
+    assert out.status == JobStatus.FAILED
+    assert out.error == "crash_recovery"
+
+
+async def test_reconcile_resets_shutdown_clean_to_zero(store):
+    await store.mark_clean_shutdown()
+    await store.reconcile_on_startup()
+    # Second reconcile in the same "session" must see clean=0 (we crashed since).
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await store.reconcile_on_startup()
+    out = await store.get_job(job.job_id)
+    assert out.status == JobStatus.FAILED
+
+
+# ---------------------------------------------------------------------------
+# Schedules
+# ---------------------------------------------------------------------------
+
+async def test_upsert_schedule_creates_then_updates(store):
+    s = await store.upsert_schedule(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        cron="0 1 * * 0", params={}, enabled=True,
+    )
+    assert s.cron == "0 1 * * 0"
+
+    s2 = await store.upsert_schedule(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        cron="0 2 * * 0", params={}, enabled=False,
+    )
+    assert s2.id == s.id
+    assert s2.cron == "0 2 * * 0"
+    assert s2.enabled is False
+
+
+async def test_get_enabled_schedules_excludes_disabled(store):
+    await store.upsert_schedule(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        cron="0 1 * * 0", enabled=False,
+    )
+    enabled = await store.get_enabled_schedules()
+    assert enabled == []
+
+
+async def test_mark_schedule_fired_writes_last_fired(store):
+    s = await store.upsert_schedule(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO, cron="0 1 * * 0",
+    )
+    fired = now_aware()
+    await store.mark_schedule_fired(s.id, fired_at=fired)
+    refreshed = (await store.list_schedules())[0]
+    assert refreshed.last_fired is not None
+
+
+# ---------------------------------------------------------------------------
+# Quota
+# ---------------------------------------------------------------------------
+
+async def test_quota_default_is_available(store):
+    q = await store.get_quota("foo")
+    assert q.available is True
+
+
+async def test_quota_set_unavailable_then_available(store):
+    await store.set_provider_unavailable(
+        "foo", reset_at=now_aware() + timedelta(hours=1)
+    )
+    q = await store.get_quota("foo")
+    assert q.available is False
+    assert q.reset_at is not None
+
+    await store.set_provider_available("foo")
+    q = await store.get_quota("foo")
+    assert q.available is True
+    assert q.reset_at is None
+
+
+async def test_filter_providers_subtracts_unavailable(store):
+    await store.set_provider_unavailable(
+        "p1", reset_at=now_aware() + timedelta(hours=1)
+    )
+    out = await store.filter_providers({"p1", "p2"})
+    assert out == {"p2"}

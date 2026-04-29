@@ -1,13 +1,25 @@
 """Shared pytest fixtures for API-layer tests.
 
-Anything that needs a tmp SQLite path, an in-process FastAPI app, an httpx
-client, or a stubbed LLM lives here.
+Provides:
+- `_isolate_env`     — autouse: tmp SQLite path, fixed timezone, redirected
+                       wiki storage root, scrubbed Claude env vars.
+- `_block_network`   — autouse: real outbound TCP raises. ASGI in-process
+                       calls bypass sockets, so tests aren't affected.
+- `_stub_llm`        — autouse: replaces `api.wiki_llm.call_llm` with a fake
+                       that raises by default; tests opt in via the
+                       `llm_stub` fixture to install canned responses.
+- `app`              — the FastAPI app instance (from `api.api`).
+- `client`           — `httpx.AsyncClient` wired to the app via ASGITransport.
+- `db_path`          — tmp SQLite path (for `[LATER]` job-store tests).
+- `tmp_wiki_root`    — tmp directory used as the `~/.prelude` root.
 """
 from __future__ import annotations
 
 import os
+import socket
 import sys
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
@@ -17,17 +29,178 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+# ---------------------------------------------------------------------------
+# Environment isolation (autouse)
+# ---------------------------------------------------------------------------
+
 @pytest.fixture(autouse=True)
 def _isolate_env(monkeypatch, tmp_path):
-    """Each test runs against a tmp SQLite path and a fixed timezone.
-
-    Autouse so individual tests don't have to remember to override.
-    """
+    """Scrub real config and redirect persistence to tmp dirs."""
     monkeypatch.setenv("PRELUDE_DB_PATH", str(tmp_path / "jobs.db"))
     monkeypatch.setenv("PRELUDE_TIMEZONE", "UTC")
+    # Avoid leaking real auth into tests.
+    monkeypatch.delenv("PRELUDE_AUTH_MODE", raising=False)
+    monkeypatch.delenv("PRELUDE_AUTH_CODE", raising=False)
+
+    # Redirect wiki_storage.get_prelude_root() at import time so generated
+    # pages, manifests, and round caches land under tmp_path/.prelude.
+    fake_root = tmp_path / ".prelude"
+    fake_root.mkdir(parents=True, exist_ok=True)
+
+    try:
+        from api import wiki_storage  # type: ignore
+    except Exception:
+        wiki_storage = None  # noqa
+    if wiki_storage is not None:
+        monkeypatch.setattr(wiki_storage, "get_prelude_root",
+                            lambda: str(fake_root))
+
     yield
+
+
+@pytest.fixture
+def tmp_wiki_root(tmp_path) -> Path:
+    """The directory that is acting as `~/.prelude` for this test."""
+    return tmp_path / ".prelude"
 
 
 @pytest.fixture
 def db_path(tmp_path) -> Path:
     return tmp_path / "jobs.db"
+
+
+# ---------------------------------------------------------------------------
+# Network blocking (autouse)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def _block_network(monkeypatch):
+    """Hard-block real outbound IP traffic. ASGI httpx calls are not sockets."""
+    real_socket = socket.socket
+    AF_INET = socket.AF_INET
+    AF_INET6 = socket.AF_INET6
+
+    def guarded(family=AF_INET, *args, **kwargs):
+        if family in (AF_INET, AF_INET6):
+            raise RuntimeError(
+                "Tests must not open real network sockets. "
+                "Stub the outbound call (LLM, HTTP API, etc.) instead."
+            )
+        return real_socket(family, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "socket", guarded)
+    yield
+
+
+# ---------------------------------------------------------------------------
+# LLM stub (autouse)
+# ---------------------------------------------------------------------------
+
+class LLMStub:
+    """Controller for `api.wiki_llm.call_llm` during a single test.
+
+    Default behavior is to raise — a test that hits the LLM accidentally
+    fails loudly. Arm responses with `set_response(...)` or `set_responses([...])`,
+    or have it raise a specific error with `raise_on_call(exc)`.
+
+    Recorded calls are available via `.calls` for assertions.
+    """
+
+    def __init__(self):
+        self.calls: list[dict] = []
+        self._responses: list = []
+        self._exc: BaseException | None = None
+        self._sleep_s: float = 0.0
+
+    def set_response(self, text: str) -> None:
+        self._responses = [text]
+        self._exc = None
+
+    def set_responses(self, texts: list[str]) -> None:
+        self._responses = list(texts)
+        self._exc = None
+
+    def raise_on_call(self, exc: BaseException) -> None:
+        self._exc = exc
+
+    def sleep_before_return(self, seconds: float) -> None:
+        """Used by cancel tests — let the caller `task.cancel()` mid-flight."""
+        self._sleep_s = seconds
+
+    async def __call__(self, provider, model, prompt, cwd=None, effort=None) -> str:
+        import asyncio
+        self.calls.append({
+            "provider": provider, "model": model,
+            "prompt_len": len(prompt or ""),
+            "cwd": cwd, "effort": effort,
+        })
+        if self._sleep_s:
+            await asyncio.sleep(self._sleep_s)
+        if self._exc is not None:
+            raise self._exc
+        if not self._responses:
+            raise RuntimeError(
+                "LLM stub was called but no canned response was armed. "
+                "Use the `llm_stub` fixture and call set_response(...) "
+                "before triggering generation."
+            )
+        if len(self._responses) == 1:
+            return self._responses[0]
+        return self._responses.pop(0)
+
+
+@pytest.fixture
+def llm_stub(monkeypatch) -> LLMStub:
+    """Install the LLM stub and return its controller for arming."""
+    stub = LLMStub()
+    try:
+        from api import wiki_llm  # type: ignore
+    except Exception as e:
+        pytest.skip(f"api.wiki_llm not importable: {e}")
+    monkeypatch.setattr(wiki_llm, "call_llm", stub)
+    return stub
+
+
+@pytest.fixture(autouse=True)
+def _disarmed_llm(monkeypatch):
+    """If a test forgets the `llm_stub` fixture, any LLM call raises loudly.
+
+    The explicit `llm_stub` fixture overrides this with a controllable stub.
+    """
+    async def explode(*_a, **_kw):
+        raise RuntimeError(
+            "Test triggered api.wiki_llm.call_llm without using the "
+            "`llm_stub` fixture. Real LLM calls are forbidden in tests."
+        )
+    try:
+        from api import wiki_llm  # type: ignore
+        monkeypatch.setattr(wiki_llm, "call_llm", explode)
+    except Exception:
+        pass
+    yield
+
+
+# ---------------------------------------------------------------------------
+# FastAPI app + httpx client
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def app():
+    """The live FastAPI app, with isolated env applied via the autouse fixtures."""
+    # Import inside the fixture so monkeypatch'd env is applied before module load.
+    from api.api import app as _app  # type: ignore
+    return _app
+
+
+@pytest.fixture
+async def client(app):
+    """Async HTTP client wired to the in-process app.
+
+    Uses httpx ASGITransport — no real socket is opened, so `_block_network`
+    is harmless here.
+    """
+    import httpx
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport,
+                                 base_url="http://testserver") as c:
+        yield c
