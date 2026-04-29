@@ -17,9 +17,66 @@ logger = logging.getLogger(__name__)
 
 
 # Initialize FastAPI app
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def lifespan(_app: "FastAPI"):
+    """Startup / shutdown wiring for the durable job system.
+
+    Sequence:
+      1. Construct JobStore.
+      2. reconcile_on_startup — graceful → PENDING(URGENT); crash → FAILED.
+      3. Side-effect-import api.jobs.generate_wiki to register handlers.
+      4. Start JobExecutor.run() and JobScheduler.run() as asyncio tasks.
+    Shutdown:
+      1. executor.shutdown(grace) — two-phase drain. Returns True only if
+         every in-flight task drained, in which case shutdown_clean=true
+         is set in the DB.
+      2. scheduler.stop() and cancel its task.
+    """
+    import asyncio
+    from api.job_store import JobStore
+    from api.job_executor import JobExecutor
+    from api.job_scheduler import JobScheduler
+    import api.jobs.generate_wiki  # noqa: F401  side-effect: register handler
+
+    grace = int(os.environ.get("PRELUDE_SHUTDOWN_GRACE_SECONDS", "300"))
+
+    store = JobStore()
+    await store.reconcile_on_startup()
+
+    executor = JobExecutor(store)
+    scheduler = JobScheduler(store)
+
+    exec_task = asyncio.create_task(executor.run(), name="job-executor")
+    sched_task = asyncio.create_task(scheduler.run(), name="job-scheduler")
+
+    _app.state.store = store
+    _app.state.executor = executor
+    _app.state.scheduler = scheduler
+
+    try:
+        yield
+    finally:
+        try:
+            await executor.shutdown(grace_seconds=grace)
+        except Exception:
+            pass
+        scheduler.stop()
+        sched_task.cancel()
+        exec_task.cancel()
+        for t in (exec_task, sched_task):
+            try:
+                await asyncio.wait_for(t, timeout=2)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+
+
 app = FastAPI(
     title="Streaming API",
-    description="API for streaming chat completions"
+    description="API for streaming chat completions",
+    lifespan=lifespan,
 )
 
 # Configure CORS
