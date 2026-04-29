@@ -671,6 +671,20 @@ class _SchedulePatch(_SchedBaseModel):
 
 @app.put("/api/schedules/{job_type}/{repo_key}")
 async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
+    # Reject malformed cron at write time. The runtime path catches the
+    # same errors and skips the slot, but a silent-success+never-fires
+    # outcome is bad UX — the user typing in the UI deserves a 422.
+    if patch.cron is not None:
+        from croniter import croniter as _croniter
+        try:
+            _croniter(patch.cron)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "invalid_cron",
+                        "cron": patch.cron, "message": str(exc)},
+            )
+
     store = _get_store()
     schedules = await store.list_schedules()
     target = next(

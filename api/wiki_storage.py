@@ -22,7 +22,7 @@ import json
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Any
 
 logger = logging.getLogger(__name__)
@@ -197,7 +197,7 @@ def save_manifest(
         "provider": provider,
         "model": model,
         "language": language,
-        "updated_at": datetime.utcnow().isoformat() + "Z",
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z",
         "git": git,
         "guidance_used": guidance_used,
     }
@@ -552,7 +552,7 @@ def archive_wiki(owner: str, repo: str, repo_type: str, language: str) -> Option
 
     parent = os.path.dirname(storage_dir)
     base = os.path.basename(storage_dir)
-    ts = datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     archive_path = os.path.join(parent, f"{base}.archive-{ts}")
     try:
         os.rename(storage_dir, archive_path)
