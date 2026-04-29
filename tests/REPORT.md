@@ -5,33 +5,30 @@
 
 ## Summary
 
-_(Populated by the next run.)_
-
-- Total: 0
-- Passed: 0
-- Failed: 0
-- Skipped (`[LATER]`): 0
-- Skipped (`[FUTURE]`): 0
+Last run: **145 passed, 0 failed, 0 skipped**.
 
 ## Coverage by area
 
-| Area | NOW pass | NOW total | LATER skel | LATER passing today |
-|------|----------|-----------|------------|---------------------|
-| Auth | 0 | 0 | 0 | 0 |
-| Wiki generate / status / cancel (in-memory) | 0 | 0 | 0 | 0 |
-| Guidance | 0 | 0 | 0 | 0 |
-| Lookup | 0 | 0 | 0 | 0 |
-| Cache | 0 | 0 | 0 | 0 |
-| Local repo | 0 | 0 | 0 | 0 |
-| Misc (lang, export, processed_projects, health, /) | 0 | 0 | 0 | 0 |
-| Job model (unit) | 28 | 28 | – | – |
-| Job store (unit/api) | 43 | 43 | – | – |
-| Job executor | – | – | 0 | 0 |
-| Scheduler / cron | – | – | 0 | 0 |
-| Rate-limit resume | – | – | 0 | 0 |
-| Idempotency at HTTP layer | – | – | 0 | 0 |
-| Status bridge after restart | – | – | 0 | 0 |
-| E2E (Playwright) | 0 | 0 | 0 | 0 |
+| Area | Tests | Pass | Notes |
+|------|-------|------|-------|
+| Smoke / harness | 5 | 5 | conftest fixtures + network block + LLM stub |
+| Job model (unit) | 28 | 28 | impl-agent owned |
+| Job store (api) | 43 | 43 | impl-agent owned |
+| Job executor (impl) | 16 | 16 | impl-agent owned |
+| **Job executor (QA gaps)** | 9 | 9 | run-loop e2e, multi-provider parallelism, scope=job, dequeue-exception survival, partial-drain, cancel-RATE_LIMITED, cancel-terminal returns False, strict drain semantics |
+| Job scheduler (impl) | 11 | 11 | impl-agent owned |
+| **Job scheduler (QA gaps)** | 8 | 8 | run-loop e2e, stop() liveness, PoisonPillError continuation, mark_schedule_fired advancement, params flow, multi-due-fires, schedule isolation, promote/cron try/except split (un-skipped after ec1b5d2) |
+| **GENERATE_WIKI handler (QA)** | 6 | 6 | first coverage of the slice 5 bridge — success flush, error propagation, CancelledError surfacing, mirror-cancel-on-error, mirror-crash isolation, no-swallow-CancelledError |
+| **HTTP idempotency (QA, §4.3)** | 6 | 6 | same-params 200, custom_guidance/excluded_dirs/model 409, cosmetic repo_url same job, post-COMPLETED creates fresh job |
+| Integration (impl, slice 10) | 6 | 6 | impl-agent owned |
+| `[NOW]` legacy in-memory API surface (auth/guidance/lookup/cache/local_repo/misc) | 0 | 0 | not yet authored — Task B; legacy paths still reachable via fallback |
+| `[LATER]` §4.1 jobs CRUD, §4.2 schedules CRUD | 0 | 0 | unblocked by slice 8; next QA pass |
+| `[LATER]` §4.4 disk-authoritative status bridge after restart | 0 | 0 | unblocked by slice 8; next QA pass |
+| `[LATER]` §5.1 restart survival via lifespan | 0 | 0 | unblocked by slice 9 |
+| `[LATER]` §5.2 rate-limit resume e2e | 0 | 0 | unblocked by slices 7+9 |
+| `[LATER]` §5.4 cancel-during-LLM with subprocess kill | 0 | 0 | unblocked by slice 7 |
+| `[FUTURE]` test list (STALE_UPDATE etc.) | – | – | Task E |
+| E2E (Playwright) | 0 | 0 | scaffolded, install deferred |
 
 ## Failures
 

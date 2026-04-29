@@ -186,9 +186,18 @@ def _disarmed_llm(monkeypatch):
 
 @pytest.fixture
 def app():
-    """The live FastAPI app, with isolated env applied via the autouse fixtures."""
+    """The live FastAPI app, with isolated env applied via the autouse fixtures.
+
+    `api.api.app` is a module-level singleton, so `app.state.store` and other
+    cached state from prior tests must be cleared — otherwise the next test
+    inherits a JobStore pointing at the previous test's tmp_path (which has
+    been deleted).
+    """
     # Import inside the fixture so monkeypatch'd env is applied before module load.
     from api.api import app as _app  # type: ignore
+    for attr in ("store", "executor", "scheduler"):
+        if hasattr(_app.state, attr):
+            delattr(_app.state, attr)
     return _app
 
 
