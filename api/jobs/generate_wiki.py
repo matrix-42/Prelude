@@ -1,0 +1,221 @@
+"""GENERATE_WIKI handler.
+
+Bridges the new control plane (PreludeJob + JobStore) to the existing
+generation pipeline (`run_wiki_generation`). The pipeline mutates a
+`WikiJob` in-process; we mirror its progress into the JobStore at a
+periodic cadence and on completion.
+
+The full WikiJob → PreludeJob elimination is deferred. This slice
+proves persistence + rate-limit handling work without rewriting the
+500-line pipeline. The bridge is small and well-isolated.
+
+Resume semantics
+----------------
+`reconstruct_resume_state(job, wiki_root)` applies the precedence rule:
+  1. disk artifacts (most authoritative)
+  2. generation.yaml (committed module list)
+  3. resume_context (advisory hint for the in-progress module)
+
+The pipeline's existing disk-scan logic in `run_wiki_generation` already
+covers (1) and (2). The hint (3) is consulted by the new system when
+spawning a resumed job — it bumps the job's priority and tags the run
+as `RATE_LIMIT_RESUME`/`RETRY` via `trigger`. Because the pipeline reads
+disk first, no behavioral change is needed there.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from dataclasses import asdict
+from typing import Any
+
+from api.job_model import (
+    JobProgress,
+    JobType,
+    PreludeJob,
+    StepRecord,
+    now_aware,
+    parse_repo_key,
+)
+from api.jobs import register
+
+
+logger = logging.getLogger(__name__)
+
+
+PROGRESS_POLL_INTERVAL_S = 1.0
+
+
+def _wiki_job_to_progress(wiki_job: Any) -> JobProgress:
+    """Translate a `wiki_generator.WikiJob` snapshot into JobProgress."""
+    pages_done = [
+        page_id
+        for page_id, page in (wiki_job.pages or {}).items()
+        if getattr(page, "status", "") == "completed"
+    ]
+    return JobProgress(
+        steps_total=8,  # legacy pipeline has 8 nominal phases
+        steps_done=int(round((wiki_job.progress_pct or 0.0) * 8)),
+        current_step=wiki_job.current_step or "",
+        step_log=[],
+        pages_total=wiki_job.pages_total or 0,
+        pages_completed=wiki_job.pages_completed or 0,
+        pages_done=pages_done,
+    )
+
+
+async def _mirror_progress_loop(prelude_job_id: str, wiki_job_id: str, store):
+    """Background task: every PROGRESS_POLL_INTERVAL_S, copy the live WikiJob
+    snapshot into the store. Cancelled by the caller when the run finishes
+    (or via task.cancel)."""
+    from api import wiki_generator
+    try:
+        while True:
+            await asyncio.sleep(PROGRESS_POLL_INTERVAL_S)
+            wj = wiki_generator._jobs.get(wiki_job_id)
+            if wj is None:
+                return
+            try:
+                await store.update_progress(prelude_job_id,
+                                             _wiki_job_to_progress(wj))
+            except Exception:
+                logger.exception(
+                    f"[{prelude_job_id}] mirror_progress write failed"
+                )
+            # If the legacy job reached a terminal state, stop polling.
+            from api.wiki_generator import JobStatus as LegacyStatus
+            if wj.status in (
+                LegacyStatus.COMPLETED, LegacyStatus.FAILED,
+                LegacyStatus.CANCELLED,
+            ):
+                return
+    except asyncio.CancelledError:
+        # Final flush on shutdown.
+        from api import wiki_generator as wg
+        wj = wg._jobs.get(wiki_job_id)
+        if wj is not None:
+            try:
+                await store.update_progress(prelude_job_id,
+                                             _wiki_job_to_progress(wj))
+            except Exception:
+                pass
+        raise
+
+
+async def _generate_single_repo(
+    *,
+    params: dict,
+    progress_cb=None,  # callable: (step_name: str, done: int, total: int) -> None
+) -> None:
+    """Core generation logic, callable directly without the job queue.
+
+    The orchestrator's multi-module path uses this to avoid the
+    parent-job-blocks-child-job deadlock described in
+    docs/SCHEDULER.md §"Multi-module execution".
+
+    Internally drives the legacy `run_wiki_generation` pipeline by
+    constructing a transient WikiGenerateRequest + WikiJob entry. The
+    legacy code's disk-scan resume covers prior-artifact recovery.
+    """
+    from api.wiki_generator import (
+        WikiGenerateRequest, WikiJob, JobStatus as LegacyStatus,
+        _jobs as _legacy_jobs, run_wiki_generation,
+    )
+
+    request = WikiGenerateRequest(**{
+        k: v for k, v in params.items()
+        if k in WikiGenerateRequest.model_fields
+    })
+
+    legacy_job_id = params.get("__legacy_job_id") or _new_legacy_id()
+    legacy_job = WikiJob(
+        job_id=legacy_job_id,
+        owner=request.owner,
+        repo=request.repo,
+        repo_type=request.repo_type,
+        repo_url=request.repo_url,
+        local_path=request.local_path,
+        provider=request.provider,
+        model=request.model,
+        language=request.language,
+        tier=request.tier,
+        created_at=time.time(),
+        updated_at=time.time(),
+    )
+    _legacy_jobs[legacy_job_id] = legacy_job
+
+    try:
+        await run_wiki_generation(legacy_job_id, request)
+        if legacy_job.status == LegacyStatus.FAILED:
+            raise RuntimeError(legacy_job.error or "wiki generation failed")
+        if legacy_job.status == LegacyStatus.CANCELLED:
+            raise asyncio.CancelledError()
+    finally:
+        # Best-effort progress flush via the cb so the caller can mirror the
+        # final state (page counts, current_step) before returning.
+        if progress_cb is not None:
+            try:
+                progress_cb(
+                    legacy_job.current_step or "",
+                    legacy_job.pages_completed or 0,
+                    legacy_job.pages_total or 0,
+                )
+            except Exception:
+                logger.exception("progress_cb on final flush failed")
+
+
+def _new_legacy_id() -> str:
+    import uuid
+    return f"bridge-{uuid.uuid4()}"
+
+
+async def handle_generate_wiki(job: PreludeJob, store) -> None:
+    """Top-level handler invoked by JobExecutor.
+
+    Wires a progress-mirror task and runs the legacy pipeline. Errors
+    (including RateLimitError raised by wiki_llm) propagate up to the
+    executor, which transitions to RATE_LIMITED / FAILED appropriately.
+    """
+    from api import wiki_generator as wg
+
+    params = job.params_dict()
+    # Bridge: reuse the PreludeJob's id as the legacy job_id so the legacy
+    # /wiki/status endpoint and the legacy `_jobs` dict can be looked up
+    # with the same id the new endpoints use.
+    params["__legacy_job_id"] = job.job_id
+
+    # Spawn a mirror task to stream progress into the store while the
+    # pipeline runs.
+    mirror = asyncio.create_task(
+        _mirror_progress_loop(job.job_id, job.job_id, store),
+        name=f"mirror:{job.job_id}",
+    )
+
+    try:
+        await _generate_single_repo(
+            params=params,
+            progress_cb=None,  # the mirror task handles progress
+        )
+    finally:
+        mirror.cancel()
+        try:
+            await mirror
+        except (asyncio.CancelledError, Exception):
+            pass
+
+        # Final progress snapshot from the legacy WikiJob, in case the
+        # mirror was cancelled before its last poll.
+        wj = wg._jobs.get(job.job_id)
+        if wj is not None:
+            try:
+                await store.update_progress(
+                    job.job_id, _wiki_job_to_progress(wj),
+                )
+            except Exception:
+                logger.exception(f"[{job.job_id}] final progress flush failed")
+
+
+# Side-effect: register on import.
+register(JobType.GENERATE_WIKI, handle_generate_wiki)
