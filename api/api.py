@@ -313,22 +313,147 @@ def generate_json_export(repo_url: str, pages: List[WikiPage]) -> str:
     return json.dumps(export_data, indent=2)
 
 # --- Backend-driven wiki generation endpoints ---
-from api.wiki_generator import (
-    WikiGenerateRequest, start_generation, get_job_status, cancel_job
+# Routed through the new control plane (JobStore + JobExecutor). The legacy
+# in-memory _jobs dict is still used internally as the live progress store
+# while a job is running (the bridge in api/jobs/generate_wiki.py mirrors it
+# into the JobStore at 1s cadence). Frontend response shape is unchanged.
+from api.wiki_generator import WikiGenerateRequest
+from api.job_model import (
+    IdempotencyConflict, JobProgress, JobStatus, JobType, Priority,
+    TriggerType, make_repo_key, parse_repo_key,
 )
+
+
+def _get_store():
+    """Resolve the request-scoped JobStore from app.state (wired in main.py)
+    or fall back to a singleton on first use (so tests that don't go through
+    lifespan still work)."""
+    store = getattr(app.state, "store", None)
+    if store is None:
+        from api.job_store import JobStore
+        store = JobStore()
+        app.state.store = store
+    return store
+
+
+def _get_executor():
+    return getattr(app.state, "executor", None)
+
 
 @app.post("/api/wiki/generate")
 async def wiki_generate(request: WikiGenerateRequest):
-    """Start a wiki generation job. Returns job_id immediately."""
-    job_id = await start_generation(request)
-    return {"job_id": job_id, "status": "pending"}
+    """Create a GENERATE_WIKI job. Idempotent on (repo, params_hash).
+
+    Returns 200 with the existing job_id if a same-params active job
+    exists. Returns 409 with the existing job's id+params if a
+    different-params active job exists for the same repo. Otherwise
+    creates a new job.
+    """
+    # Ensure the handler is registered (side-effect import).
+    import api.jobs.generate_wiki  # noqa: F401
+
+    store = _get_store()
+    repo_key = make_repo_key(
+        request.repo_type, request.owner, request.repo, request.language
+    )
+    params = request.model_dump(exclude_none=False)
+    try:
+        job = await store.create_job(
+            job_type=JobType.GENERATE_WIKI,
+            repo_key=repo_key,
+            trigger=TriggerType.MANUAL,
+            priority=Priority.HIGH,
+            provider=request.provider,
+            params=params,
+        )
+    except IdempotencyConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "idempotency_conflict",
+                "existing_job_id": exc.existing_job_id,
+                "existing_params": exc.existing_params,
+            },
+        )
+    return {"job_id": job.job_id, "status": job.status.value.lower()}
+
 
 @app.get("/api/wiki/status/{job_id}")
 async def wiki_status(job_id: str):
-    """Poll the status of a wiki generation job."""
-    job = get_job_status(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+    """Status of a wiki generation job.
+
+    Authority follows the SCHEDULER.md "Authority" boundary contract:
+    completion is derived from disk artifacts (manifest + page files),
+    not from progress.pages_done. progress is used for current_step
+    and the progress bar.
+
+    Falls back to the legacy in-memory WikiJob for jobs that predate
+    the new system (e.g. left over in _jobs across the cutover).
+    """
+    store = _get_store()
+    job = await store.get_job(job_id)
+
+    # Legacy fallback: jobs created before the cutover live only in
+    # wiki_generator._jobs. Keep returning the old shape for them.
+    if job is None:
+        from api.wiki_generator import get_job_status as _legacy
+        legacy = _legacy(job_id)
+        if not legacy:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return _legacy_status_response(legacy)
+
+    progress = JobProgress.from_json(job.progress)
+    repo_type, owner, repo, language = parse_repo_key(job.repo_key)
+
+    # Read manifest from disk — wiki_structure is not on PreludeJob.
+    from api import wiki_storage
+    manifest = wiki_storage.read_manifest(owner, repo, repo_type, language) or {}
+    wiki_structure = manifest.get("wiki_structure", {})
+
+    completed_pages: dict = {}
+    for page in wiki_structure.get("pages", []):
+        content = wiki_storage.read_page(
+            owner, repo, repo_type, language, page["id"]
+        )
+        if not content:
+            continue
+        completed_pages[page["id"]] = {
+            "id": page["id"],
+            "title": page.get("title", page["id"]),
+            "content": content,
+            "filePaths": page.get("filePaths", []),
+            "importance": page.get("importance", "medium"),
+            "relatedPages": page.get("relatedPages", []),
+        }
+
+    pages_total = len(wiki_structure.get("pages", [])) or progress.pages_total
+    pages_completed = len(completed_pages)
+
+    # Map new JobStatus to the lowercase shape the frontend expects.
+    status_map = {
+        JobStatus.PENDING: "pending",
+        JobStatus.RUNNING: "running",
+        JobStatus.RATE_LIMITED: "rate_limited",
+        JobStatus.COMPLETED: "completed",
+        JobStatus.FAILED: "failed",
+        JobStatus.CANCELLED: "cancelled",
+    }
+
+    return {
+        "job_id": job.job_id,
+        "status": status_map.get(job.status, job.status.value.lower()),
+        "progress_pct": progress.pct,
+        "pages_total": pages_total,
+        "pages_completed": pages_completed,
+        "current_step": progress.current_step,
+        "error": job.error,
+        "wiki_structure": wiki_structure,
+        "completed_pages": completed_pages,
+    }
+
+
+def _legacy_status_response(job) -> dict:
+    """Reproduce the pre-cutover response shape for in-memory WikiJob rows."""
     return {
         "job_id": job.job_id,
         "status": job.status.value,
@@ -343,22 +468,193 @@ async def wiki_status(job_id: str):
                 "id": pid,
                 "title": ps.title,
                 "content": ps.content or "",
-                "filePaths": next((p.get("filePaths", []) for p in (job.wiki_structure or {}).get("pages", []) if p["id"] == pid), []),
-                "importance": next((p.get("importance", "medium") for p in (job.wiki_structure or {}).get("pages", []) if p["id"] == pid), "medium"),
-                "relatedPages": next((p.get("relatedPages", []) for p in (job.wiki_structure or {}).get("pages", []) if p["id"] == pid), []),
+                "filePaths": next(
+                    (p.get("filePaths", []) for p in (job.wiki_structure or {})
+                     .get("pages", []) if p["id"] == pid), [],
+                ),
+                "importance": next(
+                    (p.get("importance", "medium") for p in (job.wiki_structure or {})
+                     .get("pages", []) if p["id"] == pid), "medium",
+                ),
+                "relatedPages": next(
+                    (p.get("relatedPages", []) for p in (job.wiki_structure or {})
+                     .get("pages", []) if p["id"] == pid), [],
+                ),
             }
             for pid, ps in job.pages.items()
             if ps.status == "completed" and ps.content
         },
     }
 
+
 @app.delete("/api/wiki/jobs/{job_id}")
 async def wiki_cancel(job_id: str):
-    """Cancel a running wiki generation job."""
-    success = await cancel_job(job_id)
-    if not success:
+    """Cancel a wiki generation job in any cancellable state."""
+    store = _get_store()
+    executor = _get_executor()
+    job = await store.get_job(job_id)
+
+    if job is None:
+        # Fall through to the legacy cancel path for pre-cutover jobs.
+        from api.wiki_generator import cancel_job as _legacy_cancel
+        ok = await _legacy_cancel(job_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return {"status": "cancelled"}
+
+    if executor is not None:
+        ok = await executor.cancel(job_id)
+        if not ok:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Job is in non-cancellable state: {job.status.value}",
+            )
+        return {"status": "cancelled"}
+
+    # No executor wired (running outside lifespan, e.g. some tests):
+    # do a direct DB transition for PENDING/RATE_LIMITED.
+    from api.job_model import now_aware as _now
+    if job.status in (JobStatus.PENDING, JobStatus.RATE_LIMITED):
+        await store.transition(job_id, JobStatus.CANCELLED, completed_at=_now())
+        return {"status": "cancelled"}
+    raise HTTPException(
+        status_code=409,
+        detail=f"Job is in non-cancellable state: {job.status.value}",
+    )
+
+
+# --- New job-system endpoints (control-plane visibility) ---
+
+@app.get("/api/jobs")
+async def list_jobs(
+    repo_key: Optional[str] = None,
+    job_type: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: int = 100,
+):
+    store = _get_store()
+    jt = JobType(job_type) if job_type else None
+    st = JobStatus(status) if status else None
+    rows = await store.list_jobs(
+        repo_key=repo_key, job_type=jt, status=st, limit=limit
+    )
+    return [_job_to_dict(j) for j in rows]
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job_detail(job_id: str):
+    store = _get_store()
+    job = await store.get_job(job_id)
+    if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
-    return {"status": "cancelled"}
+    return _job_to_dict(job)
+
+
+@app.get("/api/jobs/{job_id}/events")
+async def get_job_events(job_id: str, limit: int = 100):
+    store = _get_store()
+    job = await store.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    events = await store.list_events(job_id, limit=limit)
+    return [{"id": e.id, "ts": e.ts, "kind": e.kind,
+             "payload": e.payload} for e in events]
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_job_endpoint(job_id: str):
+    return await wiki_cancel(job_id)
+
+
+@app.post("/api/jobs/{job_id}/resume")
+async def resume_job(job_id: str):
+    """Manually re-queue a RATE_LIMITED job (skip the retry_at wait)."""
+    store = _get_store()
+    job = await store.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.status != JobStatus.RATE_LIMITED:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Only RATE_LIMITED jobs can be resumed (status={job.status.value})",
+        )
+    try:
+        await store.transition(
+            job_id, JobStatus.PENDING, priority=Priority.URGENT,
+        )
+    except Exception as exc:
+        # PoisonPillError or other — surface as 409.
+        raise HTTPException(status_code=409, detail=str(exc))
+    return {"status": "pending"}
+
+
+# --- Schedule endpoints ---
+
+@app.get("/api/schedules")
+async def list_schedules():
+    store = _get_store()
+    rows = await store.list_schedules()
+    return [
+        {
+            "id": s.id, "job_type": s.job_type.value, "repo_key": s.repo_key,
+            "cron": s.cron, "enabled": s.enabled, "params": s.params,
+            "last_fired": s.last_fired,
+        }
+        for s in rows
+    ]
+
+
+from pydantic import BaseModel as _SchedBaseModel
+
+
+class _SchedulePatch(_SchedBaseModel):
+    cron: Optional[str] = None
+    enabled: Optional[bool] = None
+
+
+@app.put("/api/schedules/{job_type}/{repo_key}")
+async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
+    store = _get_store()
+    schedules = await store.list_schedules()
+    target = next(
+        (s for s in schedules
+         if s.job_type.value == job_type and s.repo_key == repo_key),
+        None,
+    )
+    if target is None:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    await store.update_schedule(
+        target.id, cron=patch.cron, enabled=patch.enabled,
+    )
+    return {"status": "updated"}
+
+
+def _job_to_dict(job) -> dict:
+    progress = JobProgress.from_json(job.progress)
+    return {
+        "job_id": job.job_id,
+        "job_type": job.job_type.value,
+        "repo_key": job.repo_key,
+        "status": job.status.value,
+        "trigger": job.trigger.value,
+        "priority": int(job.priority),
+        "provider": job.provider,
+        "retry_count": job.retry_count,
+        "requeue_count": job.requeue_count,
+        "error": job.error,
+        "created_at": job.created_at,
+        "started_at": job.started_at,
+        "completed_at": job.completed_at,
+        "retry_at": job.retry_at,
+        "progress": {
+            "steps_total": progress.steps_total,
+            "steps_done": progress.steps_done,
+            "current_step": progress.current_step,
+            "pages_total": progress.pages_total,
+            "pages_completed": progress.pages_completed,
+            "pct": progress.pct,
+        },
+    }
 
 
 # --- Repo-specific guidance (for wiki generation) ---
