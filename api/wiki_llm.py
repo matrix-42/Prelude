@@ -78,6 +78,21 @@ def get_language_name(code: str) -> str:
 # LLM call dispatcher
 # ---------------------------------------------------------------------------
 
+RATE_LIMIT_SIGNALS: tuple[str, ...] = (
+    "rate limit", "rate-limit", "rate_limit",
+    "429", "529",
+    "overloaded", "too many requests",
+    "quota exceeded", "usage limit",
+)
+
+
+def _is_rate_limit(text: str) -> bool:
+    if not text:
+        return False
+    lo = text.lower()
+    return any(sig in lo for sig in RATE_LIMIT_SIGNALS)
+
+
 async def call_llm(
     provider: str,
     model: str,
@@ -88,17 +103,18 @@ async def call_llm(
     """
     Call the `claude -p` subprocess and return its text response.
 
-    `cwd` controls the working directory of the `claude -p` subprocess — set this
-    to the target codebase path so that Grep / Read / Glob tools invoked by the
-    LLM can reach its source files.
+    Subprocess ownership: the Popen handle is held in this function and
+    explicitly terminated in `finally`. This is required so that
+    `asyncio.CancelledError` (from JobExecutor.cancel) actually frees the
+    underlying `claude` process — `CancelledError` only interrupts the
+    Python `await`, not the OS subprocess.
 
-    `effort` passes through to `--effort` (low|medium|high|xhigh|max). Use "max"
-    for calls whose output is expected to be large (e.g. structure XML for a
-    30-page wiki) — it raises the per-message output budget and reduces the
-    chance of the CLI returning a truncated "continuation" fragment.
-
-    Only `claude-code-subscription` is supported. The `provider` parameter is
-    preserved for API stability and must be "claude-code-subscription".
+    Failure classification:
+    - Output / exit-code matches a rate-limit signal → `RateLimitError`
+      (caller transitions the job to RATE_LIMITED, executor re-queues
+      after PRELUDE_RATE_LIMIT_DEFAULT_DELAY_SECONDS).
+    - Other non-zero exit / timeout → after MAX_RETRIES, raises
+      RuntimeError (caller transitions to FAILED).
     """
     if provider != "claude-code-subscription":
         raise ValueError(
@@ -107,6 +123,8 @@ async def call_llm(
         )
 
     import subprocess
+    from api.job_model import RateLimitError
+
     cli_model = model or "sonnet"
     CLI_TIMEOUT = 600
     MAX_RETRIES = 2
@@ -115,9 +133,6 @@ async def call_llm(
         "claude", "-p",
         "--model", cli_model,
         "--output-format", "text",
-        # Whitelist ONLY the tools the LLM needs for agentic retrieval.
-        # Blocks Write / Edit / NotebookEdit / Bash (including `tee > file`
-        # routes the LLM may try) — the content must come back as response text.
         "--allowedTools", "Read", "Grep", "Glob",
     ]
     if effort:
@@ -129,39 +144,110 @@ async def call_llm(
             f"model={cli_model}, effort={effort or 'default'}, "
             f"prompt={len(prompt)} chars, cwd={cwd}"
         )
+        proc: Optional[subprocess.Popen] = None
         try:
-            result = await asyncio.to_thread(
-                subprocess.run,
+            proc = subprocess.Popen(
                 cli_cmd,
-                input=prompt,
-                capture_output=True,
-                text=True,
-                timeout=CLI_TIMEOUT,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 cwd=cwd,
+                text=True,
             )
-            if result.returncode != 0:
-                error_msg = result.stderr[:500] if result.stderr else "Unknown error"
+
+            def _communicate(p):
+                return p.communicate(input=prompt, timeout=CLI_TIMEOUT)
+
+            try:
+                stdout, stderr = await asyncio.to_thread(_communicate, proc)
+            except asyncio.CancelledError:
+                # Async cancel (e.g. JobExecutor.cancel) — terminate the
+                # subprocess so we don't leak the `claude` process and burn
+                # quota in the background.
+                _kill_subprocess(proc)
+                raise
+
+            rc = proc.returncode
+            if rc != 0:
+                error_msg = (stderr or "").strip()[:500] or "Unknown error"
+                # Classify before retry: rate-limit gets surfaced
+                # immediately so the executor can transition to
+                # RATE_LIMITED rather than burning local retries against
+                # a quota wall.
+                if _is_rate_limit(error_msg):
+                    raise RateLimitError(
+                        retry_at=None, scope="provider", provider=provider,
+                        message=error_msg,
+                    )
                 if attempt < MAX_RETRIES:
-                    logger.warning(f"Claude CLI failed (exit {result.returncode}), retrying: {error_msg}")
+                    logger.warning(
+                        f"Claude CLI failed (exit {rc}), retrying: {error_msg}"
+                    )
                     await asyncio.sleep(5)
                     continue
-                raise RuntimeError(f"Claude Code CLI failed after {MAX_RETRIES} attempts (exit {result.returncode}): {error_msg}")
-            response_text = result.stdout
+                raise RuntimeError(
+                    f"Claude Code CLI failed after {MAX_RETRIES} attempts "
+                    f"(exit {rc}): {error_msg}"
+                )
+
+            response_text = stdout
             if not response_text.strip():
                 if attempt < MAX_RETRIES:
                     logger.warning("Claude CLI returned empty response, retrying")
                     await asyncio.sleep(5)
                     continue
-                raise RuntimeError("Claude Code CLI returned empty response after retries")
+                raise RuntimeError(
+                    "Claude Code CLI returned empty response after retries"
+                )
+
+            # Some providers signal rate-limit in stdout text rather than
+            # exit code. Be defensive.
+            if _is_rate_limit(response_text[:2000]):
+                raise RateLimitError(
+                    retry_at=None, scope="provider", provider=provider,
+                    message=response_text[:200],
+                )
+
             logger.info(f"Claude Code CLI returned {len(response_text)} chars")
             return response_text
+
         except subprocess.TimeoutExpired:
+            _kill_subprocess(proc)
             if attempt < MAX_RETRIES:
-                logger.warning(f"Claude CLI timed out after {CLI_TIMEOUT}s, retrying")
+                logger.warning(
+                    f"Claude CLI timed out after {CLI_TIMEOUT}s, retrying"
+                )
                 await asyncio.sleep(5)
                 continue
-            raise RuntimeError(f"Claude Code CLI timed out after {CLI_TIMEOUT}s ({MAX_RETRIES} attempts)")
+            raise RuntimeError(
+                f"Claude Code CLI timed out after {CLI_TIMEOUT}s "
+                f"({MAX_RETRIES} attempts)"
+            )
+        finally:
+            # Belt-and-suspenders: if anything left the process alive, kill
+            # it. Idempotent — terminate() / kill() on a finished process
+            # is a no-op.
+            _kill_subprocess(proc)
+
     raise RuntimeError("Claude Code CLI failed unexpectedly")
+
+
+def _kill_subprocess(proc) -> None:
+    """Terminate then kill the subprocess. Idempotent and safe on None."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -178,8 +264,10 @@ async def deep_generate_page(
     """Generate a single page using multi-round direct file reading."""
     page_id = page_info["id"]
     async with semaphore:
-        if job.status.value == "cancelled":
-            return
+        # No manual cancel check here. JobExecutor.cancel() raises
+        # asyncio.CancelledError at the next `await`, which propagates up
+        # and the executor transitions the job to CANCELLED. Subprocess
+        # cleanup is handled in call_llm's finally.
         # Skip already-completed pages (from resume)
         if job.pages.get(page_id) and job.pages[page_id].status == "completed" and job.pages[page_id].content:
             logger.info(f"[{job_id}] Skipping already-completed page: {page_info['title']}")
