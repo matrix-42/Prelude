@@ -327,13 +327,6 @@ class JobStore:
         completed_at: Optional[datetime],
         priority: Optional[Priority],
     ) -> PreludeJob:
-        # Pre-validation that doesn't depend on DB state.
-        if new_status == JobStatus.RATE_LIMITED and resume_context is None:
-            raise ValueError(
-                "transition to RATE_LIMITED requires resume_context "
-                "(handlers must checkpoint before raising RateLimitError)"
-            )
-
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -351,6 +344,20 @@ class JobStore:
                     raise InvalidTransitionError(
                         f"illegal transition {src.value} -> {effective.value}"
                     )
+
+                # Resume-context contract for RATE_LIMITED:
+                # the kwarg may be passed at transition time, OR the row
+                # may already carry a non-null resume_context (handlers
+                # routinely write progressive checkpoints via
+                # update_resume_context throughout a run). Either is
+                # acceptable; only an entirely missing resume_context is
+                # an error.
+                if effective == JobStatus.RATE_LIMITED:
+                    if resume_context is None and not row["resume_context"]:
+                        raise ValueError(
+                            "transition to RATE_LIMITED requires resume_context "
+                            "(handlers must checkpoint before raising RateLimitError)"
+                        )
 
                 # Caps: reroute to FAILED on poison-pill / retry-max.
                 requeue_count = row["requeue_count"] or 0
@@ -400,8 +407,11 @@ class JobStore:
                     values.append((completed_at or now_aware()).isoformat())
 
                 if effective == JobStatus.RATE_LIMITED:
-                    sets.append("resume_context = ?")
-                    values.append(json.dumps(resume_context))
+                    # Only overwrite resume_context if the caller passed one;
+                    # otherwise preserve whatever update_resume_context wrote.
+                    if resume_context is not None:
+                        sets.append("resume_context = ?")
+                        values.append(json.dumps(resume_context))
                     sets.append("retry_at = ?")
                     values.append(retry_at.isoformat() if retry_at else None)
                 elif effective == JobStatus.PENDING:
@@ -599,6 +609,47 @@ class JobStore:
                 conn.execute("ROLLBACK")
                 raise
             return self._get_job_top(row["job_id"])
+
+    async def rollback_dequeue(self, job_id: str) -> bool:
+        """Reverse a dequeue without going through the state machine.
+
+        Used by JobExecutor when shutdown is requested between
+        `dequeue_next` returning a job and the task being spawned. Resets
+        RUNNING → PENDING, clears started_at and retry_at, and writes a
+        'rollback' event. Does NOT increment retry_count or requeue_count
+        — the job didn't fail, it just lost its slot to a shutdown race.
+        """
+        return await self._run(self._rollback_dequeue_sync, job_id)
+
+    def _rollback_dequeue_sync(self, job_id: str) -> bool:
+        ts = now_aware().isoformat()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT status FROM jobs WHERE job_id=?", (job_id,)
+                ).fetchone()
+                if row is None or row["status"] != JobStatus.RUNNING.value:
+                    conn.execute("COMMIT")
+                    return False
+                conn.execute(
+                    "UPDATE jobs SET status='PENDING', started_at=NULL, "
+                    "retry_at=NULL WHERE job_id=?",
+                    (job_id,),
+                )
+                conn.execute(
+                    "INSERT INTO job_events (job_id, ts, kind, payload) "
+                    "VALUES (?, ?, 'rollback', ?)",
+                    (job_id, ts, json.dumps({
+                        "from": "RUNNING", "to": "PENDING",
+                        "reason": "drain_race",
+                    })),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            return True
 
     async def get_active_jobs(self, job_type: JobType,
                               repo_key: str) -> list[PreludeJob]:

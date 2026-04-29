@@ -106,6 +106,18 @@ class JobExecutor:
                 await asyncio.sleep(DEQUEUE_IDLE_SLEEP_SECONDS)
                 continue
 
+            # Drain race: shutdown was requested between dequeue_next
+            # returning the row and us spawning the task. Roll back the
+            # dequeue so the job stays PENDING (next startup picks it up).
+            if self._draining.is_set():
+                try:
+                    await self._store.rollback_dequeue(job.job_id)
+                except Exception:
+                    logger.exception(
+                        f"[{job.job_id}] rollback_dequeue failed"
+                    )
+                continue
+
             self._spawn(job)
 
     def _spawn(self, job: PreludeJob) -> None:
