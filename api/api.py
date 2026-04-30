@@ -41,6 +41,7 @@ async def lifespan(_app: "FastAPI"):
     from api.job_scheduler import JobScheduler
     import api.jobs.generate_wiki  # noqa: F401  side-effect: register handler
     import api.jobs.stale_update    # noqa: F401  side-effect: register handler
+    import api.jobs.full_regen      # noqa: F401  side-effect: register handler
 
     # Test-only stub override. Loaded ONLY when PRELUDE_TEST_HANDLER is
     # non-empty. Replaces the GENERATE_WIKI handler with a canned stub
@@ -747,6 +748,7 @@ async def trigger_job(job_type: str, body: _TriggerBody):
     # Side-effect-import any handler the trigger may dispatch + the registry.
     import api.jobs.generate_wiki  # noqa: F401
     import api.jobs.stale_update   # noqa: F401
+    import api.jobs.full_regen     # noqa: F401
     from api.jobs import JOB_HANDLERS
 
     try:

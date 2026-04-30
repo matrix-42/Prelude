@@ -48,7 +48,8 @@ def now_aware() -> datetime:
 class JobType(str, Enum):
     GENERATE_WIKI = "GENERATE_WIKI"
     STALE_UPDATE  = "STALE_UPDATE"
-    # Future: FAQ_UPDATE, CORRECTIONS, FULL_REGEN
+    FULL_REGEN    = "FULL_REGEN"
+    # Future: FAQ_UPDATE, CORRECTIONS
 
 
 class JobStatus(str, Enum):
