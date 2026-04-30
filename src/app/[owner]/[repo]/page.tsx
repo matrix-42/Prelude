@@ -14,7 +14,8 @@ import { extractUrlDomain, extractUrlPath } from '@/utils/urlDecoder';
 import Link from 'next/link';
 import { useParams, useSearchParams } from 'next/navigation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FaBitbucket, FaBookOpen, FaComments, FaDownload, FaExclamationTriangle, FaFileExport, FaFolder, FaGithub, FaGitlab, FaHome, FaSync, FaTimes } from 'react-icons/fa';
+import { FaBitbucket, FaBookOpen, FaComments, FaDownload, FaExclamationTriangle, FaFileExport, FaFolder, FaGithub, FaGitlab, FaHome, FaSync, FaTimes, FaTrashAlt } from 'react-icons/fa';
+import { FullRegenModal } from '@/components/jobs/FullRegenModal';
 // Define the WikiSection and WikiStructure types directly in this file
 // since the imported types don't have the sections and rootSections properties
 interface WikiSection {
@@ -322,6 +323,11 @@ export default function RepoWikiPage() {
   const [guidanceUsed, setGuidanceUsed] = useState<string | null>(null);
   // Regenerate flow (used for spinner on the editor button)
   const [regenerating, setRegenerating] = useState<boolean>(false);
+  // FULL_REGEN flow — explicit "delete everything and rebuild" path
+  // distinct from the existing Regenerate Context button (which routes
+  // through ModelSelectionModal and the legacy /api/wiki/generate
+  // resume-from-disk path).
+  const [showFullRegenModal, setShowFullRegenModal] = useState(false);
 
   // Backend-driven context generation
   const startBackendGeneration = useCallback(async () => {
@@ -1107,6 +1113,26 @@ export default function RepoWikiPage() {
                 </button>
               </div>
 
+              {/* Force-rebuild (FULL_REGEN) button. Distinct from the
+                  Regenerate Context button above — that one resumes from
+                  disk and skips already-completed pages. This one purges
+                  every artifact and rebuilds from zero. Hidden when no
+                  wiki has been generated yet. */}
+              {Object.keys(generatedPages).length > 0 && (
+                <div className="mb-3">
+                  <button
+                    onClick={() => setShowFullRegenModal(true)}
+                    disabled={isLoading}
+                    data-testid="force-rebuild-button"
+                    className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50 disabled:cursor-not-allowed border border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 transition-colors hover:cursor-pointer"
+                    title="Delete all generated pages and rebuild from scratch (FULL_REGEN)"
+                  >
+                    <FaTrashAlt className="mr-2" />
+                    Force rebuild
+                  </button>
+                </div>
+              )}
+
               {/* User Guidance button */}
               <div className="mb-5">
                 <button
@@ -1254,6 +1280,23 @@ export default function RepoWikiPage() {
         authCode={authCode}
         setAuthCode={setAuthCode}
         isAuthLoading={isAuthLoading}
+      />
+
+      {/* FULL_REGEN destructive-rebuild modal. */}
+      <FullRegenModal
+        open={showFullRegenModal}
+        onClose={() => setShowFullRegenModal(false)}
+        repoKey={`${effectiveRepoInfo.type}__${effectiveRepoInfo.owner}__${effectiveRepoInfo.repo}__${language}`}
+        onTriggered={() => {
+          setShowFullRegenModal(false);
+          // Reset the in-flight view state so the user sees the
+          // rebuild start fresh rather than "stuck" on the old wiki.
+          setCurrentPageId(undefined);
+          setWikiStructure(undefined);
+          setGeneratedPages({});
+          setIsLoading(true);
+          setLoadingMessage('Force rebuild started — old pages deleted; new generation running…');
+        }}
       />
 
     </div>

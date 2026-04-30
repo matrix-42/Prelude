@@ -91,6 +91,47 @@ const nextConfig: NextConfig = {
         source: '/api/wiki/projects',
         destination: `${TARGET_SERVER_BASE_URL}/api/wiki/projects`,
       },
+      // Job-system endpoints (slices 8/12c/13a–14/15 from feat/job-system).
+      {
+        source: '/api/jobs',
+        destination: `${TARGET_SERVER_BASE_URL}/api/jobs`,
+      },
+      {
+        source: '/api/jobs/:job_id',
+        destination: `${TARGET_SERVER_BASE_URL}/api/jobs/:job_id`,
+      },
+      {
+        source: '/api/jobs/:job_id/events',
+        destination: `${TARGET_SERVER_BASE_URL}/api/jobs/:job_id/events`,
+      },
+      {
+        source: '/api/jobs/:job_id/cancel',
+        destination: `${TARGET_SERVER_BASE_URL}/api/jobs/:job_id/cancel`,
+      },
+      {
+        source: '/api/jobs/:job_id/resume',
+        destination: `${TARGET_SERVER_BASE_URL}/api/jobs/:job_id/resume`,
+      },
+      {
+        source: '/api/jobs/trigger/:job_type',
+        destination: `${TARGET_SERVER_BASE_URL}/api/jobs/trigger/:job_type`,
+      },
+      {
+        source: '/api/schedules',
+        destination: `${TARGET_SERVER_BASE_URL}/api/schedules`,
+      },
+      {
+        source: '/api/schedules/:job_type/:repo_key',
+        destination: `${TARGET_SERVER_BASE_URL}/api/schedules/:job_type/:repo_key`,
+      },
+      {
+        source: '/api/quota',
+        destination: `${TARGET_SERVER_BASE_URL}/api/quota`,
+      },
+      {
+        source: '/api/cron/preview',
+        destination: `${TARGET_SERVER_BASE_URL}/api/cron/preview`,
+      },
     ];
   },
 };
