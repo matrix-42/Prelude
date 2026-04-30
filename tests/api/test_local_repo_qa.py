@@ -104,3 +104,90 @@ async def test_local_repo_structure_403_body_includes_configured_roots(
     detail = body.get("detail", body)
     # Either field should be present.
     assert "configured_roots" in str(detail) or "PRELUDE_LOCAL_REPO_ROOTS" in str(detail)
+
+
+# ---------------------------------------------------------------------------
+# `9c65421` — `$HOME`-minus-hidden default. Tests use monkeypatch HOME=tmp_path
+# so we exercise the "under home" rule without touching the real ~.
+# ---------------------------------------------------------------------------
+
+async def test_path_under_home_dotted_subdir_returns_403(
+    client, tmp_path, monkeypatch,
+):
+    """The whole point of the hidden-dir exclusion: ~/.ssh, ~/.aws, etc.
+    must be 403 even though they live under $HOME.
+    """
+    # No PRELUDE_LOCAL_REPO_ROOTS — fall through to home-default.
+    monkeypatch.delenv("PRELUDE_LOCAL_REPO_ROOTS", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".ssh").mkdir()
+    resp = await client.get(
+        "/local_repo/structure",
+        params={"path": str(tmp_path / ".ssh")},
+    )
+    assert resp.status_code == 403
+
+
+async def test_path_under_home_non_hidden_returns_200(
+    client, tmp_path, monkeypatch,
+):
+    """Non-hidden subtree under $HOME is allowed by the default rule
+    (no env override).
+    """
+    monkeypatch.delenv("PRELUDE_LOCAL_REPO_ROOTS", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo_dir = tmp_path / "myrepo"
+    repo_dir.mkdir()
+    (repo_dir / "README.md").write_text("# Test\n")
+
+    resp = await client.get(
+        "/local_repo/structure",
+        params={"path": str(repo_dir)},
+    )
+    assert resp.status_code == 200
+
+
+async def test_explicit_env_takes_precedence_over_home_default(
+    client, tmp_path, monkeypatch,
+):
+    """When PRELUDE_LOCAL_REPO_ROOTS is set, it REPLACES the home default.
+    Paths under $HOME but not under the env-listed root must be 403.
+    """
+    home_dir = tmp_path / "home"
+    other_root = tmp_path / "other"
+    home_dir.mkdir()
+    other_root.mkdir()
+    (home_dir / "myrepo").mkdir()
+
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("PRELUDE_LOCAL_REPO_ROOTS", str(other_root))
+
+    # Path is under HOME but NOT under the env-listed root → 403.
+    resp = await client.get(
+        "/local_repo/structure",
+        params={"path": str(home_dir / "myrepo")},
+    )
+    assert resp.status_code == 403
+
+
+async def test_realpath_symlink_in_home_to_etc_returns_403(
+    client, tmp_path, monkeypatch,
+):
+    """A symlink inside $HOME pointing to /etc must resolve via realpath
+    and be rejected. Defends the realpath check against the home-default
+    branch (separate from the env-override branch already tested above).
+    """
+    import os
+    monkeypatch.delenv("PRELUDE_LOCAL_REPO_ROOTS", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    sneaky = tmp_path / "sneaky_link"
+    try:
+        os.symlink("/etc", sneaky)
+    except OSError:
+        pytest.skip("cannot create symlinks on this filesystem")
+
+    resp = await client.get(
+        "/local_repo/structure",
+        params={"path": str(sneaky)},
+    )
+    assert resp.status_code == 403
