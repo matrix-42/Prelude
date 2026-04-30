@@ -29,4 +29,4 @@ def register(job_type: JobType, handler: HandlerFn) -> None:
 
 # Job types that consume LLM provider quota and must serialize on the
 # per-provider lock.
-LLM_JOB_TYPES: set[JobType] = {JobType.GENERATE_WIKI}
+LLM_JOB_TYPES: set[JobType] = {JobType.GENERATE_WIKI, JobType.STALE_UPDATE}

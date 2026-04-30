@@ -40,6 +40,7 @@ async def lifespan(_app: "FastAPI"):
     from api.job_executor import JobExecutor
     from api.job_scheduler import JobScheduler
     import api.jobs.generate_wiki  # noqa: F401  side-effect: register handler
+    import api.jobs.stale_update    # noqa: F401  side-effect: register handler
 
     # Test-only stub override. Loaded ONLY when PRELUDE_TEST_HANDLER is
     # non-empty. Replaces the GENERATE_WIKI handler with a canned stub
