@@ -17,19 +17,33 @@
 
 ## Open questions to design/impl team
 
-These are the four §13 items from `docs/TEST_COVERAGE.md` — affected `[NOW]`
-tests carry `@pytest.mark.blocked(reason="see tests/ISSUES.md TC-Q*")` until
-answered. The QA agent will read the code and document empirical behavior
-where unambiguous; genuinely race-dependent or design-dependent answers
-remain blocked.
+TC-Q2 remains open as **TC-001** above (security: `/local_repo/structure`
+allow-list missing). TC-Q1, TC-Q3, TC-Q4 were answered by IMPL in
+`docs/QA_HANDOFF.md` (2026-04-29) and have been moved to "Resolved" below.
+The remaining §13 items from `docs/TEST_COVERAGE.md`:
 
-| ID | Question | Affected tests |
-|----|----------|----------------|
-| TC-Q1 | Does `POST /api/wiki/generate` dedupe a second concurrent identical request, or create two jobs? | `test_wiki_generate.py::test_concurrent_same_params` |
-| TC-Q2 | What does `/local_repo/structure` return for paths outside any allowed root — 403, 404, 500, or 200 with empty? | `test_local_repo.py::test_path_outside_allowed_roots` |
-| TC-Q3 | Does `DELETE /api/wiki/jobs/{job_id}` actually kill the in-flight `claude` subprocess, or only flip the in-memory status? | `test_wiki_cancel.py::test_cancel_kills_subprocess` |
-| TC-Q4 | After server restart, what does `GET /api/wiki/status/{old_job_id}` return when the in-memory job is gone? | `test_wiki_status.py::test_status_after_restart_in_memory_job` |
+| ID | Question | Status |
+|----|----------|--------|
+| TC-Q2 | What does `/local_repo/structure` return for paths outside any allowed root? | **OPEN as TC-001 above** — security item; allow-list does not exist. |
 
 ## Resolved
 
-_(None recorded yet.)_
+### TC-Q1 — concurrent identical `POST /api/wiki/generate`
+
+**Resolution:** dedupes via `params_hash` on the active-job index `(job_type, repo_key, params_hash)`. Same params → 200 with existing `job_id`; different `custom_guidance`/`excluded_dirs`/`model`/`provider` → 409 with `{error, existing_job_id, existing_params}`. `repo_url` is cosmetic (excluded from hash).
+- **Covered by:** `tests/api/test_idempotency_http_qa.py` (6 tests).
+- **Pointer:** `docs/QA_HANDOFF.md` IMPL response 2026-04-29.
+
+### TC-Q3 — `DELETE /api/wiki/jobs/{id}` and the `claude` subprocess
+
+**Resolution:** yes, the subprocess is killed. Path: DELETE → `executor.cancel(job_id)` → `task.cancel()` → `CancelledError` at next `await` inside `wiki_llm.call_llm` → `call_llm`'s `finally` runs `_kill_subprocess(proc)` → `proc.terminate()`, then `proc.kill()` after 2s grace.
+- **Covered by:** `tests/api/test_cancel_during_llm_qa.py` (5 tests).
+- **Pointer:** slice 7 (`e172eed`); `docs/QA_HANDOFF.md` IMPL response 2026-04-29.
+
+### TC-Q4 — `GET /api/wiki/status/{old_job_id}` after restart
+
+**Resolution:** depends on which side of the cutover the job was on.
+- **New-path job** (created post-slice-8): persists in JobStore. After restart, returns the reconciled state — `PENDING(URGENT, RETRY)` after a graceful shutdown, `FAILED(crash_recovery)` after a crash. `wiki_structure` and `completed_pages` come from disk.
+- **Pre-cutover legacy in-memory job**: `_jobs` rebuilds empty on restart; legacy fallback misses; **404**.
+- **Covered by:** `tests/api/test_restart_survival_qa.py` (7 tests, control plane) + `tests/api/test_status_bridge_qa.py` (6 tests, disk authority).
+- **Pointer:** `docs/QA_HANDOFF.md` IMPL response 2026-04-29.

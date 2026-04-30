@@ -55,6 +55,17 @@ def _isolate_env(monkeypatch, tmp_path):
         monkeypatch.setattr(wiki_storage, "get_prelude_root",
                             lambda: str(fake_root))
 
+    # wiki_guidance has its own root resolver — redirect it the same way.
+    try:
+        from api import wiki_guidance  # type: ignore
+        from pathlib import Path as _Path
+        monkeypatch.setattr(
+            wiki_guidance, "guidance_root",
+            lambda: _Path(str(fake_root / "guidance")),
+        )
+    except Exception:
+        pass
+
     yield
 
 

@@ -5,7 +5,10 @@
 
 ## Summary
 
-Last run: **145 passed, 0 failed, 0 skipped**.
+Last run: **221 passed, 0 failed, 1 skipped (security tracking — TC-001).**
+
+- Impl-owned: 116 tests across 7 files.
+- QA-owned: 105 tests across 16 files (`*_qa.py`).
 
 ## Coverage by area
 
@@ -17,18 +20,28 @@ Last run: **145 passed, 0 failed, 0 skipped**.
 | Job executor (impl) | 16 | 16 | impl-agent owned |
 | **Job executor (QA gaps)** | 9 | 9 | run-loop e2e, multi-provider parallelism, scope=job, dequeue-exception survival, partial-drain, cancel-RATE_LIMITED, cancel-terminal returns False, strict drain semantics |
 | Job scheduler (impl) | 11 | 11 | impl-agent owned |
-| **Job scheduler (QA gaps)** | 8 | 8 | run-loop e2e, stop() liveness, PoisonPillError continuation, mark_schedule_fired advancement, params flow, multi-due-fires, schedule isolation, promote/cron try/except split (un-skipped after ec1b5d2) |
-| **GENERATE_WIKI handler (QA)** | 6 | 6 | first coverage of the slice 5 bridge — success flush, error propagation, CancelledError surfacing, mirror-cancel-on-error, mirror-crash isolation, no-swallow-CancelledError |
+| **Job scheduler (QA gaps)** | 8 | 8 | run-loop e2e, stop() liveness, PoisonPillError continuation, mark_schedule_fired advancement, params flow, multi-due-fires, schedule isolation, promote/cron try/except split |
+| GENERATE_WIKI handler (impl) | 7 | 7 | bridge translation + handle_generate_wiki paths |
+| **GENERATE_WIKI handler (QA)** | 6 | 6 | success flush, error propagation, CancelledError surfacing, mirror-cancel-on-error, mirror-crash isolation, no-swallow-CancelledError |
 | **HTTP idempotency (QA, §4.3)** | 6 | 6 | same-params 200, custom_guidance/excluded_dirs/model 409, cosmetic repo_url same job, post-COMPLETED creates fresh job |
-| Integration (impl, slice 10) | 6 | 6 | impl-agent owned |
-| `[NOW]` legacy in-memory API surface (auth/guidance/lookup/cache/local_repo/misc) | 0 | 0 | not yet authored — Task B; legacy paths still reachable via fallback |
-| `[LATER]` §4.1 jobs CRUD, §4.2 schedules CRUD | 0 | 0 | unblocked by slice 8; next QA pass |
-| `[LATER]` §4.4 disk-authoritative status bridge after restart | 0 | 0 | unblocked by slice 8; next QA pass |
-| `[LATER]` §5.1 restart survival via lifespan | 0 | 0 | unblocked by slice 9 |
-| `[LATER]` §5.2 rate-limit resume e2e | 0 | 0 | unblocked by slices 7+9 |
-| `[LATER]` §5.4 cancel-during-LLM with subprocess kill | 0 | 0 | unblocked by slice 7 |
-| `[FUTURE]` test list (STALE_UPDATE etc.) | – | – | Task E |
-| E2E (Playwright) | 0 | 0 | scaffolded, install deferred |
+| **Status bridge (QA, §4.4)** | 6 | 6 | disk-authoritative — disk pages with empty progress, manifest filtering, missing files, empty files, 404, current_step preserved |
+| **Cancel during LLM (QA, §5.4)** | 5 | 5 | `_kill_subprocess` None/finished/terminate-timeout/kill fallback; `executor.cancel` kills in-flight subprocess |
+| **Restart survival (QA, §5.1)** | 7 | 7 | crash + graceful reconcile; shutdown_clean propagation; URGENT priority on resume |
+| **Jobs + schedules CRUD (QA, §4.1+§4.2)** | 17 | 17 | filters, pagination, 422 invalid cron + no-overwrite, list/PUT/404 |
+| Integration (impl, slice 10) | 6 | 6 | full lifespan + dispatch + scheduler |
+| **§3.1 auth (QA)** | 5 | 5 | status default + auth-enabled; valid/invalid/missing token |
+| **§3.3 guidance (QA)** | 5 | 5 | empty default; round-trip; size cap; missing fields/queries → 422 |
+| **§3.4 lookup (QA)** | 8 | 8 | list-all, list/{key} known/unknown/malformed, page/{key}/{id}, search; 404/422 |
+| **§3.5 wiki cache (QA)** | 5 | 5 | null when ungenerated; POST→GET round trip; DELETE→null; unknown 404; missing field 422 |
+| **§3.6 local_repo (QA)** | 4 + 1 skip | 4 | missing path 400, nonexistent 404, valid 200; allow-list test skipped pending TC-001 |
+| **§3.7 export (QA)** | 4 | 4 | markdown/json attachments, invalid format 422, missing fields 422 |
+| **§3.7 processed_projects (QA)** | 2 | 2 | empty + populated shape |
+| **§3.7 misc (QA)** | 3 | 3 | /lang/config, /health, / endpoint catalogue |
+| **§5.7 multi-module orchestration (QA)** | 6 | 6 | static AST check (no `start_generation` call), `_generate_module` uses `_generate_single_repo` directly, no extra jobs-table rows, CancelledError + RuntimeError propagation |
+| §5.2 rate-limit resume e2e (dedicated QA file) | 0 | 0 | impl `test_integration.py::test_rate_limit_resume_via_scheduler` covers the contract; dedicated QA file deferred (P3 per IMPL plan) |
+| §5.3 transient retries / backoff (dedicated QA file) | 0 | 0 | impl `test_job_executor.py::test_run_retryable_path_sets_pending_with_retry_at` covers; dedicated QA file deferred (P3) |
+| §7 `[FUTURE]` job types list | ✓ | – | `tests/api/test_future_jobs.md` enumerated (STALE_UPDATE, FAQ_UPDATE, CORRECTIONS, FULL_REGEN) — P1 done |
+| §6 E2E (Playwright) | 0 | 0 | scaffolded (`tests/e2e/`); chromium not installed; deferred per IMPL plan (parallel UI work track) |
 
 ## Failures
 
@@ -36,16 +49,16 @@ _(None recorded yet.)_
 
 ## Skipped reasons
 
-_(None recorded yet.)_
+| Test | Reason |
+|------|--------|
+| `test_local_repo_qa.py::test_local_repo_structure_outside_allowed_roots_returns_403` | Awaiting `tests/ISSUES.md` TC-001 (security: path allow-list missing) |
 
 ## Issues filed
 
-See `tests/ISSUES.md`.
+See `tests/ISSUES.md`. Open: TC-001 (`/local_repo/structure` no path allow-list).
 
 ## Source-doc drift
 
-- `docs/TEST_COVERAGE.md` §1.4 says to stub `wiki_llm.call_claude_cli`. The
-  actual function is `wiki_llm.call_llm` (api/wiki_llm.py:81). The conftest
-  stubs the right name; the doc should be updated.
-- `docs/SCHEDULER.md` §"Conflict log" line refs (e.g. `wiki_generator.py:413`)
-  may have drifted as the file evolved — re-validate before next migration step.
+- ~~`docs/TEST_COVERAGE.md` §1.4 says to stub `wiki_llm.call_claude_cli` — actual is `call_llm`.~~ **Fixed by IMPL.**
+- ~~`docs/SCHEDULER.md` `wiki_llm.py` example uses `call_claude_cli`.~~ **Fixed by IMPL.**
+- `docs/SCHEDULER.md` §"Conflict log" line refs spot-checked against current code — `wiki_generator.py:58/102/132/413` still match. No drift.
