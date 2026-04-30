@@ -27,6 +27,12 @@ from typing import Optional
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 CODE_FENCE_RE = re.compile(r"^(\s*)(```|~~~)")
+# HTML block detection — CommonMark §4.6 type-6 style (block-level tags
+# at column 0). Wiki pages may contain `<div>`, `<details>`, `<table>`,
+# etc.; everything between opener and matching closer is opaque, just
+# like a code fence. Inline HTML inside a paragraph is NOT a block.
+HTML_BLOCK_OPEN_RE = re.compile(r"^<([A-Za-z][A-Za-z0-9-]*)(?:\s|>|/>|$)")
+HTML_BLOCK_CLOSE_RE = re.compile(r"^</([A-Za-z][A-Za-z0-9-]*)\s*>")
 
 
 # ---------------------------------------------------------------------------
@@ -80,22 +86,49 @@ def parse_sections(markdown: str) -> tuple[list[str], list[Section]]:
     in_code = False
     fence_marker: Optional[str] = None
     fence_indent = ""
+    # HTML block tracking — opaque container; headings inside are
+    # treated as text per CommonMark §4.6.
+    in_html = False
+    html_tag: Optional[str] = None
 
     parents: list[Section] = []  # stack of currently-open ancestors
     for i, line in enumerate(lines):
-        m_fence = CODE_FENCE_RE.match(line)
-        if m_fence:
-            indent, marker = m_fence.group(1), m_fence.group(2)
-            if not in_code:
-                in_code = True
-                fence_marker = marker
-                fence_indent = indent
-            elif marker == fence_marker and indent == fence_indent:
-                in_code = False
-                fence_marker = None
-                fence_indent = ""
-            continue
+        # Code fences take precedence over HTML detection so that an
+        # HTML-looking line inside ``` still doesn't parse.
+        if not in_html:
+            m_fence = CODE_FENCE_RE.match(line)
+            if m_fence:
+                indent, marker = m_fence.group(1), m_fence.group(2)
+                if not in_code:
+                    in_code = True
+                    fence_marker = marker
+                    fence_indent = indent
+                elif marker == fence_marker and indent == fence_indent:
+                    in_code = False
+                    fence_marker = None
+                    fence_indent = ""
+                continue
         if in_code:
+            continue
+
+        # HTML block boundaries.
+        if not in_html:
+            m_open = HTML_BLOCK_OPEN_RE.match(line)
+            if m_open:
+                in_html = True
+                html_tag = m_open.group(1).lower()
+                # If the same line also closes the same tag (e.g.
+                # `<div>foo</div>`), leave in_html=False.
+                m_close_same = HTML_BLOCK_CLOSE_RE.search(line)
+                if m_close_same and m_close_same.group(1).lower() == html_tag:
+                    in_html = False
+                    html_tag = None
+                continue
+        else:
+            m_close = HTML_BLOCK_CLOSE_RE.match(line)
+            if m_close and m_close.group(1).lower() == html_tag:
+                in_html = False
+                html_tag = None
             continue
 
         m = HEADING_RE.match(line)
