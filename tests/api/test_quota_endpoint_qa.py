@@ -44,28 +44,22 @@ def store(db_path):
 # A1
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skip(reason=SKIP_REASON)
 async def test_quota_returns_empty_when_all_providers_healthy(client, app, store):
-    """All providers healthy → response represents 'no banners needed'.
+    """All providers healthy → empty array.
 
-    Exact shape pinned once IMPL ships endpoint. If 'array of only-unavailable'
-    is chosen: expect `[]`. If 'all providers with available flag' is chosen:
-    expect every entry has `available=true`.
+    Resolved in commit 393cdd9: shape is "array of only-unavailable rows" per
+    QA's recommendation. Healthy providers are omitted; `[]` means everything OK.
     """
     app.state.store = store
     resp = await client.get("/api/quota")
     assert resp.status_code == 200
-    body = resp.json()
-    assert isinstance(body, list)
-    # Either: empty list (only-unavailable shape) OR every entry available=True.
-    assert all(row.get("available") is True for row in body) or body == []
+    assert resp.json() == []
 
 
 # ---------------------------------------------------------------------------
 # A2
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skip(reason=SKIP_REASON)
 async def test_quota_lists_unavailable_providers(client, app, store):
     """A provider marked unavailable shows up with `available=false` and
     an ISO `reset_at`."""
@@ -86,7 +80,6 @@ async def test_quota_lists_unavailable_providers(client, app, store):
 # A3
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skip(reason=SKIP_REASON)
 async def test_quota_includes_reset_at_in_iso8601(client, app, store):
     """`reset_at` parses cleanly with `datetime.fromisoformat` — the
     QuotaBanner countdown component depends on this.
@@ -106,7 +99,6 @@ async def test_quota_includes_reset_at_in_iso8601(client, app, store):
 # A4
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skip(reason=SKIP_REASON)
 async def test_quota_clears_after_set_provider_available(client, app, store):
     """After `set_provider_available`, the row either disappears
     (only-unavailable shape) or flips to `available=true`.
@@ -122,16 +114,14 @@ async def test_quota_clears_after_set_provider_available(client, app, store):
     await store.set_provider_available(PROVIDER)
 
     body = (await client.get("/api/quota")).json()
-    target = next((r for r in body if r["provider"] == PROVIDER), None)
-    # Either disappeared (preferred shape) or flipped to available=True.
-    assert target is None or target["available"] is True
+    # Only-unavailable shape: the row disappears entirely.
+    assert all(r["provider"] != PROVIDER for r in body)
 
 
 # ---------------------------------------------------------------------------
 # A5
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skip(reason=SKIP_REASON)
 async def test_quota_unauthenticated_response_shape(client, app, store):
     """SCHEDULER_UI.md §11 'Auth and per-user scoping' is out of scope for
     v1. The endpoint must return the same shape regardless of auth state.
@@ -148,7 +138,6 @@ async def test_quota_unauthenticated_response_shape(client, app, store):
 # A6
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skip(reason=SKIP_REASON)
 async def test_quota_endpoint_does_not_require_db_writes(client, app, store):
     """GET should be pure-read. A regression that adds an upsert to the GET
     path would silently slow polling and risk a write-amplification bug.

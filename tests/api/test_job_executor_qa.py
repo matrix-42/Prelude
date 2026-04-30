@@ -219,6 +219,49 @@ async def test_different_providers_run_in_parallel(executor, store,
 
 
 # ---------------------------------------------------------------------------
+# Resume_context preservation: handler writes survive the executor's
+# RATE_LIMITED transition. Bug fixed in commit 393cdd9 — executor used to
+# pass `resume_context=job.resume_dict()` (dequeue-time snapshot) which
+# clobbered the freshly-written DB row with empty data.
+# ---------------------------------------------------------------------------
+
+async def test_handler_resume_context_survives_rate_limited_transition(
+    executor, store, reset_handlers,
+):
+    """Handler calls store.update_resume_context() then raises RateLimitError.
+    The transition to RATE_LIMITED must preserve the handler's checkpoint —
+    not overwrite it with the dequeue-time snapshot.
+
+    Pre-fix this test would have read back `{}` (the in-memory PreludeJob's
+    stale snapshot, written through transition's resume_context kwarg).
+    """
+    job = await _new_pending(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+
+    HANDLER_CHECKPOINT = {
+        "current_module": "webservice",
+        "pages_done": ["coordinator__page-1", "coordinator__page-2"],
+        "pages_pending": ["webservice__page-1"],
+    }
+
+    async def rl(_job, s):
+        await s.update_resume_context(_job.job_id, HANDLER_CHECKPOINT)
+        raise RateLimitError(retry_at=None, scope="provider",
+                             provider=PROVIDER, message="overloaded")
+    reset_handlers[JobType.GENERATE_WIKI] = rl
+
+    fresh = await store.get_job(job.job_id)
+    await executor._run(fresh)
+
+    refreshed = await store.get_job(job.job_id)
+    assert refreshed.status == JobStatus.RATE_LIMITED
+    persisted = refreshed.resume_dict()
+    assert persisted == HANDLER_CHECKPOINT, (
+        f"executor clobbered the handler's checkpoint; got {persisted}"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Gap 4: cancel() of a RATE_LIMITED job.
 # ---------------------------------------------------------------------------
 

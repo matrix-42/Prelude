@@ -5,10 +5,10 @@
 
 ## Summary
 
-Last run: **221 passed, 0 failed, 7 skipped (1 TC-001 security tracking + 6 Phase A backend skeletons pending `GET /api/quota`).**
+Last run: **229 passed, 0 failed, 1 skipped (TC-001 security tracking).**
 
-- Impl-owned: 116 tests across 7 files.
-- QA-owned: 111 tests across 17 files (`*_qa.py`) + 31 E2E skeletons across 4 spec files (Phase A, all `test.skip`).
+- Impl-owned: 117 tests across 7 files (impl added 1 covering resume_context preservation in 393cdd9).
+- QA-owned: 112 tests across 17 files (`*_qa.py`) + 31 E2E skeletons across 4 spec files (Phase A, all `test.skip` pending frontend).
 
 ## Coverage by area
 
