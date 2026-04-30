@@ -50,20 +50,12 @@ def test_apply_edits_empty_batch_returns_input_byte_for_byte():
 # HTML blocks — `<div># X</div>` must not be parsed as a heading.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skip(
-    reason="awaiting QA_HANDOFF.md decision: should parse_sections "
-           "treat HTML blocks as opaque? See open contract question "
-           "MD-Q1."
-)
 def test_html_block_does_not_create_phantom_headings():
-    """If the parser scans line-by-line for `^#`, it'll mis-detect headings
-    inside `<div>` HTML blocks. Real markdown (CommonMark) treats these as
-    raw HTML — `#` inside should NOT register as section anchors.
+    """HTML blocks (CommonMark §4.6) are opaque to the section scanner —
+    a `#` line inside `<div>...</div>` is NOT a heading anchor.
 
-    Currently `parse_sections` does NOT treat HTML blocks as opaque:
-    `Not a heading inside HTML` is registered. Whether this is a bug
-    depends on whether STALE_UPDATE pages contain HTML blocks in
-    practice. Filed as MD-Q1 in QA_HANDOFF.md for IMPL to decide.
+    Resolved in IMPL commit `be5b299` (MD-Q1): the parser tracks an
+    in-HTML-block flag and suppresses heading detection while inside.
     """
     md = (
         "# Real Heading\n\n"
