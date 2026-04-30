@@ -17,6 +17,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FaBitbucket, FaBookOpen, FaComments, FaDownload, FaExclamationTriangle, FaFileExport, FaFolder, FaGithub, FaGitlab, FaHome, FaSync, FaTimes, FaTrashAlt } from 'react-icons/fa';
 import { FullRegenModal } from '@/components/jobs/FullRegenModal';
 import { IdempotencyConflictModal } from '@/components/jobs/IdempotencyConflictModal';
+import { AutoUpdateCard } from '@/components/jobs/AutoUpdateCard';
 // Define the WikiSection and WikiStructure types directly in this file
 // since the imported types don't have the sections and rootSections properties
 interface WikiSection {
@@ -1157,6 +1158,17 @@ export default function RepoWikiPage() {
                     <FaTrashAlt className="mr-2" />
                     Force rebuild
                   </button>
+                </div>
+              )}
+
+              {/* Auto-update card. Shown only after the wiki has been
+                  generated (the schedule needs an existing wiki to
+                  refresh against). Wired to STALE_UPDATE under the hood. */}
+              {Object.keys(generatedPages).length > 0 && (
+                <div className="mb-5">
+                  <AutoUpdateCard
+                    repoKey={`${effectiveRepoInfo.type}__${effectiveRepoInfo.owner}__${effectiveRepoInfo.repo}__${language}`}
+                  />
                 </div>
               )}
 

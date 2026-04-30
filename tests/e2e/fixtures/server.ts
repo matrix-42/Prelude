@@ -34,6 +34,7 @@ export type StubName =
     | 'instant_complete'
     | 'slow_running'
     | 'rate_limit_then_complete'
+    | 'rate_limit_persistent'
     | 'always_fail'
     | 'retryable_then_complete';
 

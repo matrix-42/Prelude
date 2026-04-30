@@ -149,11 +149,18 @@ async def _stub_retryable_then_complete(job: PreludeJob, store) -> None:
 # ---------------------------------------------------------------------------
 
 def install_from_env() -> None:
-    """If PRELUDE_TEST_HANDLER is set, install the named stub for GENERATE_WIKI.
+    """If PRELUDE_TEST_HANDLER is set, install the named stub for EVERY
+    registered JobType.
 
     Called from api.api.lifespan when the env var is non-empty. No-op
     otherwise. Logs a warning that test stubs are active so it's
     obvious in production logs if someone misconfigures the deploy.
+
+    Registering for every JobType means a single stub can drive an
+    onboarding E2E that exercises GENERATE_WIKI → STALE_UPDATE →
+    FULL_REGEN in sequence with one PRELUDE_TEST_HANDLER value.
+    Stubs that need different behaviour per type should branch
+    internally on `job.job_type`.
     """
     name = (os.environ.get("PRELUDE_TEST_HANDLER") or "").strip()
     if not name:
@@ -164,8 +171,10 @@ def install_from_env() -> None:
             f"PRELUDE_TEST_HANDLER={name!r} but no stub by that name. "
             f"Available: {sorted(_STUBS)}"
         )
+    types = [t for t in JobType]
     logger.warning(
-        f"PRELUDE_TEST_HANDLER active: GENERATE_WIKI is stubbed with {name!r}. "
-        f"This must NOT be set in production."
+        f"PRELUDE_TEST_HANDLER active: {[t.value for t in types]} are all "
+        f"stubbed with {name!r}. This must NOT be set in production."
     )
-    register(JobType.GENERATE_WIKI, stub)
+    for job_type in types:
+        register(job_type, stub)
