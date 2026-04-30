@@ -136,7 +136,7 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-POISON_PILL_CAP = _env_int("PRELUDE_POISON_PILL_CAP", 5)
+POISON_PILL_CAP = _env_int("PRELUDE_POISON_PILL_CAP", 10)
 RETRY_MAX       = _env_int("PRELUDE_RETRY_MAX", 3)
 
 
