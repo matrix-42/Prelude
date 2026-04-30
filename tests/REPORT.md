@@ -5,10 +5,10 @@
 
 ## Summary
 
-Last run: **281 passed, 0 failed, 0 skipped.**
+Last run: **367 passed, 0 failed, 1 skipped (MD-Q1: HTML-block opacity in `parse_sections`).**
 
-- Impl-owned: 132 tests across 8 files (added test_source_file_index.py in slice 11).
-- QA-owned: 149 tests across 21 files (`*_qa.py`) + 31 E2E skeletons across 4 spec files (Phase A, all `test.skip` pending frontend).
+- Impl-owned: 211 tests across 11 files (slices 11/12a/12b/12c added test_source_file_index, test_git_log, test_wiki_markdown, test_stale_update, plus integration extensions).
+- QA-owned: 163 tests across 23 files (`*_qa.py`) + 31 E2E skeletons across 4 spec files. E-A1..E-A20 unblocked by slices 13a/b/c (frontend); E-A21..E-A31 still `test.skip` pending 13d (QuotaBanner) + 13e (IdempotencyConflictModal).
 
 ## Coverage by area
 
@@ -53,7 +53,10 @@ _(None recorded yet.)_
 
 | Test | Reason |
 |------|--------|
-| `tests/e2e/specs/{jobs_page,job_detail_drawer,quota_banner,idempotency_modal}.spec.ts` (31 tests) | Awaiting Phase A frontend — backend hook (PRELUDE_TEST_HANDLER) shipped in `393cdd9` |
+| `tests/api/test_wiki_markdown_qa.py::test_html_block_does_not_create_phantom_headings` | MD-Q1 — should `parse_sections` treat HTML blocks as opaque (CommonMark §4.6)? Pending IMPL decision in `docs/QA_HANDOFF.md`. |
+| `tests/e2e/specs/jobs_page.spec.ts` + `job_detail_drawer.spec.ts` (20 tests) | Frontend ready (slices 13a/b/c), but running needs `make install-e2e` + `tests/e2e/fixtures/server.ts`. Deferred until slices 13d + 13e land so all 31 specs run in one pass. |
+| `tests/e2e/specs/quota_banner.spec.ts` (5 tests) | Awaiting slice 13d — QuotaBanner component. |
+| `tests/e2e/specs/idempotency_modal.spec.ts` (6 tests) | Awaiting slice 13e — IdempotencyConflictModal. |
 
 ## Issues filed
 
