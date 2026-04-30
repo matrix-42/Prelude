@@ -11,8 +11,12 @@ import { defineConfig, devices } from '@playwright/test';
 export default defineConfig({
     testDir: './specs',
     timeout: 60_000,
+    // Stack startup (Python uvicorn + Next.js dev) takes ~30-45s; give
+    // beforeAll a generous window so cold starts don't flake.
+    expect: { timeout: 10_000 },
     retries: 0,
     fullyParallel: false,
+    workers: 1,
     reporter: [['list'], ['html', { open: 'never', outputFolder: '../playwright-report' }]],
     use: {
         baseURL: process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:3000',

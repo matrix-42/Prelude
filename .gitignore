@@ -79,3 +79,7 @@ certs/
 docs/
 tmp/
 
+
+# Playwright artifacts
+test-results/
+tests/playwright-report/
