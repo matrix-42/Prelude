@@ -29,14 +29,23 @@ function makeTmpGitRepo(parentDir: string, name: string): string {
     mkdirSync(join(path, 'src'), { recursive: true });
     writeFileSync(join(path, 'src', 'main.py'), 'def main():\n    pass\n');
     // Make it a real git repo so the legacy git_info capture
-    // (run on first generation) doesn't error out.
-    const opts = { cwd: path, stdio: 'ignore' as const };
+    // (run on first generation) doesn't error out. Inherit a clean
+    // env so the host's GIT_* / committer settings can't perturb us.
+    const opts = {
+        cwd: path,
+        stdio: 'pipe' as const,
+        env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: 'Tester',
+            GIT_AUTHOR_EMAIL: 'test@example.com',
+            GIT_COMMITTER_NAME: 'Tester',
+            GIT_COMMITTER_EMAIL: 'test@example.com',
+        },
+    };
     execSync('git init -q -b main', opts);
-    execSync('git config user.email test@example.com', opts);
-    execSync('git config user.name Tester', opts);
     execSync('git config commit.gpgsign false', opts);
     execSync('git add .', opts);
-    execSync('git commit -q -m "initial"', opts);
+    execSync('git commit -q -m initial --allow-empty', opts);
     return path;
 }
 
@@ -51,32 +60,10 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
 
     test.beforeAll(async () => {
         stack = await startStack({ stub: 'instant_complete' });
-        // tmpHome was created by the fixture; pull it from the env that
-        // the backend was launched with by reading PRELUDE_LOCAL_REPO_ROOTS
-        // from the live process — but we don't have a clean handle, so we
-        // just create a sibling path under os.tmpdir() that the fixture
-        // also points the allow-list at via PRELUDE_LOCAL_REPO_ROOTS=tmpHome.
-        // The fixture set HOME=tmpHome, so we can use HOME from here.
-        const tmpHome = process.env.HOME!;  // shouldn't actually be used;
-        // Actually the fixture set its OWN tmpHome and only the spawned
-        // backend sees it. To keep things simple, create the repo under
-        // the OS tmpdir and add a per-spec env override to extend
-        // PRELUDE_LOCAL_REPO_ROOTS. But the fixture doesn't accept that
-        // mid-flight.
-        //
-        // Simplest: parent-of-tmpHome is the OS tmpdir; the fixture's
-        // PRELUDE_LOCAL_REPO_ROOTS is a single dir. Create the repo
-        // INSIDE tmpHome by reaching it through HOME — but again HOME
-        // here is the test runner's, not the spawned backend's.
-        //
-        // Pragmatic answer: the fixture should expose tmpHome on Stack.
-        // Until that lands, the spec creates the repo under the test
-        // runner's tmpdir AND restarts the stack with an extended allow.
-        // To avoid a refactor in this PR, fall back to using HOME
-        // (which is the user's actual home in the test runner — under
-        // ~/Documents or similar, hopefully under the default
-        // $HOME-minus-hidden-dirs allow-list).
-        const reposParent = join(tmpHome, 'prelude-e2e-repos');
+        // Create the repo INSIDE the spawned backend's tmpHome so it's
+        // covered by the PRELUDE_LOCAL_REPO_ROOTS allow-list. The
+        // fixture exposes tmpHome on Stack precisely for this.
+        const reposParent = join(stack.tmpHome, 'prelude-e2e-repos');
         mkdirSync(reposParent, { recursive: true });
         repoPath = makeTmpGitRepo(reposParent, repo);
     });

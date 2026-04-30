@@ -897,14 +897,39 @@ async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
             )
 
     store = _get_store()
+    try:
+        jt = JobType(job_type)
+    except ValueError:
+        raise HTTPException(
+            status_code=400, detail=f"unknown job_type {job_type!r}",
+        )
+
     schedules = await store.list_schedules()
     target = next(
         (s for s in schedules
          if s.job_type.value == job_type and s.repo_key == repo_key),
         None,
     )
+
+    # Upsert semantics. AutoUpdateCard's "Enable auto-update" click is
+    # the first PUT for that (job_type, repo_key) — there's no existing
+    # row to update. Treat the absence as "create" rather than 404,
+    # provided the request contains enough to define a schedule.
     if target is None:
-        raise HTTPException(status_code=404, detail="Schedule not found")
+        if patch.cron is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "no schedule exists for this (job_type, repo_key) "
+                    "and no cron was supplied — create requires both"
+                ),
+            )
+        await store.upsert_schedule(
+            job_type=jt, repo_key=repo_key, cron=patch.cron,
+            enabled=True if patch.enabled is None else patch.enabled,
+        )
+        return {"status": "created"}
+
     await store.update_schedule(
         target.id, cron=patch.cron, enabled=patch.enabled,
     )

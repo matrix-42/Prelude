@@ -49,6 +49,10 @@ export interface Stack {
     frontendPort: number;
     backendURL: string;
     frontendURL: string;
+    /** The tmp HOME directory the backend uses for `~/.prelude` and
+     *  the path allow-list. Specs that need to create repos for
+     *  `/local_repo/structure` to read should put them here. */
+    tmpHome: string;
     stop: () => Promise<void>;
     stack: { backend: ChildProcess; frontend: ChildProcess };
 }
@@ -163,6 +167,7 @@ export async function startStack(opts: StackOpts = {}): Promise<Stack> {
         frontendPort,
         backendURL: `http://localhost:${backendPort}`,
         frontendURL: `http://localhost:${frontendPort}`,
+        tmpHome,
         stop,
         stack: { backend, frontend },
     };
