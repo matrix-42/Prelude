@@ -5,10 +5,10 @@
 
 ## Summary
 
-Last run: **221 passed, 0 failed, 1 skipped (security tracking — TC-001).**
+Last run: **221 passed, 0 failed, 7 skipped (1 TC-001 security tracking + 6 Phase A backend skeletons pending `GET /api/quota`).**
 
 - Impl-owned: 116 tests across 7 files.
-- QA-owned: 105 tests across 16 files (`*_qa.py`).
+- QA-owned: 111 tests across 17 files (`*_qa.py`) + 31 E2E skeletons across 4 spec files (Phase A, all `test.skip`).
 
 ## Coverage by area
 
@@ -42,6 +42,8 @@ Last run: **221 passed, 0 failed, 1 skipped (security tracking — TC-001).**
 | §5.3 transient retries / backoff (dedicated QA file) | 0 | 0 | impl `test_job_executor.py::test_run_retryable_path_sets_pending_with_retry_at` covers; dedicated QA file deferred (P3) |
 | §7 `[FUTURE]` job types list | ✓ | – | `tests/api/test_future_jobs.md` enumerated (STALE_UPDATE, FAQ_UPDATE, CORRECTIONS, FULL_REGEN) — P1 done |
 | §6 E2E (Playwright) | 0 | 0 | scaffolded (`tests/e2e/`); chromium not installed; deferred per IMPL plan (parallel UI work track) |
+| **Phase A backend (UI plan §3)** | 6 | 0 / 6 skipped | quota endpoint skeletons; pending `GET /api/quota` impl + UI-Q1 contract decision |
+| **Phase A E2E (UI plan §4)** | 31 | 0 / 31 skipped | 4 spec files (jobs_page, job_detail_drawer, quota_banner, idempotency_modal); pending Phase A frontend + `PRELUDE_TEST_HANDLER` env hook |
 
 ## Failures
 
@@ -52,6 +54,8 @@ _(None recorded yet.)_
 | Test | Reason |
 |------|--------|
 | `test_local_repo_qa.py::test_local_repo_structure_outside_allowed_roots_returns_403` | Awaiting `tests/ISSUES.md` TC-001 (security: path allow-list missing) |
+| `test_quota_endpoint_qa.py::*` (6 tests) | Awaiting `GET /api/quota` impl — `docs/SCHEDULER_UI.md` §8 item 1 + QA_HANDOFF.md UI-Q1 |
+| `tests/e2e/specs/{jobs_page,job_detail_drawer,quota_banner,idempotency_modal}.spec.ts` (31 tests) | Awaiting Phase A frontend + `PRELUDE_TEST_HANDLER` env hook — see QA_HANDOFF.md |
 
 ## Issues filed
 
