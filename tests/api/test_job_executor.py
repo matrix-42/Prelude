@@ -141,6 +141,40 @@ async def test_run_rate_limited_path(executor, store, reset_handlers):
     assert quota.available is False
 
 
+async def test_run_rate_limited_preserves_handler_written_resume_context(
+    executor, store, reset_handlers,
+):
+    """Regression: the executor must not clobber a resume_context that the
+    handler wrote via update_resume_context() right before raising.
+
+    Bug history: the executor used to pass `resume_context=job.resume_dict()`,
+    which read from the dequeue-time PreludeJob snapshot (always empty).
+    transition() would then OVERWRITE the DB row with that stale empty
+    value, silently losing the handler's checkpoint.
+    """
+    job = await _new_pending(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+
+    canonical = {"current_module": "auth",
+                 "pages_done": ["auth__page-1", "auth__page-2"],
+                 "pages_pending": ["auth__page-3"]}
+
+    async def rl(_job, s):
+        await s.update_resume_context(_job.job_id, canonical)
+        raise RateLimitError(retry_at=None, scope="provider",
+                             provider=PROVIDER, message="overloaded")
+    reset_handlers[JobType.GENERATE_WIKI] = rl
+
+    fresh = await store.get_job(job.job_id)
+    await executor._run(fresh)
+
+    refreshed = await store.get_job(job.job_id)
+    import json
+    assert refreshed.status == JobStatus.RATE_LIMITED
+    assert refreshed.resume_context is not None
+    assert json.loads(refreshed.resume_context) == canonical
+
+
 async def test_run_rate_limited_uses_default_delay_when_no_retry_at(
     executor, store, reset_handlers,
 ):

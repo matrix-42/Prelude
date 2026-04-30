@@ -156,9 +156,18 @@ class JobExecutor:
                 now_aware() + timedelta(seconds=DEFAULT_RATE_LIMIT_DELAY_SECONDS)
             )
             try:
+                # Pass resume_context=None on purpose: transition() will
+                # preserve whatever the handler last wrote via
+                # update_resume_context(). Reading job.resume_dict() here
+                # would return the dequeue-time snapshot (the in-memory
+                # PreludeJob is not refreshed when the handler writes via
+                # the store), which would clobber the DB row with stale
+                # data. transition() validates that the row is non-empty
+                # and raises ValueError if the handler forgot to call
+                # update_resume_context() — that's the right failure mode.
                 await self._store.transition(
                     job.job_id, JobStatus.RATE_LIMITED,
-                    resume_context=job.resume_dict(),  # latest written
+                    resume_context=None,
                     retry_at=retry_at, error=str(e),
                 )
             except Exception:

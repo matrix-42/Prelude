@@ -41,6 +41,14 @@ async def lifespan(_app: "FastAPI"):
     from api.job_scheduler import JobScheduler
     import api.jobs.generate_wiki  # noqa: F401  side-effect: register handler
 
+    # Test-only stub override. Loaded ONLY when PRELUDE_TEST_HANDLER is
+    # non-empty. Replaces the GENERATE_WIKI handler with a canned stub
+    # so Playwright tests can drive the full executor + store + scheduler
+    # stack without hitting the real `claude` binary.
+    if (os.environ.get("PRELUDE_TEST_HANDLER") or "").strip():
+        from api.jobs import _test_stubs
+        _test_stubs.install_from_env()
+
     grace = int(os.environ.get("PRELUDE_SHUTDOWN_GRACE_SECONDS", "300"))
 
     store = JobStore()
@@ -698,6 +706,23 @@ async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
         target.id, cron=patch.cron, enabled=patch.enabled,
     )
     return {"status": "updated"}
+
+
+@app.get("/api/quota")
+async def list_quota():
+    """Provider-quota status for the UI banner.
+
+    Returns ONLY currently-unavailable providers — healthy providers
+    are omitted from the array. Empty array means everything is OK.
+    Wire format per docs/SCHEDULER_UI.md §6 + QA_HANDOFF.md
+    UI-Q1 resolution.
+    """
+    store = _get_store()
+    rows = await store.list_unavailable_quotas()
+    return [
+        {"provider": q.provider, "available": False, "reset_at": q.reset_at}
+        for q in rows
+    ]
 
 
 def _job_to_dict(job) -> dict:

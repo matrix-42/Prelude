@@ -66,10 +66,45 @@ def _wiki_job_to_progress(wiki_job: Any) -> JobProgress:
     )
 
 
+def _wiki_job_to_resume_context(wiki_job) -> dict:
+    """Snapshot the legacy WikiJob into the SCHEDULER.md resume_context shape.
+
+    The handler-writes-resume_context-before-RateLimitError contract from
+    `docs/SCHEDULER.md` §"Resume context" requires this. The legacy
+    pipeline never updates a PreludeJob, so we mirror its in-memory
+    state into the store's resume_context periodically. On
+    `RateLimitError` the executor's `transition(RATE_LIMITED)` reads
+    the latest snapshot from the row.
+    """
+    pages_done = [
+        page_id
+        for page_id, page in (wiki_job.pages or {}).items()
+        if getattr(page, "status", "") == "completed"
+    ]
+    pages_pending = [
+        page_id
+        for page_id, page in (wiki_job.pages or {}).items()
+        if getattr(page, "status", "") in ("pending", "generating")
+    ]
+    return {
+        "current_module": getattr(wiki_job, "current_module", None),
+        "current_step": wiki_job.current_step or "",
+        "pages_done": pages_done,
+        "pages_pending": pages_pending,
+    }
+
+
 async def _mirror_progress_loop(prelude_job_id: str, wiki_job_id: str, store):
     """Background task: every PROGRESS_POLL_INTERVAL_S, copy the live WikiJob
-    snapshot into the store. Cancelled by the caller when the run finishes
-    (or via task.cancel)."""
+    snapshot into the store (both progress AND resume_context).
+
+    resume_context is mirrored every tick — not only on rate-limit — so
+    that whenever the executor catches RateLimitError, the latest
+    checkpoint is already in the DB row. transition(RATE_LIMITED) sees
+    it and persists; the executor passes resume_context=None per its
+    own contract (see api.job_executor:_run RateLimitError branch).
+
+    Cancelled by the caller when the run finishes (or via task.cancel)."""
     from api import wiki_generator
     try:
         while True:
@@ -80,9 +115,12 @@ async def _mirror_progress_loop(prelude_job_id: str, wiki_job_id: str, store):
             try:
                 await store.update_progress(prelude_job_id,
                                              _wiki_job_to_progress(wj))
+                await store.update_resume_context(
+                    prelude_job_id, _wiki_job_to_resume_context(wj),
+                )
             except Exception:
                 logger.exception(
-                    f"[{prelude_job_id}] mirror_progress write failed"
+                    f"[{prelude_job_id}] mirror write failed"
                 )
             # If the legacy job reached a terminal state, stop polling.
             from api.wiki_generator import JobStatus as LegacyStatus
@@ -99,6 +137,9 @@ async def _mirror_progress_loop(prelude_job_id: str, wiki_job_id: str, store):
             try:
                 await store.update_progress(prelude_job_id,
                                              _wiki_job_to_progress(wj))
+                await store.update_resume_context(
+                    prelude_job_id, _wiki_job_to_resume_context(wj),
+                )
             except Exception:
                 pass
         raise
@@ -185,6 +226,16 @@ async def handle_generate_wiki(job: PreludeJob, store) -> None:
     # /wiki/status endpoint and the legacy `_jobs` dict can be looked up
     # with the same id the new endpoints use.
     params["__legacy_job_id"] = job.job_id
+
+    # Seed resume_context immediately so a RateLimitError raised before
+    # the mirror's first tick still has a non-empty row to persist.
+    # transition(RATE_LIMITED) requires either a kwarg or a non-null
+    # row value — this guarantees the row.
+    await store.update_resume_context(
+        job.job_id,
+        {"current_module": None, "current_step": "starting",
+         "pages_done": [], "pages_pending": []},
+    )
 
     # Spawn a mirror task to stream progress into the store while the
     # pipeline runs.

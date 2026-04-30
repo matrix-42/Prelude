@@ -921,3 +921,25 @@ class JobStore:
         return QuotaState(provider=row["provider"],
                           available=bool(row["available"]),
                           reset_at=row["reset_at"])
+
+    async def list_unavailable_quotas(self) -> list[QuotaState]:
+        """Return only providers currently marked unavailable.
+
+        The UI quota banner shows when *any* provider is unhealthy, so
+        listing healthy ones is wasted bytes. The wire format is
+        deliberately minimal: `[{provider, reset_at}]`.
+        """
+        return await self._run(self._list_unavailable_quotas_sync)
+
+    def _list_unavailable_quotas_sync(self) -> list[QuotaState]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM quota_state WHERE available = 0 "
+                "ORDER BY provider"
+            ).fetchall()
+        return [
+            QuotaState(provider=r["provider"],
+                       available=False,
+                       reset_at=r["reset_at"])
+            for r in rows
+        ]
