@@ -651,6 +651,86 @@ class JobStore:
                 raise
             return True
 
+    async def rescue_to_pending_urgent(self, job_id: str,
+                                       reason: str = "rescue") -> bool:
+        """Move a RUNNING job back to PENDING (URGENT) for resume, without
+        going through the state-machine retry-count / retry_at gates.
+
+        Used by the executor when a CancelledError fires that wasn't
+        initiated by an explicit user cancel (shutdown drain, API fault,
+        unknown). Bumps requeue_count for poison-pill safety; if the job
+        has been rescued too many times, transitions to FAILED instead.
+
+        Distinct from `transition(RUNNING -> PENDING)` which is the
+        RetryableError path: that one bumps retry_count, requires
+        retry_at, and is meant for transient-error backoff.
+        """
+        return await self._run(
+            self._rescue_to_pending_urgent_sync, job_id, reason,
+        )
+
+    def _rescue_to_pending_urgent_sync(self, job_id: str, reason: str) -> bool:
+        ts = now_aware().isoformat()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT status, requeue_count FROM jobs WHERE job_id=?",
+                    (job_id,),
+                ).fetchone()
+                if row is None or row["status"] != JobStatus.RUNNING.value:
+                    conn.execute("COMMIT")
+                    return False
+
+                new_requeue = (row["requeue_count"] or 0) + 1
+                if new_requeue > POISON_PILL_CAP:
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                           SET status='FAILED',
+                               error='poison_pill_after_resume',
+                               requeue_count=?,
+                               completed_at=?
+                         WHERE job_id=?
+                        """,
+                        (new_requeue, ts, job_id),
+                    )
+                    payload = json.dumps({
+                        "from": "RUNNING", "to": "FAILED",
+                        "reason": "poison_pill",
+                        "requeue_count": new_requeue,
+                    })
+                else:
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                           SET status='PENDING',
+                               priority=?,
+                               trigger='RETRY',
+                               requeue_count=?,
+                               retry_at=NULL,
+                               error=NULL
+                         WHERE job_id=?
+                        """,
+                        (int(Priority.URGENT), new_requeue, job_id),
+                    )
+                    payload = json.dumps({
+                        "from": "RUNNING", "to": "PENDING",
+                        "reason": reason,
+                        "requeue_count": new_requeue,
+                    })
+
+                conn.execute(
+                    "INSERT INTO job_events (job_id, ts, kind, payload) "
+                    "VALUES (?, ?, 'transition', ?)",
+                    (job_id, ts, payload),
+                )
+                conn.execute("COMMIT")
+                return True
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
     async def get_active_jobs(self, job_type: JobType,
                               repo_key: str) -> list[PreludeJob]:
         return await self._run(self._get_active_jobs_sync, job_type, repo_key)
@@ -693,6 +773,26 @@ class JobStore:
         await self._run(self._reconcile_on_startup_sync)
 
     def _reconcile_on_startup_sync(self) -> None:
+        """Rescue every RUNNING row from the previous server lifetime.
+
+        Any RUNNING row at startup means the previous server died
+        before that job reached a terminal state — graceful shutdown
+        path missed it, or the process was killed (-9, OOM, panic),
+        or the API faulted between dequeue and transition. We don't
+        try to distinguish: every RUNNING row is rescued back to
+        PENDING (URGENT) so the executor will pick it up. The
+        handler's disk-authoritative resume skips already-completed
+        work, so re-running is cheap and safe.
+
+        The shutdown_clean flag is recorded for observability (the
+        transition event's `reason` field tells you which path
+        produced the rescue) but does NOT gate behavior anymore.
+
+        Poison-pill: requeue_count is incremented on each rescue.
+        Once it exceeds POISON_PILL_CAP, we stop and mark FAILED to
+        avoid an infinite resume loop on a job that crashes the
+        backend on every dequeue.
+        """
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -702,37 +802,53 @@ class JobStore:
                 clean = bool(state["shutdown_clean"]) if state else False
                 ts = now_aware().isoformat()
                 running = conn.execute(
-                    "SELECT job_id FROM jobs WHERE status='RUNNING'"
+                    "SELECT job_id, requeue_count FROM jobs WHERE status='RUNNING'"
                 ).fetchall()
 
+                rescued = 0
+                poisoned = 0
                 for r in running:
-                    if clean:
+                    new_requeue = (r["requeue_count"] or 0) + 1
+                    reason = "graceful_resume" if clean else "crash_recovery_resume"
+
+                    if new_requeue > POISON_PILL_CAP:
+                        conn.execute(
+                            """
+                            UPDATE jobs
+                               SET status='FAILED',
+                                   error='poison_pill_after_resume',
+                                   requeue_count=?,
+                                   completed_at=?
+                             WHERE job_id=?
+                            """,
+                            (new_requeue, ts, r["job_id"]),
+                        )
+                        payload = json.dumps({
+                            "from": "RUNNING", "to": "FAILED",
+                            "reason": "poison_pill",
+                            "requeue_count": new_requeue,
+                        })
+                        poisoned += 1
+                    else:
                         conn.execute(
                             """
                             UPDATE jobs
                                SET status='PENDING',
                                    priority=?,
                                    trigger='RETRY',
-                                   retry_at=NULL
+                                   requeue_count=?,
+                                   retry_at=NULL,
+                                   error=NULL
                              WHERE job_id=?
                             """,
-                            (int(Priority.URGENT), r["job_id"]),
+                            (int(Priority.URGENT), new_requeue, r["job_id"]),
                         )
-                        payload = json.dumps({"from": "RUNNING", "to": "PENDING",
-                                              "reason": "graceful_resume"})
-                    else:
-                        conn.execute(
-                            """
-                            UPDATE jobs
-                               SET status='FAILED',
-                                   error=COALESCE(error,'crash_recovery'),
-                                   completed_at=?
-                             WHERE job_id=?
-                            """,
-                            (ts, r["job_id"]),
-                        )
-                        payload = json.dumps({"from": "RUNNING", "to": "FAILED",
-                                              "reason": "crash_recovery"})
+                        payload = json.dumps({
+                            "from": "RUNNING", "to": "PENDING",
+                            "reason": reason,
+                            "requeue_count": new_requeue,
+                        })
+                        rescued += 1
                     conn.execute(
                         "INSERT INTO job_events (job_id, ts, kind, payload) "
                         "VALUES (?, ?, 'transition', ?)",
@@ -748,8 +864,9 @@ class JobStore:
                 conn.execute("COMMIT")
                 logger.info(json.dumps({
                     "event": "reconcile_on_startup",
-                    "graceful": clean,
-                    "running_jobs_recovered": len(running),
+                    "graceful_prior_shutdown": clean,
+                    "running_jobs_rescued": rescued,
+                    "poison_pill_failed": poisoned,
                 }))
             except Exception:
                 conn.execute("ROLLBACK")

@@ -217,17 +217,49 @@ async def test_run_retryable_path_sets_pending_with_retry_at(
     assert refreshed.retry_count == 1
 
 
-async def test_run_cancelled_path(executor, store, reset_handlers):
+async def test_run_system_induced_cancel_rescues_to_pending_urgent(
+    executor, store, reset_handlers,
+):
+    """CancelledError NOT preceded by executor.cancel() is treated as
+    system-induced (shutdown drain, API fault, unknown). Job is rescued
+    to PENDING with URGENT priority so the next dequeue picks it up.
+    Disk-authoritative resume in the handler skips already-done work."""
     job = await _new_pending(store)
     await store.transition(job.job_id, JobStatus.RUNNING)
 
-    async def slow(_job, _store):
+    async def cancelled(_job, _store):
         raise asyncio.CancelledError()
-    reset_handlers[JobType.GENERATE_WIKI] = slow
+    reset_handlers[JobType.GENERATE_WIKI] = cancelled
+
+    await executor._run(job)
+    refreshed = await store.get_job(job.job_id)
+    assert refreshed.status == JobStatus.PENDING
+    assert refreshed.priority == Priority.URGENT
+    assert refreshed.trigger == TriggerType.RETRY
+
+
+async def test_run_user_cancelled_marks_terminal(
+    executor, store, reset_handlers,
+):
+    """When executor.cancel() marks the job as user-cancelled BEFORE the
+    CancelledError fires, the run-loop transitions to terminal CANCELLED
+    instead of rescuing."""
+    job = await _new_pending(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+
+    async def cancelled(_job, _store):
+        raise asyncio.CancelledError()
+    reset_handlers[JobType.GENERATE_WIKI] = cancelled
+
+    # Simulate executor.cancel() having flagged this job before _run
+    # catches the CancelledError.
+    executor._user_cancelled.add(job.job_id)
 
     await executor._run(job)
     refreshed = await store.get_job(job.job_id)
     assert refreshed.status == JobStatus.CANCELLED
+    # Set is consumed so a future cancel for the same id starts fresh.
+    assert job.job_id not in executor._user_cancelled
 
 
 async def test_run_completed_clears_provider_unavailable(
@@ -354,41 +386,86 @@ async def test_shutdown_drained_marks_clean(executor, store, reset_handlers):
     assert drained is True
 
 
-async def test_shutdown_timeout_does_not_mark_clean(
-    executor, store, reset_handlers, db_path,
+async def test_shutdown_timeout_still_rescues_inflight(
+    executor, store, reset_handlers,
 ):
-    """Drain timeout → shutdown_clean stays false; reconcile treats as crash."""
+    """Drain timeout → in-flight task gets cancelled → run-loop rescue
+    routes to PENDING URGENT. shutdown_clean is now always marked clean
+    because the rescue path makes resume safe regardless of drain timing.
+    The drained boolean is informational, not a correctness gate."""
     job = await _new_pending(store)
     await store.transition(job.job_id, JobStatus.RUNNING)
 
     async def slow(_job, _store):
-        try:
-            await asyncio.sleep(60)
-        except asyncio.CancelledError:
-            # Even on cancel, simulate a handler that doesn't exit cleanly
-            # within the brief 2s post-cancel grace.
-            await asyncio.sleep(60)
-            raise
-
+        await asyncio.sleep(60)  # too long; will be cancelled by shutdown
     reset_handlers[JobType.GENERATE_WIKI] = slow
 
     fresh = await store.get_job(job.job_id)
     executor._spawn(fresh)
     # Tiny grace so the test is fast.
     drained = await executor.shutdown(grace_seconds=0.05)
-    assert drained is False
+    assert drained is False  # informational
 
-    # Simulate restart with a fresh store on the same DB.
+    # Wait briefly for the cancelled task to write its rescue transition.
+    for _ in range(50):
+        await asyncio.sleep(0.02)
+        if (await store.get_job(job.job_id)).status == JobStatus.PENDING:
+            break
+
+    refreshed = await store.get_job(job.job_id)
+    assert refreshed.status == JobStatus.PENDING
+    assert refreshed.priority == Priority.URGENT
+
+
+async def test_reconcile_rescues_running_after_unclean_shutdown(
+    executor, store, reset_handlers, db_path,
+):
+    """If the previous server died WITHOUT calling shutdown() (kill -9,
+    OOM, panic), shutdown_clean stays false but RUNNING jobs are STILL
+    rescued by reconcile_on_startup — not marked FAILED. The handler's
+    disk-authoritative resume covers the rest."""
+    job = await _new_pending(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+
+    # Don't call executor.shutdown() — simulate a hard crash.
+    # shutdown_clean stays false in the DB.
+
     fresh_store = JobStore(db_path=str(db_path))
     await fresh_store.reconcile_on_startup()
     refreshed = await fresh_store.get_job(job.job_id)
-    # Either RUNNING (still) or CANCELLED (the cancellation propagated). The
-    # important contract: shutdown_clean was NOT set, so reconcile must treat
-    # any RUNNING leftovers as crash. Verify by inspecting the next row.
-    assert refreshed.status in (JobStatus.FAILED, JobStatus.CANCELLED)
-    # If FAILED, the reason should be crash_recovery.
-    if refreshed.status == JobStatus.FAILED:
-        assert refreshed.error == "crash_recovery"
+    assert refreshed.status == JobStatus.PENDING
+    assert refreshed.priority == Priority.URGENT
+    assert refreshed.requeue_count == 1
+    # No spurious crash_recovery error string.
+    assert refreshed.error is None
+
+
+async def test_reconcile_poison_pill_after_too_many_resumes(
+    store, db_path, reset_handlers,
+):
+    """A job that crashes the backend on every dequeue is eventually
+    transitioned to FAILED with reason=poison_pill, not rescued forever."""
+    from api.job_store import POISON_PILL_CAP
+
+    job = await _new_pending(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+
+    # Pre-load requeue_count to one below the cap so a single reconcile
+    # pushes us over. We mutate the row directly since there's no
+    # public setter.
+    import sqlite3
+    with sqlite3.connect(str(db_path)) as c:
+        c.execute(
+            "UPDATE jobs SET requeue_count=? WHERE job_id=?",
+            (POISON_PILL_CAP, job.job_id),
+        )
+        c.commit()
+
+    fresh_store = JobStore(db_path=str(db_path))
+    await fresh_store.reconcile_on_startup()
+    refreshed = await fresh_store.get_job(job.job_id)
+    assert refreshed.status == JobStatus.FAILED
+    assert refreshed.error == "poison_pill_after_resume"
 
 
 async def test_shutdown_no_running_tasks_marks_clean(executor, store):

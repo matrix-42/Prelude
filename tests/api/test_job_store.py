@@ -416,25 +416,36 @@ async def test_reconcile_treats_clean_shutdown_as_resume(store):
     assert out.priority == Priority.URGENT
 
 
-async def test_reconcile_treats_unclean_shutdown_as_crash(store):
+async def test_reconcile_rescues_running_after_unclean_shutdown(store):
+    """Even without mark_clean_shutdown (hard crash, kill -9, OOM, panic),
+    RUNNING jobs are rescued to PENDING URGENT — not failed. The handler's
+    disk-authoritative resume picks up where it left off.
+    Replaces the old "crash → FAILED" contract per user requirement:
+    rescue should handle all unexpected cancel/kill/api fault."""
     job = await _new_job(store)
     await store.transition(job.job_id, JobStatus.RUNNING)
     # No mark_clean_shutdown → next startup sees shutdown_clean=0.
     await store.reconcile_on_startup()
     out = await store.get_job(job.job_id)
-    assert out.status == JobStatus.FAILED
-    assert out.error == "crash_recovery"
+    assert out.status == JobStatus.PENDING
+    assert out.priority == Priority.URGENT
+    assert out.requeue_count == 1
+    # Rescued, not failed — error should be cleared.
+    assert out.error is None
 
 
 async def test_reconcile_resets_shutdown_clean_to_zero(store):
+    """A second reconcile in the same session sees shutdown_clean=0
+    (set false at end of every reconcile) but still rescues RUNNING."""
     await store.mark_clean_shutdown()
     await store.reconcile_on_startup()
-    # Second reconcile in the same "session" must see clean=0 (we crashed since).
     job = await _new_job(store)
     await store.transition(job.job_id, JobStatus.RUNNING)
     await store.reconcile_on_startup()
     out = await store.get_job(job.job_id)
-    assert out.status == JobStatus.FAILED
+    # Rescued, not failed — same rule as the unclean-shutdown case.
+    assert out.status == JobStatus.PENDING
+    assert out.priority == Priority.URGENT
 
 
 # ---------------------------------------------------------------------------

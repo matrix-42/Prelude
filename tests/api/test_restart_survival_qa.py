@@ -48,14 +48,16 @@ async def _new_running(store: JobStore) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Crash recovery: shutdown_clean=false → RUNNING jobs → FAILED.
+# Crash recovery: shutdown_clean=false → RUNNING jobs are RESCUED to
+# PENDING URGENT (per user requirement: rescue should handle all unexpected
+# cancel/kill/api fault). Failure is reserved for the poison-pill cap.
 # ---------------------------------------------------------------------------
 
-async def test_crash_recovery_running_jobs_fail_with_marker(db_path):
-    """Process A leaves the DB without `mark_clean_shutdown`. Process B's
-    `reconcile_on_startup` must move RUNNING jobs to FAILED with
-    error='crash_recovery'.
-    """
+async def test_crash_recovery_rescues_running_jobs_to_pending_urgent(db_path):
+    """Process A leaves the DB without `mark_clean_shutdown` (kill -9, OOM,
+    panic). Process B's `reconcile_on_startup` must rescue RUNNING jobs to
+    PENDING with priority=URGENT — not fail them. Disk-authoritative
+    resume in the handler skips already-completed work."""
     store_a = JobStore(db_path=str(db_path))
     job_id = await _new_running(store_a)
     # Process A "crashes" — never calls mark_clean_shutdown.
@@ -66,9 +68,12 @@ async def test_crash_recovery_running_jobs_fail_with_marker(db_path):
     await store_b.reconcile_on_startup()
 
     refreshed = await store_b.get_job(job_id)
-    assert refreshed.status == JobStatus.FAILED
-    assert refreshed.error == "crash_recovery"
-    assert refreshed.completed_at is not None
+    assert refreshed.status == JobStatus.PENDING
+    assert refreshed.priority == Priority.URGENT
+    assert refreshed.requeue_count == 1
+    # Rescued, not failed — error must be cleared.
+    assert refreshed.error is None
+    assert refreshed.completed_at is None
 
 
 # ---------------------------------------------------------------------------
@@ -134,8 +139,11 @@ async def test_reconcile_writes_transition_event_for_each_recovered_job(db_path)
 # ---------------------------------------------------------------------------
 
 async def test_reconcile_resets_shutdown_clean_for_new_session(db_path):
-    """After reconcile, the next crash (no mark_clean_shutdown) must be
-    recognized as such — even if the prior session was clean.
+    """After reconcile, the second restart (no mark_clean_shutdown in
+    between) must still rescue RUNNING jobs — shutdown_clean is reset by
+    every reconcile, but the contract is "always rescue". The flag is
+    informational (recorded in the transition event's reason), not a
+    correctness gate.
     """
     store_a = JobStore(db_path=str(db_path))
     job_id_1 = await _new_running(store_a)
@@ -145,7 +153,6 @@ async def test_reconcile_resets_shutdown_clean_for_new_session(db_path):
     # Restart 1 — graceful path.
     store_b = JobStore(db_path=str(db_path))
     await store_b.reconcile_on_startup()
-    # job_1 should be PENDING(URGENT, RETRY).
     refreshed_1 = await store_b.get_job(job_id_1)
     assert refreshed_1.status == JobStatus.PENDING
 
@@ -153,13 +160,13 @@ async def test_reconcile_resets_shutdown_clean_for_new_session(db_path):
     job_id_2 = await _new_running(store_b)
     del store_b
 
-    # Restart 2 — crash path. shutdown_clean must have been reset to 0
-    # by reconcile_on_startup in store_b, so this restart sees a crash.
+    # Restart 2 — shutdown_clean was reset to 0 by reconcile in store_b,
+    # so this is the unclean path. Per the new rule, still rescue.
     store_c = JobStore(db_path=str(db_path))
     await store_c.reconcile_on_startup()
     refreshed_2 = await store_c.get_job(job_id_2)
-    assert refreshed_2.status == JobStatus.FAILED
-    assert refreshed_2.error == "crash_recovery"
+    assert refreshed_2.status == JobStatus.PENDING
+    assert refreshed_2.priority == Priority.URGENT
 
 
 # ---------------------------------------------------------------------------
@@ -295,9 +302,11 @@ async def test_scheduler_does_not_promote_during_executor_drain(db_path):
     )
 
 
-async def test_after_crash_recovery_same_params_can_start_fresh(db_path):
-    """The crash-recovered FAILED job is no longer "active" (PENDING/RUNNING/
-    RATE_LIMITED), so a new POST with the same params must succeed (no 409).
+async def test_after_rescue_same_params_idempotent_returns_rescued(db_path):
+    """The rescued job is now PENDING (active), so a new POST with the same
+    params must be IDEMPOTENT and return the rescued job — not create a
+    duplicate. This is the right outcome: the user just gets the existing
+    in-flight work re-attached, no rework, no 409.
     """
     store_a = JobStore(db_path=str(db_path))
     crashed_id = await _new_running(store_a)
@@ -305,12 +314,14 @@ async def test_after_crash_recovery_same_params_can_start_fresh(db_path):
 
     store_b = JobStore(db_path=str(db_path))
     await store_b.reconcile_on_startup()
-    assert (await store_b.get_job(crashed_id)).status == JobStatus.FAILED
+    rescued = await store_b.get_job(crashed_id)
+    assert rescued.status == JobStatus.PENDING
+    assert rescued.priority == Priority.URGENT
 
-    # Same params → must create a fresh job, not 409 against the crashed one.
-    new_job = await store_b.create_job(
+    # Same params → must return the rescued job (idempotent), not a new id.
+    same = await store_b.create_job(
         job_type=JobType.GENERATE_WIKI, repo_key=REPO,
         trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
         provider=PROVIDER, params=PARAMS,
     )
-    assert new_job.job_id != crashed_id
+    assert same.job_id == crashed_id

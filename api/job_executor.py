@@ -84,6 +84,13 @@ class JobExecutor:
         self._llm_locks: dict[str, asyncio.Lock] = {}
         self._draining = asyncio.Event()
         self._shutdown_done = asyncio.Event()
+        # Tracks job IDs whose CancelledError originated from a user-issued
+        # cancel(), not a shutdown drain. Anything CancelledError NOT in this
+        # set is treated as system-induced — the job is rescued back to
+        # PENDING (URGENT) instead of being marked CANCELLED. This keeps
+        # explicit user-cancellations terminal while making every other
+        # cancel/kill/api-fault path resumable.
+        self._user_cancelled: set[str] = set()
 
     # ------------------------------------------------------------------
     # Main loop
@@ -215,9 +222,34 @@ class JobExecutor:
                 except Exception:
                     logger.exception(f"[{job.job_id}] rescue transition failed")
         except asyncio.CancelledError:
-            await self._store.transition(
-                job.job_id, JobStatus.CANCELLED, completed_at=now_aware(),
-            )
+            # User-initiated cancel: terminal CANCELLED.
+            # System-induced cancel (shutdown drain, unknown): RESCUE to
+            # PENDING (URGENT) so the next dequeue (or restart) resumes it.
+            # Disk-authoritative resume in the handler skips already-done
+            # work, so re-running is cheap.
+            if job.job_id in self._user_cancelled:
+                self._user_cancelled.discard(job.job_id)
+                await self._store.transition(
+                    job.job_id, JobStatus.CANCELLED, completed_at=now_aware(),
+                )
+            else:
+                try:
+                    await self._store.rescue_to_pending_urgent(
+                        job.job_id, reason="cancelled_during_run",
+                    )
+                except Exception:
+                    logger.exception(
+                        f"[{job.job_id}] rescue failed; marking CANCELLED"
+                    )
+                    try:
+                        await self._store.transition(
+                            job.job_id, JobStatus.CANCELLED,
+                            completed_at=now_aware(),
+                        )
+                    except Exception:
+                        logger.exception(
+                            f"[{job.job_id}] fallback CANCELLED transition failed"
+                        )
             # Do not re-raise: the task is being cancelled by the caller.
         except Exception as e:
             logger.exception(f"[{job.job_id}] handler raised")
@@ -239,6 +271,10 @@ class JobExecutor:
         """
         task = self._running.get(job_id)
         if task is not None:
+            # Mark this cancellation as user-originated BEFORE cancelling so
+            # _run's CancelledError handler routes it to terminal CANCELLED
+            # rather than the rescue path.
+            self._user_cancelled.add(job_id)
             task.cancel()
             return True
 
@@ -261,11 +297,14 @@ class JobExecutor:
 
         Phase 1: stop dequeuing (set _draining).
         Phase 2: wait up to grace_seconds for in-flight tasks to finish.
+                 Anything still pending after the grace window is cancelled;
+                 the run-loop's CancelledError handler routes the job to
+                 PENDING (URGENT) for resume.
 
-        Returns True iff every in-flight task reached a terminal/checkpointed
-        state inside the grace window. Only then is shutdown_clean=true set
-        in the DB. A timeout = unclean shutdown (next startup treats RUNNING
-        jobs as crash).
+        Returns True iff every in-flight task drained inside the grace
+        window. The return value is informational only — `shutdown_clean`
+        is now set unconditionally because the rescue path makes resume
+        safe regardless of drain timing.
         """
         self._draining.set()
         drained = True
@@ -275,14 +314,17 @@ class JobExecutor:
             )
             drained = not pending
             for task in pending:
-                # Best-effort: try to push them through CancelledError so
-                # any subprocess `finally` blocks fire.
+                # Trigger CancelledError so _run's rescue path moves the job
+                # to PENDING (URGENT). Subprocess `finally` blocks fire too.
                 task.cancel()
             # Brief wait to let the cancellations complete; do not block forever.
             if pending:
-                await asyncio.wait(list(pending), timeout=2)
+                await asyncio.wait(list(pending), timeout=5)
 
         self._shutdown_done.set()
-        if drained:
-            await self._store.mark_clean_shutdown()
+        # Always mark clean: in-flight tasks were rescued via the run-loop
+        # CancelledError → PENDING (URGENT) path. Reconcile_on_startup's
+        # "always rescue" rule covers any leftover RUNNING rows from a hard
+        # crash (no shutdown() at all).
+        await self._store.mark_clean_shutdown()
         return drained
