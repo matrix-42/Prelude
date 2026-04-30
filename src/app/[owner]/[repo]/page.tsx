@@ -16,6 +16,7 @@ import { useParams, useSearchParams } from 'next/navigation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FaBitbucket, FaBookOpen, FaComments, FaDownload, FaExclamationTriangle, FaFileExport, FaFolder, FaGithub, FaGitlab, FaHome, FaSync, FaTimes, FaTrashAlt } from 'react-icons/fa';
 import { FullRegenModal } from '@/components/jobs/FullRegenModal';
+import { IdempotencyConflictModal } from '@/components/jobs/IdempotencyConflictModal';
 // Define the WikiSection and WikiStructure types directly in this file
 // since the imported types don't have the sections and rootSections properties
 interface WikiSection {
@@ -328,6 +329,14 @@ export default function RepoWikiPage() {
   // through ModelSelectionModal and the legacy /api/wiki/generate
   // resume-from-disk path).
   const [showFullRegenModal, setShowFullRegenModal] = useState(false);
+  // Idempotency conflict on POST /api/wiki/generate — populated when the
+  // backend returns 409 because an active job for this (repo, params)
+  // already exists with different params.
+  const [idempotencyConflict, setIdempotencyConflict] = useState<{
+    existing_job_id: string;
+    existing_params: Record<string, unknown>;
+    attempted_params: Record<string, unknown>;
+  } | null>(null);
 
   // Backend-driven context generation
   const startBackendGeneration = useCallback(async () => {
@@ -367,6 +376,24 @@ export default function RepoWikiPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
       });
+
+      // 409 — an active job for this repo exists with different params.
+      // Surface the IdempotencyConflictModal so the user can decide
+      // whether to view the existing job or cancel and start fresh.
+      if (response.status === 409) {
+        const body = await response.json().catch(() => ({}));
+        const detail = body?.detail ?? {};
+        if (detail?.error === 'idempotency_conflict' && detail?.existing_job_id) {
+          setIdempotencyConflict({
+            existing_job_id: detail.existing_job_id,
+            existing_params: detail.existing_params ?? {},
+            attempted_params: requestBody as Record<string, unknown>,
+          });
+          setIsLoading(false);
+          setLoadingMessage(undefined);
+          return;
+        }
+      }
 
       if (!response.ok) {
         throw new Error(`Failed to start generation: ${response.status}`);
@@ -1280,6 +1307,20 @@ export default function RepoWikiPage() {
         authCode={authCode}
         setAuthCode={setAuthCode}
         isAuthLoading={isAuthLoading}
+      />
+
+      {/* 409 idempotency-conflict modal — opened when POST
+          /api/wiki/generate returns 409 because an active job for
+          this (repo_key, params) already exists. */}
+      <IdempotencyConflictModal
+        conflict={idempotencyConflict}
+        onClose={() => setIdempotencyConflict(null)}
+        onCancelAndRetry={async () => {
+          // After the existing job is cancelled (handled inside the
+          // modal), retry the original generation.
+          setIdempotencyConflict(null);
+          await startBackendGeneration();
+        }}
       />
 
       {/* FULL_REGEN destructive-rebuild modal. */}
