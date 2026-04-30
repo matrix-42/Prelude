@@ -334,6 +334,16 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                 [unquote(d) for d in request.excluded_dirs.split('\n') if d.strip()]
                 if request.excluded_dirs else None
             ),
+            include=(
+                # Honor user-supplied `included_dirs` at the multi-module
+                # discovery boundary. Without this, multi-module runs walk
+                # every qualifying child directory regardless of what the
+                # user asked to scope to. User-reported (2026-04-29):
+                # included_dirs="captive-portal\ndevice-support" was being
+                # dropped and the run went to "Module common (4445 files)".
+                [unquote(d) for d in request.included_dirs.split('\n') if d.strip()]
+                if request.included_dirs else None
+            ),
         )
         if len(_modules) >= 2:
             logger.info(
