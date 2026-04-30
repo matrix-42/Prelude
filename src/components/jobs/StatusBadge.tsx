@@ -1,5 +1,6 @@
 import React from 'react';
 import { JobStatus } from '@/types/jobs';
+import { RateLimitCountdown } from './RateLimitCountdown';
 
 const STATUS_CLASSES: Record<JobStatus, string> = {
   PENDING:      'bg-gray-200 text-gray-800 dark:bg-gray-700 dark:text-gray-200',
@@ -19,14 +20,27 @@ const STATUS_LABELS: Record<JobStatus, string> = {
   CANCELLED:    'cancelled',
 };
 
-export function StatusBadge({ status }: { status: JobStatus }) {
+export function StatusBadge({
+  status,
+  retryAt,
+}: {
+  status: JobStatus;
+  /** When status==RATE_LIMITED, render an inline countdown to retry_at. */
+  retryAt?: string | null;
+}) {
   return (
     <span
       data-testid="status-badge"
       data-status={status}
-      className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${STATUS_CLASSES[status]}`}
+      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-xs font-medium ${STATUS_CLASSES[status]}`}
     >
-      {STATUS_LABELS[status]}
+      <span>{STATUS_LABELS[status]}</span>
+      {status === 'RATE_LIMITED' && retryAt && (
+        <span className="opacity-80">·</span>
+      )}
+      {status === 'RATE_LIMITED' && retryAt && (
+        <RateLimitCountdown retryAt={retryAt} prefix="" />
+      )}
     </span>
   );
 }

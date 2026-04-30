@@ -166,7 +166,9 @@ export function JobsTable({
                     <td className="px-3 py-2 text-xs">{job.repo_key}</td>
                   )}
                   <td className="px-3 py-2 text-xs">{job.job_type}</td>
-                  <td className="px-3 py-2"><StatusBadge status={job.status} /></td>
+                  <td className="px-3 py-2">
+                    <StatusBadge status={job.status} retryAt={job.retry_at} />
+                  </td>
                   <td className="px-3 py-2 text-xs text-gray-600 dark:text-gray-400">
                     <RelativeTime iso={job.started_at ?? job.created_at} />
                   </td>

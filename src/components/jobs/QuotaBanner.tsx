@@ -3,7 +3,7 @@
 import React from 'react';
 import Link from 'next/link';
 import { useQuota } from '@/hooks/useQuota';
-import { RelativeTime } from './RelativeTime';
+import { RateLimitCountdown } from './RateLimitCountdown';
 
 
 /**
@@ -29,9 +29,9 @@ export function QuotaBanner() {
       <span className="flex-1">
         {unavailable.length === 1 ? (
           <>
-            <strong>{unavailable[0].provider}</strong> quota reset{' '}
+            <strong>{unavailable[0].provider}</strong> quota resumes{' '}
             {unavailable[0].reset_at
-              ? <RelativeTime iso={unavailable[0].reset_at} />
+              ? <RateLimitCountdown retryAt={unavailable[0].reset_at} prefix="in " />
               : 'soon'}
             {' '}— pending jobs will resume automatically.
           </>
@@ -43,7 +43,7 @@ export function QuotaBanner() {
                 {i > 0 ? ', ' : ''}
                 {q.provider}
                 {q.reset_at && (
-                  <> (<RelativeTime iso={q.reset_at} />)</>
+                  <> (<RateLimitCountdown retryAt={q.reset_at} prefix="in " />)</>
                 )}
               </span>
             ))}

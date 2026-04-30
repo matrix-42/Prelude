@@ -6,6 +6,7 @@ import { useJob } from '@/hooks/useJobs';
 import { StatusBadge } from './StatusBadge';
 import { ProgressBar } from './ProgressBar';
 import { RelativeTime } from './RelativeTime';
+import { RateLimitCountdown } from './RateLimitCountdown';
 import { EventTimeline } from './EventTimeline';
 import { cancelJob, resumeJob, retryJob } from '@/utils/jobActions';
 
@@ -59,7 +60,7 @@ export function JobDetailDrawer({ jobId, onClose, onRetried }: JobDetailDrawerPr
           <h2 className="text-sm font-semibold text-gray-700 dark:text-gray-200 truncate flex-1">
             Job <span className="font-mono">{jobId.slice(0, 8)}…</span>
           </h2>
-          {job && <StatusBadge status={job.status} />}
+          {job && <StatusBadge status={job.status} retryAt={job.retry_at} />}
           <button
             type="button"
             data-testid="drawer-close"
@@ -79,6 +80,9 @@ export function JobDetailDrawer({ jobId, onClose, onRetried }: JobDetailDrawerPr
 
         {job && (
           <>
+            {job.status === 'RATE_LIMITED' && job.retry_at && (
+              <RateLimitBanner retryAt={job.retry_at} />
+            )}
             <SummarySection job={job} />
             <ActionsSection
               job={job}
@@ -107,6 +111,28 @@ export function JobDetailDrawer({ jobId, onClose, onRetried }: JobDetailDrawerPr
           </>
         )}
       </aside>
+    </div>
+  );
+}
+
+
+function RateLimitBanner({ retryAt }: { retryAt: string }) {
+  return (
+    <div
+      data-testid="rate-limit-banner"
+      role="status"
+      className="mx-4 mt-3 mb-1 px-3 py-2.5 rounded border border-amber-300 bg-amber-50 dark:bg-amber-900/30 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs flex items-center gap-2"
+    >
+      <span aria-hidden>⏳</span>
+      <span className="flex-1">
+        Rate-limited. Will auto-resume in{' '}
+        <RateLimitCountdown
+          retryAt={retryAt}
+          prefix=""
+          duePrefix="now"
+        />
+        .
+      </span>
     </div>
   );
 }
