@@ -5,22 +5,16 @@ import { usePathname } from 'next/navigation';
 
 
 /**
- * Compact nav strip for the durable-job UI surfaces. Renders on every
- * page via the layout. Three slots: Home (logo), Jobs, Schedules.
+ * Compact nav strip for the durable-job UI surfaces. Renders on
+ * every page via the layout. Three slots: Home, Jobs, Schedules.
  *
- * Active route gets an underline. Hidden on /[owner]/[repo]/* deep
- * pages where it would collide with the wiki's existing toolbar —
- * users on those pages can use the back button.
+ * Active route gets an underline. Visible on repo pages too — users
+ * mid-wiki need an obvious way to reach /jobs and /schedules without
+ * relying on browser-back. The previous "hide on /[owner]/[repo]"
+ * rule was the wrong UX call (resolved UI-Q5 in QA_HANDOFF.md).
  */
 export function TopNav() {
   const pathname = usePathname() ?? '/';
-
-  // Don't render on deep wiki / workshop / slides pages.
-  // Top-level routes (/, /jobs, /schedules) get the strip; nested
-  // /[owner]/[repo]/... do not.
-  if (/^\/[^/]+\/[^/]+(?:\/.*)?$/.test(pathname) && pathname !== '/jobs' && pathname !== '/schedules') {
-    return null;
-  }
 
   const items: Array<{ href: string; label: string }> = [
     { href: '/', label: 'Home' },

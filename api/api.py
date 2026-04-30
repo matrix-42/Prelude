@@ -782,7 +782,39 @@ async def trigger_job(job_type: str, body: _TriggerBody):
         except Exception:
             saved_params = {}
 
-    merged_params = {**saved_params, **(body.params or {})}
+    # Backstop: every job-type handler we have today needs at least
+    # owner/repo/repo_type/language to do anything useful. Those are
+    # fully derivable from repo_key — derive them once and inject if
+    # the body+schedule didn't supply them, so a UI button that POSTs
+    # only `{repo_key}` (AutoUpdateCard's Run now, FullRegenModal's
+    # confirm) gets a runnable params dict instead of a Pydantic
+    # validation error 5 layers deep in the handler.
+    derived: dict = {}
+    try:
+        rt, ow, rp, lg = parse_repo_key(body.repo_key)
+        derived = {"repo_type": rt, "owner": ow, "repo": rp, "language": lg}
+    except ValueError:
+        # Malformed repo_key — let the handler surface the error.
+        pass
+
+    # `local_path` (and any other site-specific fields like
+    # `excluded_dirs`, `custom_guidance`) are not derivable. Pull
+    # them from the most-recent job for this repo_key — that job's
+    # params were a complete request, so reusing them here gives
+    # us the original onboarding context. Lowest precedence; later
+    # sources overwrite.
+    history_params: dict = {}
+    history = await store.list_jobs(repo_key=body.repo_key, limit=1)
+    if history:
+        try:
+            history_params = json.loads(history[0].params or "{}")
+        except Exception:
+            history_params = {}
+
+    # Precedence (highest → lowest): body > schedule > history > derived.
+    merged_params = {
+        **derived, **history_params, **saved_params, **(body.params or {}),
+    }
     if "provider" not in merged_params:
         merged_params["provider"] = os.environ.get(
             "PRELUDE_DEFAULT_PROVIDER", "claude-code-subscription",

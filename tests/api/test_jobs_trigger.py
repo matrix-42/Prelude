@@ -168,6 +168,72 @@ async def test_trigger_different_params_returns_409(lifespan_client):
     proceed.set()
 
 
+async def test_trigger_with_only_repo_key_derives_params_from_history(lifespan_client):
+    """User-reported bug: AutoUpdateCard's Run now and FullRegenModal's
+    confirm POST `{repo_key}` only — no params. The trigger endpoint
+    must produce a runnable params dict from saved schedule, prior job
+    history, and repo_key parsing — not return Pydantic validation
+    errors from a handler-deep failure mode.
+    """
+    client = lifespan_client["client"]
+    app = lifespan_client["app"]
+    store = app.state.store
+
+    captured: dict = {}
+    proceed = asyncio.Event()
+
+    async def stub(_job, _store):
+        captured["params"] = _job.params_dict()
+        await proceed.wait()
+    _install(app, stub)
+
+    # Seed history: a prior job with the full onboarding params.
+    full_params = {
+        **PARAMS_BASE,
+        "custom_guidance": "from history",
+        "excluded_dirs": "vendor",
+    }
+    await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO_KEY,
+        trigger=TriggerType.MANUAL, priority=Priority.HIGH,
+        provider=PROVIDER, params=full_params,
+    )
+
+    # Trigger with bare body — only repo_key.
+    resp = await client.post(
+        "/api/jobs/trigger/STALE_UPDATE",
+        json={"repo_key": REPO_KEY},
+    )
+    assert resp.status_code == 200, resp.text
+    job_id = resp.json()["job_id"]
+
+    # Wait briefly for the executor to pick up and call our stub.
+    for _ in range(60):
+        await asyncio.sleep(0.05)
+        if "params" in captured:
+            break
+    assert "params" in captured, "stub never ran"
+
+    p = captured["params"]
+    # Derived from repo_key:
+    assert p["owner"] == "alice"
+    assert p["repo"] == "myrepo"
+    assert p["repo_type"] == "local"
+    assert p["language"] == "en"
+    # Pulled from history:
+    assert p["local_path"] == "/tmp/x"
+    assert p["custom_guidance"] == "from history"
+    assert p["excluded_dirs"] == "vendor"
+    # Provider default:
+    assert p["provider"] == PROVIDER
+
+    proceed.set()
+
+    # And separately verify the detail endpoint returns a non-empty params.
+    detail = (await client.get(f"/api/jobs/{job_id}")).json()
+    assert detail["params"]["local_path"] == "/tmp/x"
+
+
 async def test_trigger_priority_override(lifespan_client):
     client = lifespan_client["client"]
     app = lifespan_client["app"]
