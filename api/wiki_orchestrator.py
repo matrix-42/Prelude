@@ -204,6 +204,12 @@ async def _generate_module(
     status = "completed"
     error: str | None = None
     pages_done = 0
+    # Multi-module is single-layer by design: a module's sub-dirs are
+    # folders/packages, not their own nested wikis. Setting this flag
+    # makes run_wiki_generation skip its multi-module branch even if the
+    # module's tree happens to have ≥2 qualifying children.
+    from api.wiki_generator import INSIDE_MULTI_MODULE
+    _token = INSIDE_MULTI_MODULE.set(True)
     try:
         await _generate_single_repo(params=params, progress_cb=None)
     except asyncio.CancelledError:
@@ -212,6 +218,8 @@ async def _generate_module(
     except Exception as exc:
         status = "failed"
         error = str(exc)
+    finally:
+        INSIDE_MULTI_MODULE.reset(_token)
 
     sub_job = _legacy_jobs.get(legacy_id)
     pages_done = sub_job.pages_completed if sub_job else 0
@@ -308,6 +316,21 @@ async def run_multi_module_wiki(
     wiki_root = Path(wiki_storage.get_storage_dir(
         request.owner, request.repo, request.repo_type, request.language
     ))
+
+    # Ensure generation.yaml exists at the wiki root. list_all_wikis()
+    # uses this file as the marker that a directory is a multi-module
+    # wiki — without it, completed wikis don't appear on the home page.
+    gen_path = wiki_root / "generation.yaml"
+    if not gen_path.is_file():
+        wm.write_generation_yaml(
+            gen_path,
+            wm._default_generation_plan(
+                owner=request.owner, repo=request.repo,
+                repo_type=request.repo_type,
+                repo_path=Path(repo_path), language=request.language,
+                branch=(git_info or {}).get("branch") if git_info else None,
+            ),
+        )
 
     logger.info(
         f"[{job_id}] Multi-module: {len(to_generate)} modules, "

@@ -22,6 +22,7 @@ All storage helpers live in api/wiki_storage.py
 """
 
 import asyncio
+import contextvars
 import logging
 import os
 import re
@@ -33,6 +34,16 @@ from typing import Dict, Optional, Any
 from urllib.parse import unquote
 
 from pydantic import BaseModel
+
+
+# Context flag: set to True by the multi-module orchestrator before it
+# calls _generate_single_repo for an inner module. Read by
+# run_wiki_generation to suppress recursive multi-module dispatch — a
+# module's sub-directories are treated as folders/packages, not as
+# their own nested wikis. Multi-module is single-layer by design.
+INSIDE_MULTI_MODULE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "INSIDE_MULTI_MODULE", default=False
+)
 
 from api import wiki_storage
 from api import wiki_prompts
@@ -345,7 +356,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                 if request.included_dirs else None
             ),
         )
-        if len(_modules) >= 2:
+        if len(_modules) >= 2 and not INSIDE_MULTI_MODULE.get():
             logger.info(
                 f"[{job_id}] Multi-module repo detected: "
                 f"{[m['display_name'] for m in _modules]}"
