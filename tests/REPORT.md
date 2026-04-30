@@ -5,10 +5,10 @@
 
 ## Summary
 
-Last run: **260 passed, 0 failed, 0 skipped.**
+Last run: **281 passed, 0 failed, 0 skipped.**
 
-- Impl-owned: 117 tests across 7 files.
-- QA-owned: 143 tests across 20 files (`*_qa.py`) + 31 E2E skeletons across 4 spec files (Phase A, all `test.skip` pending frontend).
+- Impl-owned: 132 tests across 8 files (added test_source_file_index.py in slice 11).
+- QA-owned: 149 tests across 21 files (`*_qa.py`) + 31 E2E skeletons across 4 spec files (Phase A, all `test.skip` pending frontend).
 
 ## Coverage by area
 
