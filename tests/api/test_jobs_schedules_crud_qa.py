@@ -235,13 +235,48 @@ async def test_put_schedule_toggles_enabled(client, app, store):
     assert listed[0]["enabled"] is False
 
 
-async def test_put_schedule_unknown_repo_returns_404(client, app, store):
+async def test_put_schedule_unknown_repo_with_cron_upserts(client, app, store):
+    """Contract change in commit `6058554`: PUT now has upsert semantics —
+    AutoUpdateCard's "Enable auto-update" click on a fresh repo is the
+    first PUT for that (job_type, repo_key), so a 404 was wrong UX. With
+    `cron` provided the endpoint creates the row and returns 200.
+    """
     app.state.store = store
     resp = await client.put(
         "/api/schedules/GENERATE_WIKI/local__nobody__nothing__en",
         json={"cron": "0 2 * * *"},
     )
-    assert resp.status_code == 404
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    # Either {status: "created"} (per impl) or {status: "updated"} —
+    # accept both shapes.
+    assert body.get("status") in ("created", "updated")
+    # Round-trip: the schedule now exists.
+    listed = (await client.get("/api/schedules")).json()
+    found = next(
+        (s for s in listed
+         if s["job_type"] == "GENERATE_WIKI"
+         and s["repo_key"] == "local__nobody__nothing__en"),
+        None,
+    )
+    assert found is not None
+    assert found["cron"] == "0 2 * * *"
+
+
+async def test_put_schedule_unknown_repo_without_cron_returns_400(
+    client, app, store,
+):
+    """Upsert needs `cron` to create a new row; PUT without cron AND
+    without an existing row → 400 (can't create from nothing).
+    Defends against the silent no-op that an `enabled`-only PUT against
+    a missing schedule would otherwise produce.
+    """
+    app.state.store = store
+    resp = await client.put(
+        "/api/schedules/GENERATE_WIKI/local__nobody__nothing__en",
+        json={"enabled": True},
+    )
+    assert resp.status_code == 400
 
 
 # ---------------------------------------------------------------------------
