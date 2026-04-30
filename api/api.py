@@ -259,31 +259,18 @@ async def export_wiki(request: WikiExportRequest):
         logger.error(error_msg)
         raise HTTPException(status_code=500, detail=error_msg)
 
-_DEFAULT_LOCAL_REPO_ROOTS = (
-    "~/git", "~/code", "~/IdeaProjects",
-    "~/projects", "~/src", "~/work", "~/workspace",
-    "~/Documents/code", "~/Documents/projects",
-)
-
-
 def _allowed_local_repo_roots() -> list[str]:
-    """Realpath'd allow-list of root directories that `/local_repo/structure`
-    is permitted to walk.
+    """Realpath'd allow-list of root directories from
+    `PRELUDE_LOCAL_REPO_ROOTS` (colon-separated, PATH-style).
 
-    Configured via `PRELUDE_LOCAL_REPO_ROOTS` (colon-separated, like PATH).
-    Falls back to a conservative default of common dev-repo locations.
-
-    Symlinks in the configured roots are resolved with `realpath` so that
-    `<root>/symlink_to_etc` cannot escape the allow-list.
+    Returns an empty list if the env var is unset — in that case the
+    caller falls back to the home-dir-minus-hidden-dirs rule. Used by
+    callers that want the explicit list (e.g. for the 403 response body
+    `configured_roots` field).
     """
-    raw = os.environ.get("PRELUDE_LOCAL_REPO_ROOTS")
-    candidates = (
-        [p for p in raw.split(":") if p]
-        if raw
-        else list(_DEFAULT_LOCAL_REPO_ROOTS)
-    )
+    raw = os.environ.get("PRELUDE_LOCAL_REPO_ROOTS") or ""
     out: list[str] = []
-    for c in candidates:
+    for c in (p for p in raw.split(":") if p):
         try:
             out.append(os.path.realpath(os.path.expanduser(c)))
         except Exception:  # malformed path; skip silently
@@ -292,17 +279,51 @@ def _allowed_local_repo_roots() -> list[str]:
 
 
 def _is_within_allowed_local_repo_root(path: str) -> bool:
-    """True if `path`, after realpath + expanduser, is equal to or under
-    one of the configured allow-list roots. The realpath step defeats
-    symlink-traversal attempts (`~/code/sneaky_symlink_to_/etc`)."""
+    """Decide whether `path` is reachable through `/local_repo/structure`.
+
+    Two modes:
+
+    1. **Explicit env list** — if `PRELUDE_LOCAL_REPO_ROOTS` is set, the
+       allow-list IS that list (after `realpath` + `expanduser`). Any
+       path outside is denied. Useful when the user wants to extend
+       beyond home (e.g. `/Volumes/external_drive/code`) or restrict
+       to a single subtree.
+
+    2. **Default — anywhere under `$HOME` except hidden directories.**
+       A path is allowed iff its `realpath` is `$HOME` or under it AND
+       no path segment from `$HOME` downward starts with `.`. This
+       blocks `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`, `~/.kube`,
+       `~/.docker`, etc. — where credentials live by Unix convention —
+       while allowing any folder layout the user actually picks for
+       their repos. Principled rule, no arbitrary dev-folder list.
+
+    `realpath` is used everywhere so symlinks (e.g. inside `~/code/`
+    pointing at `/etc`) cannot escape.
+    """
     try:
         real = os.path.realpath(os.path.expanduser(path))
     except Exception:
         return False
-    for root in _allowed_local_repo_roots():
-        if real == root or real.startswith(root + os.sep):
-            return True
-    return False
+
+    # Mode 1: explicit env wins.
+    explicit = _allowed_local_repo_roots()
+    if explicit:
+        for root in explicit:
+            if real == root or real.startswith(root + os.sep):
+                return True
+        return False
+
+    # Mode 2: default = $HOME minus hidden subdirectories.
+    try:
+        home = os.path.realpath(os.path.expanduser("~"))
+    except Exception:
+        return False
+    if not (real == home or real.startswith(home + os.sep)):
+        return False
+    rel = os.path.relpath(real, home)
+    if rel == ".":
+        return True
+    return not any(part.startswith(".") for part in rel.split(os.sep))
 
 
 @app.get("/local_repo/structure")
@@ -329,14 +350,19 @@ async def get_local_repo_structure(path: str = Query(None, description="Path to 
         )
 
     if not _is_within_allowed_local_repo_root(path):
-        return JSONResponse(
-            status_code=403,
-            content={
+        explicit = _allowed_local_repo_roots()
+        if explicit:
+            detail = {
                 "error": "Path is outside the configured local-repo allow-list.",
-                "configured_roots": _allowed_local_repo_roots(),
-                "hint": "Set PRELUDE_LOCAL_REPO_ROOTS=<colon-separated paths> to extend.",
-            },
-        )
+                "configured_roots": explicit,
+                "hint": "PRELUDE_LOCAL_REPO_ROOTS is set; this path is not under any of those roots.",
+            }
+        else:
+            detail = {
+                "error": "Path is not under your home directory or is under a hidden directory (e.g. ~/.ssh, ~/.aws).",
+                "hint": "By default only paths under $HOME excluding hidden subdirs are allowed. Set PRELUDE_LOCAL_REPO_ROOTS=<colon-separated paths> to override.",
+            }
+        return JSONResponse(status_code=403, content=detail)
 
     try:
         logger.info(f"Processing local repository at: {path}")
