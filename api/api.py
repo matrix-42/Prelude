@@ -909,6 +909,74 @@ async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
     return {"status": "updated"}
 
 
+@app.get("/api/cron/preview")
+async def preview_cron(cron: str = Query(..., description="Cron expression to validate"),
+                       tz: Optional[str] = Query(None, description="IANA timezone, default = PRELUDE_TIMEZONE")):
+    """Validate a cron expression and return its next fire time + a
+    human-readable description. Used by the UI's CronInput component
+    to give users live feedback as they type.
+
+    Returns:
+      200 {valid: true, next_fire: <iso>, next_fire_in_seconds: <int>, description: <str>}
+      200 {valid: false, error: <str>} (200, NOT 422 — the endpoint is a
+          validator-as-a-service and the typed-and-still-typing UX
+          doesn't want flashes of error toasts).
+    """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from croniter import croniter
+    try:
+        zone = ZoneInfo(tz) if tz else None
+    except Exception:
+        zone = None
+    if zone is None:
+        from api.job_model import system_tz
+        zone = system_tz()
+
+    now = datetime.now(tz=zone)
+    try:
+        it = croniter(cron, now)
+        next_fire = it.get_next(datetime)
+        if next_fire.tzinfo is None:
+            next_fire = next_fire.replace(tzinfo=zone)
+        delta = int((next_fire - now).total_seconds())
+        # Best-effort human description: croniter doesn't ship one,
+        # so synthesise a minimal one for common shapes; otherwise
+        # echo the expression.
+        return {
+            "valid": True,
+            "next_fire": next_fire.isoformat(),
+            "next_fire_in_seconds": max(0, delta),
+            "description": _human_cron(cron),
+        }
+    except Exception as exc:
+        return {"valid": False, "error": str(exc)}
+
+
+def _human_cron(cron: str) -> str:
+    """Cheap human-readable description for the most common patterns.
+    Falls back to echoing the expression when no template matches."""
+    parts = cron.split()
+    if len(parts) != 5:
+        return cron
+    minute, hour, dom, mon, dow = parts
+    # 02:00 every day
+    if dom == "*" and mon == "*" and dow == "*" and minute.isdigit() and hour.isdigit():
+        return f"every day at {int(hour):02d}:{int(minute):02d}"
+    # Hourly
+    if minute.isdigit() and hour == "*" and dom == "*" and mon == "*" and dow == "*":
+        return f"every hour at minute {int(minute)}"
+    # Weekly
+    days = {"0": "Sunday", "1": "Monday", "2": "Tuesday", "3": "Wednesday",
+            "4": "Thursday", "5": "Friday", "6": "Saturday", "7": "Sunday"}
+    if dom == "*" and mon == "*" and dow in days and minute.isdigit() and hour.isdigit():
+        return f"every {days[dow]} at {int(hour):02d}:{int(minute):02d}"
+    # Every N minutes
+    if minute.startswith("*/") and hour == "*" and dom == "*" and mon == "*" and dow == "*":
+        return f"every {minute[2:]} minutes"
+    return cron
+
+
 @app.get("/api/quota")
 async def list_quota():
     """Provider-quota status for the UI banner.
