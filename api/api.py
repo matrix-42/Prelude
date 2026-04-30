@@ -259,9 +259,63 @@ async def export_wiki(request: WikiExportRequest):
         logger.error(error_msg)
         raise HTTPException(status_code=500, detail=error_msg)
 
+_DEFAULT_LOCAL_REPO_ROOTS = (
+    "~/git", "~/code", "~/IdeaProjects",
+    "~/projects", "~/src", "~/work", "~/workspace",
+    "~/Documents/code", "~/Documents/projects",
+)
+
+
+def _allowed_local_repo_roots() -> list[str]:
+    """Realpath'd allow-list of root directories that `/local_repo/structure`
+    is permitted to walk.
+
+    Configured via `PRELUDE_LOCAL_REPO_ROOTS` (colon-separated, like PATH).
+    Falls back to a conservative default of common dev-repo locations.
+
+    Symlinks in the configured roots are resolved with `realpath` so that
+    `<root>/symlink_to_etc` cannot escape the allow-list.
+    """
+    raw = os.environ.get("PRELUDE_LOCAL_REPO_ROOTS")
+    candidates = (
+        [p for p in raw.split(":") if p]
+        if raw
+        else list(_DEFAULT_LOCAL_REPO_ROOTS)
+    )
+    out: list[str] = []
+    for c in candidates:
+        try:
+            out.append(os.path.realpath(os.path.expanduser(c)))
+        except Exception:  # malformed path; skip silently
+            continue
+    return out
+
+
+def _is_within_allowed_local_repo_root(path: str) -> bool:
+    """True if `path`, after realpath + expanduser, is equal to or under
+    one of the configured allow-list roots. The realpath step defeats
+    symlink-traversal attempts (`~/code/sneaky_symlink_to_/etc`)."""
+    try:
+        real = os.path.realpath(os.path.expanduser(path))
+    except Exception:
+        return False
+    for root in _allowed_local_repo_roots():
+        if real == root or real.startswith(root + os.sep):
+            return True
+    return False
+
+
 @app.get("/local_repo/structure")
 async def get_local_repo_structure(path: str = Query(None, description="Path to local repository")):
-    """Return the file tree and README content for a local repository."""
+    """Return the file tree and README content for a local repository.
+
+    Access is restricted to paths under `_allowed_local_repo_roots()`
+    (configurable via `PRELUDE_LOCAL_REPO_ROOTS`). Anything outside —
+    including arbitrary system paths like `/etc` — returns 403. The
+    allow-list is consulted *after* the existence check so a path that
+    simply doesn't exist still returns 404 (matches caller expectation
+    and the spec).
+    """
     if not path:
         return JSONResponse(
             status_code=400,
@@ -272,6 +326,16 @@ async def get_local_repo_structure(path: str = Query(None, description="Path to 
         return JSONResponse(
             status_code=404,
             content={"error": f"Directory not found: {path}"}
+        )
+
+    if not _is_within_allowed_local_repo_root(path):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "error": "Path is outside the configured local-repo allow-list.",
+                "configured_roots": _allowed_local_repo_roots(),
+                "hint": "Set PRELUDE_LOCAL_REPO_ROOTS=<colon-separated paths> to extend.",
+            },
         )
 
     try:
