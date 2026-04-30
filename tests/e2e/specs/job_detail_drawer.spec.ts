@@ -44,14 +44,17 @@ test.describe('JobDetailDrawer — Phase A E2E', () => {
         await expect(drawer).toContainText(jobId);
     });
 
-    test.skip(
-        'E-A14: params block renders pretty JSON [BLOCKED on UI-Q3]',
-        async ({ page }) => {
-            // The component conditionally renders `drawer-params` only when
-            // the job object exposes `params`. `/api/jobs/{id}` currently
-            // omits the params field — see QA_HANDOFF.md UI-Q3.
-        },
-    );
+    test('E-A14: params block renders pretty JSON', async ({ page }) => {
+        // UI-Q3 resolved in 374cf39 — `_job_to_dict` now exposes `params`.
+        await seedJob(stack.backendURL, 'd-14');
+        await page.goto(`${stack.frontendURL}/jobs`);
+        await page.getByTestId('job-row').first().waitFor({ timeout: 10_000 });
+        await page.getByTestId('job-row').first().click();
+        const params = page.getByTestId('drawer-params');
+        await expect(params).toBeVisible();
+        await expect(params).toContainText('"owner"');
+        await expect(params).toContainText('"alice"');
+    });
 
     test('E-A17a: Cancel button is reachable + clickable for a RUNNING job', async ({ page }) => {
         // Pure UI presence — the network outcome of the click is exercised

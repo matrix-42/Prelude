@@ -102,13 +102,17 @@ test.describe('QuotaBanner — Phase A E2E', () => {
 test.describe('QuotaBanner — with rate-limit stub', () => {
     let rlStack: Stack;
     test.beforeAll(async () => {
-        rlStack = await startStack({ stub: 'rate_limit_then_complete' });
+        // UI-Q4 resolved: use `rate_limit_persistent` (retry_at 1h out)
+        // instead of rate_limit_then_complete (retry_at in past, flapping).
+        // The persistent stub keeps the provider unavailable so the
+        // banner stays visible long enough to observe.
+        rlStack = await startStack({ stub: 'rate_limit_persistent' });
     });
     test.afterAll(async () => {
         if (rlStack) await rlStack.stop();
     });
 
-    test.skip('E-A22: banner appears after a rate-limit hit [BLOCKED on UI-Q4]', async ({ page }) => {
+    test('E-A22: banner appears after a rate-limit hit', async ({ page }) => {
         // Trigger a job — the stub raises RateLimitError on first call,
         // which the executor handles by marking the provider unavailable.
         const seedRes = await fetch(`${rlStack.backendURL}/api/wiki/generate`, {
