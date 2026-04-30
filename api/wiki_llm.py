@@ -169,15 +169,42 @@ async def call_llm(
 
             rc = proc.returncode
             if rc != 0:
-                error_msg = (stderr or "").strip()[:500] or "Unknown error"
+                # Pull diagnostic from BOTH streams. Claude Code CLI
+                # routes some failure modes to stdout and stderr is
+                # frequently empty — without stdout we'd lose all signal.
+                err_text = (stderr or "").strip()
+                out_text = (stdout or "").strip()
+                combined = (err_text + "\n" + out_text).strip()
+                error_msg = combined[:500] or "Unknown error"
                 # Classify before retry: rate-limit gets surfaced
                 # immediately so the executor can transition to
                 # RATE_LIMITED rather than burning local retries against
                 # a quota wall.
-                if _is_rate_limit(error_msg):
+                if _is_rate_limit(combined):
                     raise RateLimitError(
                         retry_at=None, scope="provider", provider=provider,
                         message=error_msg,
+                    )
+                # Silent exit non-zero (both streams empty) is the
+                # signature of a Claude Code CLI quota / session-limit
+                # hit — the CLI returns cleanly with no output. Treat it
+                # as a rate-limit so the existing auto-resume engages
+                # (RATE_LIMITED → PENDING after retry_at). Without this
+                # branch, the job would FAIL terminally and never resume.
+                # If it turns out to be something else (auth failure,
+                # CLI bug), the operator sees the next-cycle retry and
+                # can intervene; the cost of a false-positive
+                # rate-limit-classification is much smaller than the
+                # cost of a false-negative (lost wiki, manual restart).
+                if not combined:
+                    logger.warning(
+                        f"Claude CLI exit {rc} with empty stdout+stderr "
+                        f"(prompt={len(prompt)} chars) — treating as "
+                        f"rate-limit / quota wall"
+                    )
+                    raise RateLimitError(
+                        retry_at=None, scope="provider", provider=provider,
+                        message=f"silent CLI exit {rc} (likely quota)",
                     )
                 if attempt < MAX_RETRIES:
                     logger.warning(

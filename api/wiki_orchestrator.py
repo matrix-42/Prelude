@@ -209,24 +209,38 @@ async def _generate_module(
     # makes run_wiki_generation skip its multi-module branch even if the
     # module's tree happens to have ≥2 qualifying children.
     from api.wiki_generator import INSIDE_MULTI_MODULE
+    from api.job_model import RateLimitError, RetryableError
     _token = INSIDE_MULTI_MODULE.set(True)
     try:
-        await _generate_single_repo(params=params, progress_cb=None)
-    except asyncio.CancelledError:
-        status = "cancelled"
-        raise
-    except Exception as exc:
-        status = "failed"
-        error = str(exc)
+        try:
+            await _generate_single_repo(params=params, progress_cb=None)
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        except (RateLimitError, RetryableError):
+            # Recoverable failure — propagate so the executor can
+            # transition the parent job to RATE_LIMITED / PENDING-with-
+            # retry-at and engage the auto-resume infrastructure.
+            # Without re-raising here, the broad `except Exception`
+            # below would swallow it, the orchestrator would log a
+            # per-module failure, then continue trying the rest of the
+            # modules — every one would hit the same wall and the
+            # parent job would silently mark COMPLETED with partial
+            # work. (User-reported, 2026-04-30: monthly-limit hit
+            # mid-run, 13/119 pages, no auto-resume engaged.)
+            raise
+        except Exception as exc:
+            status = "failed"
+            error = str(exc)
     finally:
         INSIDE_MULTI_MODULE.reset(_token)
+        wiki_storage.clear_storage_dir_override(flat_key)
 
     sub_job = _legacy_jobs.get(legacy_id)
     pages_done = sub_job.pages_completed if sub_job else 0
     if status == "completed" and sub_job is not None and sub_job.error:
         error = sub_job.error
 
-    wiki_storage.clear_storage_dir_override(flat_key)
     wall = time.time() - t0
 
     if status == "completed":
@@ -390,3 +404,19 @@ async def run_multi_module_wiki(
         f"[{job_id}] Multi-module done: {ok}/{len(to_generate)} modules OK, "
         f"{completed_pages} pages, {total_wall:.0f}s"
     )
+
+    # Fail loudly when nothing was actually produced. Without this, an
+    # all-modules-fail run (every module raised exceptions or finished
+    # with pages_completed=0 — see the Claude CLI quota-wall scenario)
+    # would leave run_multi_module_wiki returning normally and the
+    # outer handler treating it as success, which transitions the
+    # parent PreludeJob to COMPLETED with an empty wiki on disk.
+    if to_generate and completed_pages == 0:
+        first_err = next(
+            (r["error"] for r in results if r.get("error")),
+            "all modules produced 0 pages",
+        )
+        raise RuntimeError(
+            f"multi-module generation produced no pages "
+            f"({len(to_generate)} non-skip modules attempted): {first_err}"
+        )

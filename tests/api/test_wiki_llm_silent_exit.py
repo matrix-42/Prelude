@@ -1,0 +1,141 @@
+"""Regression: Claude Code CLI silent exit-1 must classify as RateLimitError.
+
+Bug history (user-reported, 2026-04-30): a long fortinac_mvn run hit
+the Claude subscription quota wall. The CLI returned exit 1 with empty
+stdout and empty stderr — no rate-limit text to match against
+RATE_LIMIT_SIGNALS. The code raised RuntimeError, the orchestrator
+treated it as a generic failure, and the auto-resume infrastructure
+(RATE_LIMITED → PENDING after retry_at) never engaged. 9 modules x
+13-30 pages each all "failed", but the parent PreludeJob still
+marked COMPLETED with 0 pages on disk.
+
+Fix:
+- call_llm now reads BOTH stdout and stderr for the error message.
+- When BOTH streams are empty on exit ≠ 0, classify as RateLimitError
+  (likely quota wall) so the executor's existing auto-resume kicks in.
+- The text-pattern path still works for any future CLI version that
+  writes a useful error message.
+"""
+from __future__ import annotations
+
+import pytest
+
+# `unit` for marker compliance; `real_llm` opts out of conftest's autouse
+# `_disarmed_llm` fixture so we can exercise the real call_llm against a
+# stubbed Popen (the autouse `subprocess.Popen` stub is still in effect
+# via monkeypatch in each test).
+pytestmark = [pytest.mark.unit, pytest.mark.real_llm]
+
+
+async def test_silent_exit_1_classified_as_rate_limit(monkeypatch):
+    """Both stdout and stderr empty on exit 1 → RateLimitError."""
+    from api import wiki_llm
+    from api.job_model import RateLimitError
+
+    class _FakePopen:
+        def __init__(self, *a, **kw):
+            self.returncode = 1
+        def poll(self):
+            return self.returncode  # already finished
+        def terminate(self): pass
+        def kill(self): pass
+        def wait(self, timeout=None): return self.returncode
+        def communicate(self, input=None, timeout=None):
+            return ("", "")  # silent — both streams empty
+
+    monkeypatch.setattr("subprocess.Popen", _FakePopen)
+
+    with pytest.raises(RateLimitError) as exc_info:
+        await wiki_llm.call_llm(
+            provider="claude-code-subscription",
+            model="sonnet",
+            prompt="anything",
+        )
+    assert "silent CLI exit" in str(exc_info.value).lower() or \
+           "quota" in str(exc_info.value).lower()
+
+
+async def test_stdout_with_rate_limit_text_classified(monkeypatch):
+    """Some CLI versions write the rate-limit message to stdout, not
+    stderr. The classifier must check both."""
+    from api import wiki_llm
+    from api.job_model import RateLimitError
+
+    class _FakePopen:
+        def __init__(self, *a, **kw):
+            self.returncode = 1
+        def poll(self):
+            return self.returncode  # already finished
+        def terminate(self): pass
+        def kill(self): pass
+        def wait(self, timeout=None): return self.returncode
+        def communicate(self, input=None, timeout=None):
+            return ("Error: quota exceeded for this subscription", "")
+
+    monkeypatch.setattr("subprocess.Popen", _FakePopen)
+
+    with pytest.raises(RateLimitError):
+        await wiki_llm.call_llm(
+            provider="claude-code-subscription",
+            model="sonnet",
+            prompt="anything",
+        )
+
+
+async def test_stderr_with_rate_limit_text_still_classified(monkeypatch):
+    """Existing behavior preserved: rate-limit text in stderr."""
+    from api import wiki_llm
+    from api.job_model import RateLimitError
+
+    class _FakePopen:
+        def __init__(self, *a, **kw):
+            self.returncode = 1
+        def poll(self):
+            return self.returncode  # already finished
+        def terminate(self): pass
+        def kill(self): pass
+        def wait(self, timeout=None): return self.returncode
+        def communicate(self, input=None, timeout=None):
+            return ("", "HTTP 429 too many requests")
+
+    monkeypatch.setattr("subprocess.Popen", _FakePopen)
+
+    with pytest.raises(RateLimitError):
+        await wiki_llm.call_llm(
+            provider="claude-code-subscription",
+            model="sonnet",
+            prompt="anything",
+        )
+
+
+async def test_non_silent_unknown_failure_still_runtime_error(monkeypatch):
+    """A real diagnostic error (not silent, not rate-limit) should still
+    raise RuntimeError after retries — we don't want to mask actual bugs
+    behind the rate-limit fallback."""
+    from api import wiki_llm
+
+    call_count = {"n": 0}
+
+    class _FakePopen:
+        def __init__(self, *a, **kw):
+            self.returncode = 1
+        def poll(self):
+            return self.returncode  # already finished
+        def terminate(self): pass
+        def kill(self): pass
+        def wait(self, timeout=None): return self.returncode
+        def communicate(self, input=None, timeout=None):
+            call_count["n"] += 1
+            return ("", "FATAL: bad config option --xyz")
+
+    monkeypatch.setattr("subprocess.Popen", _FakePopen)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await wiki_llm.call_llm(
+            provider="claude-code-subscription",
+            model="sonnet",
+            prompt="anything",
+        )
+    assert "bad config" in str(exc_info.value)
+    # MAX_RETRIES=2 in wiki_llm; both attempts ran.
+    assert call_count["n"] == 2
