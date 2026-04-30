@@ -110,6 +110,32 @@ async def _stub_always_fail(job: PreludeJob, store) -> None:
     raise RuntimeError("stubbed failure")
 
 
+@register_stub("rate_limit_persistent")
+async def _stub_rate_limit_persistent(job: PreludeJob, store) -> None:
+    """Rate-limit with retry_at one hour out — keeps the provider
+    unavailable for the duration of the E2E test so the QuotaBanner
+    component is reliably visible.
+
+    Distinct from `rate_limit_then_complete` (which has retry_at in
+    the past so the scheduler immediately re-queues it, exercising
+    the resume cycle but flapping the QuotaBanner visibility window
+    closed within ~30s — useless for asserting banner presence).
+
+    Use this stub when the test cares about the provider-unavailable
+    UI surface, not the resume cycle. Persistence in the same
+    backend session is achieved naturally because `retry_at` is far
+    in the future and the scheduler tick won't promote the job.
+    """
+    await store.update_resume_context(
+        job.job_id, {"phase": "rate_limited_persistent"},
+    )
+    raise RateLimitError(
+        retry_at=now_aware() + timedelta(hours=1),
+        scope="provider", provider=job.provider,
+        message="overloaded (stub: persistent)",
+    )
+
+
 @register_stub("retryable_then_complete")
 async def _stub_retryable_then_complete(job: PreludeJob, store) -> None:
     if job.retry_count == 0:

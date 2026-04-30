@@ -1013,6 +1013,13 @@ def _job_to_dict(job) -> dict:
         "started_at": job.started_at,
         "completed_at": job.completed_at,
         "retry_at": job.retry_at,
+        # `params` is the dict the job was created with; the drawer's
+        # ParamsSection reads this. Stored as a JSON string on the row
+        # to keep the schema simple — surfaced as a parsed dict here
+        # for consumer convenience. May contain repo-specific knobs
+        # (custom_guidance, excluded_dirs, etc.) but no secrets — the
+        # token field is filtered before storage.
+        "params": json.loads(job.params) if job.params else {},
         "progress": {
             "steps_total": progress.steps_total,
             "steps_done": progress.steps_done,
