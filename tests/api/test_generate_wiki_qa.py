@@ -264,6 +264,72 @@ async def test_mirror_loop_crash_does_not_kill_handler(
 # 6. Handler does NOT catch CancelledError itself.
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# G6 — Long-running mirror with rapid progress emits.
+# Steady-state correctness: each progress write lands; mirror exits cleanly
+# on completion; no asyncio task leak (poll for `mirror:` task absence).
+# ---------------------------------------------------------------------------
+
+async def test_long_running_mirror_handles_rapid_progress_emits(
+    store, legacy_jobs, monkeypatch,
+):
+    """Handler runs ~0.5s with 10 rapid WikiJob mutations; mirror's 1s poll
+    interval is shortened so several mirror ticks happen during the run.
+    Verify final progress reflects the last WikiJob state and the mirror
+    task is gone after handler returns (no leak).
+    """
+    import asyncio
+    import api.jobs.generate_wiki as gw
+    from api.wiki_generator import JobStatus as LegacyStatus
+
+    # Speed up the mirror so we observe multiple ticks per test.
+    monkeypatch.setattr(gw, "PROGRESS_POLL_INTERVAL_S", 0.05)
+
+    job = await _new_job(store)
+
+    async def fake_pipeline(legacy_job_id, request):
+        wj = legacy_jobs[legacy_job_id]
+        # Drive 10 rapid progress mutations; mirror should pick most up.
+        for i in range(10):
+            wj.pages_total = 10
+            wj.pages_completed = i + 1
+            wj.current_step = f"page {i + 1}/10"
+            wj.progress_pct = (i + 1) / 10
+            wj.pages = {f"p{j}": SimpleNamespace(status="completed",
+                                                  title=f"P{j}",
+                                                  content=f"# P{j}")
+                        for j in range(i + 1)}
+            await asyncio.sleep(0.06)  # > poll interval
+        wj.status = LegacyStatus.COMPLETED
+    monkeypatch.setattr(
+        "api.wiki_generator.run_wiki_generation", fake_pipeline,
+    )
+
+    # Snapshot tasks before.
+    tasks_before = {t.get_name() for t in asyncio.all_tasks()}
+
+    await handle_generate_wiki(job, store)
+
+    # Final progress: last write reflects pages_completed=10.
+    refreshed = await store.get_job(job.job_id)
+    progress = refreshed.progress_obj()
+    assert progress.pages_completed == 10
+    assert progress.pages_total == 10
+
+    # Give the event loop one tick to clean up done tasks.
+    await asyncio.sleep(0)
+
+    # Mirror task must not still be running.
+    mirror_tasks = [
+        t for t in asyncio.all_tasks()
+        if t.get_name().startswith("mirror:")
+        and not t.done()
+    ]
+    assert mirror_tasks == [], (
+        f"mirror task leaked after handler returned: {mirror_tasks}"
+    )
+
+
 async def test_handler_does_not_swallow_cancelled_error(
     store, legacy_jobs, monkeypatch,
 ):

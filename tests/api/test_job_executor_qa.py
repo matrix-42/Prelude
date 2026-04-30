@@ -219,6 +219,56 @@ async def test_different_providers_run_in_parallel(executor, store,
 
 
 # ---------------------------------------------------------------------------
+# G4 — Cancel during RetryableError backoff.
+# RetryableError sets the row to PENDING with future retry_at; the user can
+# click Cancel before retry_at passes. Must transition to CANCELLED and
+# never run the handler again.
+# ---------------------------------------------------------------------------
+
+async def test_cancel_pending_with_future_retry_at_transitions_to_cancelled(
+    executor, store, reset_handlers,
+):
+    """A job in PENDING with retry_at in the future (RetryableError backoff)
+    is dequeue-blocked until retry_at passes. Cancelling it before retry_at
+    must move it directly to CANCELLED — and dequeue_next must never pick
+    it up afterwards even after retry_at would have fired.
+    """
+    from api.job_model import RetryableError
+
+    job = await _new_pending(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+
+    handler_calls = {"n": 0}
+
+    async def transient(_job, _store):
+        handler_calls["n"] += 1
+        raise RetryableError("net glitch")
+    reset_handlers[JobType.GENERATE_WIKI] = transient
+
+    # First run sets the job to PENDING with future retry_at.
+    await executor._run(job)
+    refreshed = await store.get_job(job.job_id)
+    assert refreshed.status == JobStatus.PENDING
+    assert refreshed.retry_at is not None
+    assert handler_calls["n"] == 1
+
+    # Cancel before retry_at passes.
+    ok = await executor.cancel(job.job_id)
+    assert ok is True
+    cancelled = await store.get_job(job.job_id)
+    assert cancelled.status == JobStatus.CANCELLED
+
+    # Dequeue must NOT pick it up even after retry_at would have passed.
+    # (Cancelled jobs are terminal; quota-gate aside, dequeue_next must
+    # filter on status=PENDING.)
+    picked = await store.dequeue_next({PROVIDER})
+    assert picked is None or picked.job_id != job.job_id
+    assert handler_calls["n"] == 1, (
+        "handler ran a second time despite the job being CANCELLED"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Resume_context preservation: handler writes survive the executor's
 # RATE_LIMITED transition. Bug fixed in commit 393cdd9 — executor used to
 # pass `resume_context=job.resume_dict()` (dequeue-time snapshot) which

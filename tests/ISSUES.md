@@ -6,27 +6,48 @@
 
 ## Open
 
-### TC-001 — `/local_repo/structure` has no path allow-list (security)
-
-- **File:** `api/api.py:254`
-- **Repro:** `curl 'http://localhost:8001/local_repo/structure?path=/etc'` returns the directory tree of `/etc` if the server process can read it.
-- **Expected:** restrict to a configured set of allowed roots (e.g. `~/git`, `~/code`, the repos already registered in `/api/processed_projects`). Anything outside → 403.
-- **Actual:** the handler only checks `os.path.isdir(path)`. Any path the server can `stat()` is exposed. No allow-list, no deny-list, no traversal protection.
-- **Severity:** medium-high if the API is exposed beyond localhost. On a developer-localhost deployment with no auth this is "by design," but a UI accidentally surfacing this query (or a CSRF-style attack via the dev server) reads arbitrary directory trees.
-- **Owner suggestion:** `api/api.py:254` (`get_local_repo_structure`). Surfaced by QA TC-Q2 in `docs/TEST_COVERAGE.md` §13.
+_(none)_
 
 ## Open questions to design/impl team
 
-TC-Q2 remains open as **TC-001** above (security: `/local_repo/structure`
-allow-list missing). TC-Q1, TC-Q3, TC-Q4 were answered by IMPL in
-`docs/QA_HANDOFF.md` (2026-04-29) and have been moved to "Resolved" below.
-The remaining §13 items from `docs/TEST_COVERAGE.md`:
+All four §13 items from `docs/TEST_COVERAGE.md` are now answered.
+TC-Q1, TC-Q3, TC-Q4 were resolved earlier; TC-Q2 was upgraded to
+TC-001 (security) and resolved in `9c90eb4`.
 
 | ID | Question | Status |
 |----|----------|--------|
-| TC-Q2 | What does `/local_repo/structure` return for paths outside any allowed root? | **OPEN as TC-001 above** — security item; allow-list does not exist. |
+| TC-Q2 | What does `/local_repo/structure` return for paths outside any allowed root? | **Resolved** — see TC-001 below. 403 returned. |
 
 ## Resolved
+
+### TC-001 — `/local_repo/structure` allow-list (security)
+
+**Resolution:** allow-list shipped in commit `9c90eb4`. Endpoint
+now returns:
+- 400 if `path` missing.
+- 404 if `path` doesn't exist or isn't a directory.
+- **403 if `path` exists but is outside the allow-list.**
+- 200 + tree otherwise.
+
+Allow-list configured via `PRELUDE_LOCAL_REPO_ROOTS` (colon-separated;
+PATH-style). Default if unset: `~/git`, `~/code`, `~/IdeaProjects`,
+`~/projects`, `~/src`, `~/work`, `~/workspace`, `~/Documents/code`,
+`~/Documents/projects`. Each candidate is `realpath`'d so symlinks
+inside roots cannot escape.
+
+403 body includes `configured_roots` and a hint pointing at the
+env var, intentionally — threat model is localhost-dev with no
+auth; the user setting up needs to see why the path was rejected.
+For a non-localhost deploy, suppressing this detail is a follow-up.
+
+**Covered by:** `tests/api/test_local_repo_qa.py::test_local_repo_structure_outside_allowed_roots_returns_403`
+(un-skip after pulling `9c90eb4`).
+
+**QA action needed:** the existing test
+`test_local_repo_structure_valid_path_returns_tree` uses
+`tmp_path` (`/private/var/folders/...` on macOS), which now hits
+the 403 path. One-line fix in the test or fixture:
+`monkeypatch.setenv("PRELUDE_LOCAL_REPO_ROOTS", str(tmp_path))`.
 
 ### TC-Q1 — concurrent identical `POST /api/wiki/generate`
 

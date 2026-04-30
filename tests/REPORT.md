@@ -5,10 +5,10 @@
 
 ## Summary
 
-Last run: **229 passed, 0 failed, 1 skipped (TC-001 security tracking).**
+Last run: **256 passed, 0 failed, 0 skipped.**
 
-- Impl-owned: 117 tests across 7 files (impl added 1 covering resume_context preservation in 393cdd9).
-- QA-owned: 112 tests across 17 files (`*_qa.py`) + 31 E2E skeletons across 4 spec files (Phase A, all `test.skip` pending frontend).
+- Impl-owned: 117 tests across 7 files.
+- QA-owned: 139 tests across 20 files (`*_qa.py`) + 31 E2E skeletons across 4 spec files (Phase A, all `test.skip` pending frontend).
 
 ## Coverage by area
 
@@ -53,9 +53,7 @@ _(None recorded yet.)_
 
 | Test | Reason |
 |------|--------|
-| `test_local_repo_qa.py::test_local_repo_structure_outside_allowed_roots_returns_403` | Awaiting `tests/ISSUES.md` TC-001 (security: path allow-list missing) |
-| `test_quota_endpoint_qa.py::*` (6 tests) | Awaiting `GET /api/quota` impl — `docs/SCHEDULER_UI.md` §8 item 1 + QA_HANDOFF.md UI-Q1 |
-| `tests/e2e/specs/{jobs_page,job_detail_drawer,quota_banner,idempotency_modal}.spec.ts` (31 tests) | Awaiting Phase A frontend + `PRELUDE_TEST_HANDLER` env hook — see QA_HANDOFF.md |
+| `tests/e2e/specs/{jobs_page,job_detail_drawer,quota_banner,idempotency_modal}.spec.ts` (31 tests) | Awaiting Phase A frontend — backend hook (PRELUDE_TEST_HANDLER) shipped in `393cdd9` |
 
 ## Issues filed
 

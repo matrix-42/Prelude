@@ -225,6 +225,76 @@ async def test_reconcile_does_not_touch_terminal_jobs(db_path):
 # index does not block).
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# G7 — Drain + scheduler interaction.
+# A scheduler tick that fires while the executor is in shutdown drain must
+# not create dispatchable work the executor can never pick up.
+# ---------------------------------------------------------------------------
+
+async def test_scheduler_does_not_promote_during_executor_drain(db_path):
+    """Scheduler `_promote_rate_limited` runs on its own loop, independent of
+    the executor's drain. During shutdown, promoting RATE_LIMITED → PENDING
+    is OK at the data layer (the row simply waits for the next executor),
+    but ANY new PENDING work created during drain must NOT be picked up
+    by the *current* executor. Verify by:
+      1. Set up a RATE_LIMITED job whose retry_at has passed.
+      2. Start the executor + scheduler.
+      3. Drain the executor.
+      4. While draining, fire the scheduler's promote pass.
+      5. Confirm the job was promoted to PENDING (data plane works) but
+         executor.run() did NOT pick it up (drain holds).
+    """
+    import asyncio
+    from api.job_executor import JobExecutor
+    from api.job_scheduler import JobScheduler
+    from zoneinfo import ZoneInfo
+
+    store = JobStore(db_path=str(db_path))
+
+    # Seed a RATE_LIMITED job whose retry_at is already past.
+    job = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS,
+    )
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    from datetime import timedelta
+    await store.transition(
+        job.job_id, JobStatus.RATE_LIMITED,
+        resume_context={"current_module": "m"},
+        retry_at=now_aware() - timedelta(seconds=1),
+    )
+
+    executor = JobExecutor(store, candidate_providers={PROVIDER})
+    scheduler = JobScheduler(store, tz=ZoneInfo("UTC"), tick_seconds=0.05)
+
+    # Set draining BEFORE running anything so the executor never dispatches.
+    executor._draining.set()
+
+    # Manually run the scheduler's promote pass — promotion is a data
+    # operation independent of the executor's drain state.
+    await scheduler._promote_rate_limited()
+
+    # Job should now be PENDING(URGENT, retry_at cleared).
+    promoted = await store.get_job(job.job_id)
+    assert promoted.status == JobStatus.PENDING
+    assert promoted.priority == Priority.URGENT
+
+    # Now the executor's run() loop, with _draining set, must NOT dispatch
+    # the freshly-promoted job. Spin run() briefly and confirm.
+    loop_task = asyncio.create_task(executor.run())
+    try:
+        await asyncio.wait_for(loop_task, timeout=0.5)
+    except asyncio.TimeoutError:
+        loop_task.cancel()
+        pytest.fail("executor.run() did not exit despite _draining=True")
+
+    refreshed = await store.get_job(job.job_id)
+    assert refreshed.status == JobStatus.PENDING, (
+        f"executor dispatched a job during drain (status={refreshed.status})"
+    )
+
+
 async def test_after_crash_recovery_same_params_can_start_fresh(db_path):
     """The crash-recovered FAILED job is no longer "active" (PENDING/RUNNING/
     RATE_LIMITED), so a new POST with the same params must succeed (no 409).
