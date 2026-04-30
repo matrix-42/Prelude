@@ -3,15 +3,14 @@
 import React, { useState } from 'react';
 import { Job } from '@/types/jobs';
 import { JobsTable } from '@/components/jobs/JobsTable';
+import { JobDetailDrawer } from '@/components/jobs/JobDetailDrawer';
 import { useJobs } from '@/hooks/useJobs';
 
 
 export default function JobsPage() {
-  const { data, isLoading, error } = useJobs({ limit: 200 });
-  const [, setSelectedJobId] = useState<string | null>(null);
+  const { data, isLoading, error, refresh } = useJobs({ limit: 200 });
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
 
-  // Drawer wiring lands in slice 13c. For now, clicking a row stores
-  // the id; a follow-up commit hooks the JobDetailDrawer in.
   const onRowClick = (job: Job) => setSelectedJobId(job.job_id);
 
   return (
@@ -48,6 +47,15 @@ export default function JobsPage() {
       ) : (
         <JobsTable jobs={data ?? []} onRowClick={onRowClick} />
       )}
+
+      <JobDetailDrawer
+        jobId={selectedJobId}
+        onClose={() => setSelectedJobId(null)}
+        onRetried={(newJobId) => {
+          setSelectedJobId(newJobId);
+          refresh();
+        }}
+      />
     </div>
   );
 }

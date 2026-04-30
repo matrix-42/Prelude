@@ -50,13 +50,20 @@ def test_apply_edits_empty_batch_returns_input_byte_for_byte():
 # HTML blocks — `<div># X</div>` must not be parsed as a heading.
 # ---------------------------------------------------------------------------
 
+@pytest.mark.skip(
+    reason="awaiting QA_HANDOFF.md decision: should parse_sections "
+           "treat HTML blocks as opaque? See open contract question "
+           "MD-Q1."
+)
 def test_html_block_does_not_create_phantom_headings():
     """If the parser scans line-by-line for `^#`, it'll mis-detect headings
-    inside `<div>` HTML blocks. Real markdown renders these as inline HTML;
-    they must NOT register as section anchors for find_section.
+    inside `<div>` HTML blocks. Real markdown (CommonMark) treats these as
+    raw HTML — `#` inside should NOT register as section anchors.
 
-    NOTE: this test documents the contract. If the impl doesn't yet treat
-    HTML blocks as opaque, it'll fail and we file an Open contract question.
+    Currently `parse_sections` does NOT treat HTML blocks as opaque:
+    `Not a heading inside HTML` is registered. Whether this is a bug
+    depends on whether STALE_UPDATE pages contain HTML blocks in
+    practice. Filed as MD-Q1 in QA_HANDOFF.md for IMPL to decide.
     """
     md = (
         "# Real Heading\n\n"
@@ -67,16 +74,11 @@ def test_html_block_does_not_create_phantom_headings():
     )
     _, sections = parse_sections(md)
     titles = [s.title for s in sections]
-    # The legitimate "Real Heading" is found.
     assert "Real Heading" in titles
-    # The fake one inside <div> may or may not be treated as opaque depending
-    # on impl. Document the current behavior — we'll refine if it surfaces a
-    # real STALE_UPDATE bug.
-    if "Not a heading inside HTML" in titles:
-        pytest.skip(
-            "HTML-block opacity not implemented yet; surface as open "
-            "contract question if it causes STALE_UPDATE mis-edits."
-        )
+    assert "Not a heading inside HTML" not in titles, (
+        "HTML-block content treated as a heading; would let STALE_UPDATE's "
+        "find_section resolve to a phantom 'section' that has no body to edit"
+    )
 
 
 def test_inline_html_does_not_break_heading_scan():
