@@ -1,10 +1,26 @@
 import type { NextConfig } from "next";
 
-// next.config.ts is server-side Node (loaded at startup by Next.js),
-// so it always reaches FastAPI over loopback. Port comes from the same
-// env chain as the rest of the app: NEXT_PUBLIC_BACKEND_PORT (preferred),
-// else PORT, else 8001 as a last resort.
-const TARGET_SERVER_BASE_URL = `http://localhost:${process.env.NEXT_PUBLIC_BACKEND_PORT || process.env.PORT || '8001'}`;
+// next.config.ts is server-side Node (loaded at startup by Next.js).
+// FastAPI lives on NEXT_PUBLIC_BACKEND_PORT — required, no default.
+// Fail loud rather than guess; .env.example sets a value out of the box.
+//
+// Do NOT fall back to process.env.PORT — when Next is launched with
+// `next dev --port 3000` it sets PORT=3000 in its own env, and the
+// rewrite destination would point the proxy at itself (loopback to
+// 3000) producing EADDRNOTAVAIL errors and 500s on every /api/* hit.
+//
+// Use 127.0.0.1 (not "localhost") on purpose. Node 18+ resolves
+// localhost via DNS and prefers AAAA (::1) when /etc/hosts lists both.
+// FastAPI here binds 0.0.0.0 (IPv4 only) — connecting to ::1 fails and
+// the dev-mode proxy surfaces EAGAIN / ECONNRESET as 500s on /api/*.
+const _BACKEND_PORT = process.env.NEXT_PUBLIC_BACKEND_PORT;
+if (!_BACKEND_PORT) {
+  throw new Error(
+    "NEXT_PUBLIC_BACKEND_PORT is not set. Copy .env.example to .env " +
+    "(`cp .env.example .env`) or run via ./scripts/start.sh."
+  );
+}
+const TARGET_SERVER_BASE_URL = `http://127.0.0.1:${_BACKEND_PORT}`;
 
 const nextConfig: NextConfig = {
   /* config options here */

@@ -24,11 +24,16 @@ load_env() {
 load_env .env
 load_env .env.local
 
+# Ports must come from .env (committed) or .env.local — no defaults in code.
+# Fail loud rather than guess; .env is tracked in git for exactly this reason.
+if [ -z "${PORT:-}" ] || [ -z "${FRONT_PORT:-}" ]; then
+    echo "PORT and FRONT_PORT must be defined in .env (or .env.local)." >&2
+    echo "If .env is missing, restore it from .env.example." >&2
+    exit 1
+fi
 # NEXT_PUBLIC_BACKEND_PORT is what the browser + Next.js code read to know
 # where FastAPI lives. On a same-host deploy it's always = PORT, so derive
-# it automatically if the user didn't set it explicitly.
-: "${PORT:=8001}"
-: "${FRONT_PORT:=3000}"
+# it from PORT when the user hasn't set it explicitly.
 : "${NEXT_PUBLIC_BACKEND_PORT:=$PORT}"
 export PORT FRONT_PORT NEXT_PUBLIC_BACKEND_PORT
 
