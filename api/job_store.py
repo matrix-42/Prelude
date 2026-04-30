@@ -841,6 +841,23 @@ class JobStore:
                 values,
             )
 
+    async def delete_schedule(self, schedule_id: int) -> bool:
+        """Remove a schedule by id. Returns True if a row was deleted,
+        False if no schedule with that id existed.
+
+        Does NOT cancel any in-flight or queued jobs already created by
+        the schedule — those run to completion. The caller is responsible
+        for cancelling separately if desired.
+        """
+        return await self._run(self._delete_schedule_sync, schedule_id)
+
+    def _delete_schedule_sync(self, schedule_id: int) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM job_schedules WHERE id = ?", (schedule_id,),
+            )
+            return (cur.rowcount or 0) > 0
+
     async def mark_schedule_fired(self, schedule_id: int,
                                   fired_at: datetime) -> None:
         await self._run(self._mark_schedule_fired_sync, schedule_id, fired_at)

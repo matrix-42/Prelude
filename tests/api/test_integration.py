@@ -275,3 +275,142 @@ async def test_schedules_list_and_update(lifespan_client):
     listed2 = (await client.get("/api/schedules")).json()
     assert listed2[0]["cron"] == "0 2 * * 0"
     assert listed2[0]["enabled"] is False
+
+
+# ---------------------------------------------------------------------------
+# DELETE /api/schedules/{type}/{repo} (slice 12c)
+# ---------------------------------------------------------------------------
+
+async def test_delete_schedule_removes_row(lifespan_client):
+    client = lifespan_client["client"]
+    app = lifespan_client["app"]
+    store = app.state.store
+
+    await store.upsert_schedule(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        cron="0 1 * * 0", params=PARAMS_BASE, enabled=True,
+    )
+    resp = await client.delete(f"/api/schedules/GENERATE_WIKI/{REPO}")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "deleted"}
+
+    listed = (await client.get("/api/schedules")).json()
+    assert listed == []
+
+
+async def test_delete_unknown_schedule_returns_404(lifespan_client):
+    client = lifespan_client["client"]
+    resp = await client.delete(f"/api/schedules/GENERATE_WIKI/{REPO}")
+    assert resp.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# POST /api/jobs/trigger/{type} (slice 12c)
+# ---------------------------------------------------------------------------
+
+async def test_trigger_unknown_job_type_returns_400(lifespan_client):
+    client = lifespan_client["client"]
+    resp = await client.post(
+        "/api/jobs/trigger/NONSENSE",
+        json={"repo_key": REPO},
+    )
+    assert resp.status_code == 400
+    assert "NONSENSE" in resp.json()["detail"]
+
+
+async def test_trigger_creates_HIGH_priority_MANUAL_job(lifespan_client):
+    client = lifespan_client["client"]
+    app = lifespan_client["app"]
+
+    # Stub handler so the executor doesn't actually run anything heavy.
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def stub(job, store):
+        started.set()
+        await proceed.wait()
+    _install_handler(app, stub)
+
+    resp = await client.post(
+        "/api/jobs/trigger/GENERATE_WIKI",
+        json={"repo_key": REPO, "params": PARAMS_BASE},
+    )
+    assert resp.status_code == 200
+    job_id = resp.json()["job_id"]
+
+    detail = (await client.get(f"/api/jobs/{job_id}")).json()
+    assert detail["trigger"] == "MANUAL"
+    assert detail["priority"] == 1   # HIGH
+
+    proceed.set()
+
+
+async def test_trigger_idempotent_on_active_job(lifespan_client):
+    client = lifespan_client["client"]
+    app = lifespan_client["app"]
+
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def stub(job, store):
+        started.set()
+        await proceed.wait()
+    _install_handler(app, stub)
+
+    a = await client.post(
+        "/api/jobs/trigger/GENERATE_WIKI",
+        json={"repo_key": REPO, "params": PARAMS_BASE},
+    )
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    b = await client.post(
+        "/api/jobs/trigger/GENERATE_WIKI",
+        json={"repo_key": REPO, "params": PARAMS_BASE},
+    )
+    assert b.status_code == 200
+    assert b.json()["job_id"] == a.json()["job_id"]
+
+    proceed.set()
+
+
+async def test_trigger_merges_saved_schedule_params(lifespan_client):
+    """Body params are merged on top of the schedule's saved params.
+    Body wins on conflict."""
+    client = lifespan_client["client"]
+    app = lifespan_client["app"]
+
+    # Seed a schedule with default params.
+    await app.state.store.upsert_schedule(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        cron="0 2 * * *",
+        params={**PARAMS_BASE, "custom_guidance": "from schedule"},
+        enabled=True,
+    )
+
+    captured: dict = {}
+    proceed = asyncio.Event()
+
+    async def stub(job, store):
+        captured["params"] = job.params_dict()
+        await proceed.wait()
+    _install_handler(app, stub)
+
+    # Trigger with body params overriding custom_guidance.
+    resp = await client.post(
+        "/api/jobs/trigger/GENERATE_WIKI",
+        json={"repo_key": REPO,
+              "params": {"custom_guidance": "from body"}},
+    )
+    assert resp.status_code == 200
+
+    # Wait for the handler to capture params.
+    for _ in range(40):
+        await asyncio.sleep(0.05)
+        if "params" in captured:
+            break
+
+    assert captured["params"]["custom_guidance"] == "from body"
+    # Schedule params still merged in.
+    assert captured["params"]["repo"] == "myrepo"
+
+    proceed.set()

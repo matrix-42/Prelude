@@ -722,6 +722,98 @@ async def cancel_job_endpoint(job_id: str):
     return await wiki_cancel(job_id)
 
 
+from pydantic import BaseModel as _JobsBaseModel
+
+
+class _TriggerBody(_JobsBaseModel):
+    repo_key: str
+    params: Optional[Dict[str, Any]] = None
+    priority: Optional[str] = None  # "URGENT" | "HIGH" | "NORMAL"
+
+
+@app.post("/api/jobs/trigger/{job_type}")
+async def trigger_job(job_type: str, body: _TriggerBody):
+    """Manually create a HIGH-priority MANUAL job for the requested type.
+
+    Idempotent — if an active job already exists for
+    `(job_type, repo_key, params_hash)`, returns the existing job_id.
+    Different params for the same active `(job_type, repo_key)` →
+    409 (same idempotency rule as `POST /api/wiki/generate`).
+
+    `body.params` is merged on top of any saved schedule params for
+    this `(job_type, repo_key)` so callers can do `Run now` without
+    re-specifying every field. Body params win on conflict.
+    """
+    # Side-effect-import any handler the trigger may dispatch + the registry.
+    import api.jobs.generate_wiki  # noqa: F401
+    import api.jobs.stale_update   # noqa: F401
+    from api.jobs import JOB_HANDLERS
+
+    try:
+        jt = JobType(job_type)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown job_type: {job_type!r}. Valid: "
+                   f"{sorted(t.value for t in JobType)}",
+        )
+
+    if jt not in JOB_HANDLERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"job_type {jt.value} has no registered handler.",
+        )
+
+    store = _get_store()
+
+    # Pull saved schedule params if one exists for this (type, repo).
+    schedules = await store.list_schedules()
+    saved = next(
+        (s for s in schedules
+         if s.job_type == jt and s.repo_key == body.repo_key),
+        None,
+    )
+    saved_params: dict = {}
+    if saved is not None:
+        try:
+            saved_params = json.loads(saved.params or "{}")
+        except Exception:
+            saved_params = {}
+
+    merged_params = {**saved_params, **(body.params or {})}
+    if "provider" not in merged_params:
+        merged_params["provider"] = os.environ.get(
+            "PRELUDE_DEFAULT_PROVIDER", "claude-code-subscription",
+        )
+
+    priority_map = {
+        "URGENT": Priority.URGENT,
+        "HIGH":   Priority.HIGH,
+        "NORMAL": Priority.NORMAL,
+    }
+    prio = priority_map.get((body.priority or "HIGH").upper(), Priority.HIGH)
+
+    try:
+        job = await store.create_job(
+            job_type=jt,
+            repo_key=body.repo_key,
+            trigger=TriggerType.MANUAL,
+            priority=prio,
+            provider=merged_params["provider"],
+            params=merged_params,
+        )
+    except IdempotencyConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "idempotency_conflict",
+                "existing_job_id": exc.existing_job_id,
+                "existing_params": exc.existing_params,
+            },
+        )
+    return {"job_id": job.job_id, "status": job.status.value.lower()}
+
+
 @app.post("/api/jobs/{job_id}/resume")
 async def resume_job(job_id: str):
     """Manually re-queue a RATE_LIMITED job (skip the retry_at wait)."""
@@ -766,6 +858,24 @@ from pydantic import BaseModel as _SchedBaseModel
 class _SchedulePatch(_SchedBaseModel):
     cron: Optional[str] = None
     enabled: Optional[bool] = None
+
+
+@app.delete("/api/schedules/{job_type}/{repo_key}")
+async def delete_schedule(job_type: str, repo_key: str):
+    """Delete a schedule. 404 if no schedule exists for that
+    (job_type, repo_key). Does not cancel in-flight jobs already
+    created by the schedule."""
+    store = _get_store()
+    schedules = await store.list_schedules()
+    target = next(
+        (s for s in schedules
+         if s.job_type.value == job_type and s.repo_key == repo_key),
+        None,
+    )
+    if target is None:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    await store.delete_schedule(target.id)
+    return {"status": "deleted"}
 
 
 @app.put("/api/schedules/{job_type}/{repo_key}")
