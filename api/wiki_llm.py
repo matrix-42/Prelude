@@ -83,6 +83,10 @@ RATE_LIMIT_SIGNALS: tuple[str, ...] = (
     "429", "529",
     "overloaded", "too many requests",
     "quota exceeded", "usage limit",
+    # Claude Code CLI 5-hour-window phrasing observed in the wild:
+    # "You've hit your limit · resets 1:40am (America/Los_Angeles)"
+    "hit your limit", "your limit",
+    "limit · resets", "limit. resets",
 )
 
 

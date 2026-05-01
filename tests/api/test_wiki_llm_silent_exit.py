@@ -108,6 +108,38 @@ async def test_stderr_with_rate_limit_text_still_classified(monkeypatch):
         )
 
 
+async def test_claude_cli_hit_your_limit_text_classified(monkeypatch):
+    """Real text observed from Claude Code CLI on 5h-window rate-limit:
+       'You've hit your limit · resets 1:40am (America/Los_Angeles)'
+    Must be classified as RateLimitError, not RuntimeError. Earlier
+    pattern list missed this because it checked for 'usage limit' /
+    'quota exceeded' but not 'your limit' / 'hit your limit'."""
+    from api import wiki_llm
+    from api.job_model import RateLimitError
+
+    class _FakePopen:
+        def __init__(self, *a, **kw):
+            self.returncode = 1
+        def poll(self): return self.returncode
+        def terminate(self): pass
+        def kill(self): pass
+        def wait(self, timeout=None): return self.returncode
+        def communicate(self, input=None, timeout=None):
+            return (
+                "You've hit your limit · resets 1:40am (America/Los_Angeles)",
+                "",
+            )
+
+    monkeypatch.setattr("subprocess.Popen", _FakePopen)
+
+    with pytest.raises(RateLimitError):
+        await wiki_llm.call_llm(
+            provider="claude-code-subscription",
+            model="sonnet",
+            prompt="anything",
+        )
+
+
 async def test_non_silent_unknown_failure_still_runtime_error(monkeypatch):
     """A real diagnostic error (not silent, not rate-limit) should still
     raise RuntimeError after retries — we don't want to mask actual bugs
