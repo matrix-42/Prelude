@@ -47,6 +47,7 @@ INSIDE_MULTI_MODULE: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 from api import wiki_storage
 from api import wiki_prompts
+from api.job_model import RateLimitError, RetryableError
 from api.wiki_analysis import (
     analyze_codebase,
     fetch_local_repo_structure,
@@ -757,6 +758,19 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
         job.current_step = "Cancelled"
         job.updated_at = time.time()
         logger.info(f"[{job_id}] Job cancelled")
+    except (RateLimitError, RetryableError):
+        # Propagate recoverable errors UP so the multi-module orchestrator
+        # / outer handler / executor can transition the parent PreludeJob
+        # to RATE_LIMITED (with retry_at) — engaging auto-resume instead
+        # of silently swallowing the error as a per-module failure.
+        # Without this, the generic `except Exception` below would
+        # capture RateLimitError, set job.status=FAILED with the error
+        # string, and _generate_single_repo would re-raise as
+        # RuntimeError — losing the "this is a quota wall, not a bug"
+        # signal. (User-reported, 2026-04-30: monthly limit re-hit
+        # mid-run at page 28, orchestrator swallowed RateLimitError
+        # at this layer despite earlier orchestrator-level fix.)
+        raise
     except Exception as e:
         job.status = JobStatus.FAILED
         job.error = str(e)
