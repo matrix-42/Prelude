@@ -17,9 +17,76 @@ logger = logging.getLogger(__name__)
 
 
 # Initialize FastAPI app
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def lifespan(_app: "FastAPI"):
+    """Startup / shutdown wiring for the durable job system.
+
+    Sequence:
+      1. Construct JobStore.
+      2. reconcile_on_startup — graceful → PENDING(URGENT); crash → FAILED.
+      3. Side-effect-import api.jobs.generate_wiki to register handlers.
+      4. Start JobExecutor.run() and JobScheduler.run() as asyncio tasks.
+    Shutdown:
+      1. executor.shutdown(grace) — two-phase drain. Returns True only if
+         every in-flight task drained, in which case shutdown_clean=true
+         is set in the DB.
+      2. scheduler.stop() and cancel its task.
+    """
+    import asyncio
+    from api.job_store import JobStore
+    from api.job_executor import JobExecutor
+    from api.job_scheduler import JobScheduler
+    import api.jobs.generate_wiki  # noqa: F401  side-effect: register handler
+    import api.jobs.stale_update    # noqa: F401  side-effect: register handler
+    import api.jobs.full_regen      # noqa: F401  side-effect: register handler
+
+    # Test-only stub override. Loaded ONLY when PRELUDE_TEST_HANDLER is
+    # non-empty. Replaces the GENERATE_WIKI handler with a canned stub
+    # so Playwright tests can drive the full executor + store + scheduler
+    # stack without hitting the real `claude` binary.
+    if (os.environ.get("PRELUDE_TEST_HANDLER") or "").strip():
+        from api.jobs import _test_stubs
+        _test_stubs.install_from_env()
+
+    grace = int(os.environ.get("PRELUDE_SHUTDOWN_GRACE_SECONDS", "300"))
+
+    store = JobStore()
+    await store.reconcile_on_startup()
+
+    executor = JobExecutor(store)
+    scheduler = JobScheduler(store)
+
+    exec_task = asyncio.create_task(executor.run(), name="job-executor")
+    sched_task = asyncio.create_task(scheduler.run(), name="job-scheduler")
+
+    _app.state.store = store
+    _app.state.executor = executor
+    _app.state.scheduler = scheduler
+
+    try:
+        yield
+    finally:
+        try:
+            await executor.shutdown(grace_seconds=grace)
+        except Exception:
+            pass
+        scheduler.stop()
+        sched_task.cancel()
+        exec_task.cancel()
+        for t in (exec_task, sched_task):
+            try:
+                await asyncio.wait_for(t, timeout=2)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+
+
 app = FastAPI(
     title="Streaming API",
-    description="API for streaming chat completions"
+    description="API for streaming chat completions",
+    lifespan=lifespan,
 )
 
 # Configure CORS
@@ -194,9 +261,84 @@ async def export_wiki(request: WikiExportRequest):
         logger.error(error_msg)
         raise HTTPException(status_code=500, detail=error_msg)
 
+def _allowed_local_repo_roots() -> list[str]:
+    """Realpath'd allow-list of root directories from
+    `PRELUDE_LOCAL_REPO_ROOTS` (colon-separated, PATH-style).
+
+    Returns an empty list if the env var is unset — in that case the
+    caller falls back to the home-dir-minus-hidden-dirs rule. Used by
+    callers that want the explicit list (e.g. for the 403 response body
+    `configured_roots` field).
+    """
+    raw = os.environ.get("PRELUDE_LOCAL_REPO_ROOTS") or ""
+    out: list[str] = []
+    for c in (p for p in raw.split(":") if p):
+        try:
+            out.append(os.path.realpath(os.path.expanduser(c)))
+        except Exception:  # malformed path; skip silently
+            continue
+    return out
+
+
+def _is_within_allowed_local_repo_root(path: str) -> bool:
+    """Decide whether `path` is reachable through `/local_repo/structure`.
+
+    Two modes:
+
+    1. **Explicit env list** — if `PRELUDE_LOCAL_REPO_ROOTS` is set, the
+       allow-list IS that list (after `realpath` + `expanduser`). Any
+       path outside is denied. Useful when the user wants to extend
+       beyond home (e.g. `/Volumes/external_drive/code`) or restrict
+       to a single subtree.
+
+    2. **Default — anywhere under `$HOME` except hidden directories.**
+       A path is allowed iff its `realpath` is `$HOME` or under it AND
+       no path segment from `$HOME` downward starts with `.`. This
+       blocks `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`, `~/.kube`,
+       `~/.docker`, etc. — where credentials live by Unix convention —
+       while allowing any folder layout the user actually picks for
+       their repos. Principled rule, no arbitrary dev-folder list.
+
+    `realpath` is used everywhere so symlinks (e.g. inside `~/code/`
+    pointing at `/etc`) cannot escape.
+    """
+    try:
+        real = os.path.realpath(os.path.expanduser(path))
+    except Exception:
+        return False
+
+    # Mode 1: explicit env wins.
+    explicit = _allowed_local_repo_roots()
+    if explicit:
+        for root in explicit:
+            if real == root or real.startswith(root + os.sep):
+                return True
+        return False
+
+    # Mode 2: default = $HOME minus hidden subdirectories.
+    try:
+        home = os.path.realpath(os.path.expanduser("~"))
+    except Exception:
+        return False
+    if not (real == home or real.startswith(home + os.sep)):
+        return False
+    rel = os.path.relpath(real, home)
+    if rel == ".":
+        return True
+    return not any(part.startswith(".") for part in rel.split(os.sep))
+
+
 @app.get("/local_repo/structure")
 async def get_local_repo_structure(path: str = Query(None, description="Path to local repository")):
-    """Return the file tree and README content for a local repository."""
+    """Return the file tree and README content for a local repository.
+
+    Access is restricted to paths under `_allowed_local_repo_roots()`
+    (configurable via `PRELUDE_LOCAL_REPO_ROOTS`). Anything outside —
+    including arbitrary system paths like `/etc` — returns 403. The
+    allow-list is consulted *after* the existence check so a path that
+    simply doesn't exist still returns 404 (matches caller expectation
+    and the spec).
+    """
     if not path:
         return JSONResponse(
             status_code=400,
@@ -208,6 +350,21 @@ async def get_local_repo_structure(path: str = Query(None, description="Path to 
             status_code=404,
             content={"error": f"Directory not found: {path}"}
         )
+
+    if not _is_within_allowed_local_repo_root(path):
+        explicit = _allowed_local_repo_roots()
+        if explicit:
+            detail = {
+                "error": "Path is outside the configured local-repo allow-list.",
+                "configured_roots": explicit,
+                "hint": "PRELUDE_LOCAL_REPO_ROOTS is set; this path is not under any of those roots.",
+            }
+        else:
+            detail = {
+                "error": "Path is not under your home directory or is under a hidden directory (e.g. ~/.ssh, ~/.aws).",
+                "hint": "By default only paths under $HOME excluding hidden subdirs are allowed. Set PRELUDE_LOCAL_REPO_ROOTS=<colon-separated paths> to override.",
+            }
+        return JSONResponse(status_code=403, content=detail)
 
     try:
         logger.info(f"Processing local repository at: {path}")
@@ -313,22 +470,147 @@ def generate_json_export(repo_url: str, pages: List[WikiPage]) -> str:
     return json.dumps(export_data, indent=2)
 
 # --- Backend-driven wiki generation endpoints ---
-from api.wiki_generator import (
-    WikiGenerateRequest, start_generation, get_job_status, cancel_job
+# Routed through the new control plane (JobStore + JobExecutor). The legacy
+# in-memory _jobs dict is still used internally as the live progress store
+# while a job is running (the bridge in api/jobs/generate_wiki.py mirrors it
+# into the JobStore at 1s cadence). Frontend response shape is unchanged.
+from api.wiki_generator import WikiGenerateRequest
+from api.job_model import (
+    IdempotencyConflict, JobProgress, JobStatus, JobType, Priority,
+    TriggerType, make_repo_key, parse_repo_key,
 )
+
+
+def _get_store():
+    """Resolve the request-scoped JobStore from app.state (wired in main.py)
+    or fall back to a singleton on first use (so tests that don't go through
+    lifespan still work)."""
+    store = getattr(app.state, "store", None)
+    if store is None:
+        from api.job_store import JobStore
+        store = JobStore()
+        app.state.store = store
+    return store
+
+
+def _get_executor():
+    return getattr(app.state, "executor", None)
+
 
 @app.post("/api/wiki/generate")
 async def wiki_generate(request: WikiGenerateRequest):
-    """Start a wiki generation job. Returns job_id immediately."""
-    job_id = await start_generation(request)
-    return {"job_id": job_id, "status": "pending"}
+    """Create a GENERATE_WIKI job. Idempotent on (repo, params_hash).
+
+    Returns 200 with the existing job_id if a same-params active job
+    exists. Returns 409 with the existing job's id+params if a
+    different-params active job exists for the same repo. Otherwise
+    creates a new job.
+    """
+    # Ensure the handler is registered (side-effect import).
+    import api.jobs.generate_wiki  # noqa: F401
+
+    store = _get_store()
+    repo_key = make_repo_key(
+        request.repo_type, request.owner, request.repo, request.language
+    )
+    params = request.model_dump(exclude_none=False)
+    try:
+        job = await store.create_job(
+            job_type=JobType.GENERATE_WIKI,
+            repo_key=repo_key,
+            trigger=TriggerType.MANUAL,
+            priority=Priority.HIGH,
+            provider=request.provider,
+            params=params,
+        )
+    except IdempotencyConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "idempotency_conflict",
+                "existing_job_id": exc.existing_job_id,
+                "existing_params": exc.existing_params,
+            },
+        )
+    return {"job_id": job.job_id, "status": job.status.value.lower()}
+
 
 @app.get("/api/wiki/status/{job_id}")
 async def wiki_status(job_id: str):
-    """Poll the status of a wiki generation job."""
-    job = get_job_status(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+    """Status of a wiki generation job.
+
+    Authority follows the SCHEDULER.md "Authority" boundary contract:
+    completion is derived from disk artifacts (manifest + page files),
+    not from progress.pages_done. progress is used for current_step
+    and the progress bar.
+
+    Falls back to the legacy in-memory WikiJob for jobs that predate
+    the new system (e.g. left over in _jobs across the cutover).
+    """
+    store = _get_store()
+    job = await store.get_job(job_id)
+
+    # Legacy fallback: jobs created before the cutover live only in
+    # wiki_generator._jobs. Keep returning the old shape for them.
+    if job is None:
+        from api.wiki_generator import get_job_status as _legacy
+        legacy = _legacy(job_id)
+        if not legacy:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return _legacy_status_response(legacy)
+
+    progress = JobProgress.from_json(job.progress)
+    repo_type, owner, repo, language = parse_repo_key(job.repo_key)
+
+    # Read manifest from disk — wiki_structure is not on PreludeJob.
+    from api import wiki_storage
+    manifest = wiki_storage.read_manifest(owner, repo, repo_type, language) or {}
+    wiki_structure = manifest.get("wiki_structure", {})
+
+    completed_pages: dict = {}
+    for page in wiki_structure.get("pages", []):
+        content = wiki_storage.read_page(
+            owner, repo, repo_type, language, page["id"]
+        )
+        if not content:
+            continue
+        completed_pages[page["id"]] = {
+            "id": page["id"],
+            "title": page.get("title", page["id"]),
+            "content": content,
+            "filePaths": page.get("filePaths", []),
+            "importance": page.get("importance", "medium"),
+            "relatedPages": page.get("relatedPages", []),
+        }
+
+    pages_total = len(wiki_structure.get("pages", [])) or progress.pages_total
+    pages_completed = len(completed_pages)
+
+    # Map new JobStatus to the lowercase shape the frontend expects.
+    status_map = {
+        JobStatus.PENDING: "pending",
+        JobStatus.RUNNING: "running",
+        JobStatus.RATE_LIMITED: "rate_limited",
+        JobStatus.COMPLETED: "completed",
+        JobStatus.FAILED: "failed",
+        JobStatus.CANCELLED: "cancelled",
+    }
+
+    return {
+        "job_id": job.job_id,
+        "status": status_map.get(job.status, job.status.value.lower()),
+        "progress_pct": progress.pct,
+        "pages_total": pages_total,
+        "pages_completed": pages_completed,
+        "current_step": progress.current_step,
+        "error": job.error,
+        "wiki_structure": wiki_structure,
+        "completed_pages": completed_pages,
+    }
+
+
+def _legacy_status_response(job) -> dict:
+    """Reproduce the pre-cutover response shape for in-memory WikiJob rows."""
     return {
         "job_id": job.job_id,
         "status": job.status.value,
@@ -343,22 +625,467 @@ async def wiki_status(job_id: str):
                 "id": pid,
                 "title": ps.title,
                 "content": ps.content or "",
-                "filePaths": next((p.get("filePaths", []) for p in (job.wiki_structure or {}).get("pages", []) if p["id"] == pid), []),
-                "importance": next((p.get("importance", "medium") for p in (job.wiki_structure or {}).get("pages", []) if p["id"] == pid), "medium"),
-                "relatedPages": next((p.get("relatedPages", []) for p in (job.wiki_structure or {}).get("pages", []) if p["id"] == pid), []),
+                "filePaths": next(
+                    (p.get("filePaths", []) for p in (job.wiki_structure or {})
+                     .get("pages", []) if p["id"] == pid), [],
+                ),
+                "importance": next(
+                    (p.get("importance", "medium") for p in (job.wiki_structure or {})
+                     .get("pages", []) if p["id"] == pid), "medium",
+                ),
+                "relatedPages": next(
+                    (p.get("relatedPages", []) for p in (job.wiki_structure or {})
+                     .get("pages", []) if p["id"] == pid), [],
+                ),
             }
             for pid, ps in job.pages.items()
             if ps.status == "completed" and ps.content
         },
     }
 
+
 @app.delete("/api/wiki/jobs/{job_id}")
 async def wiki_cancel(job_id: str):
-    """Cancel a running wiki generation job."""
-    success = await cancel_job(job_id)
-    if not success:
+    """Cancel a wiki generation job in any cancellable state."""
+    store = _get_store()
+    executor = _get_executor()
+    job = await store.get_job(job_id)
+
+    if job is None:
+        # Fall through to the legacy cancel path for pre-cutover jobs.
+        from api.wiki_generator import cancel_job as _legacy_cancel
+        ok = await _legacy_cancel(job_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return {"status": "cancelled"}
+
+    if executor is not None:
+        ok = await executor.cancel(job_id)
+        if not ok:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Job is in non-cancellable state: {job.status.value}",
+            )
+        return {"status": "cancelled"}
+
+    # No executor wired (running outside lifespan, e.g. some tests):
+    # do a direct DB transition for PENDING/RATE_LIMITED.
+    from api.job_model import now_aware as _now
+    if job.status in (JobStatus.PENDING, JobStatus.RATE_LIMITED):
+        await store.transition(job_id, JobStatus.CANCELLED, completed_at=_now())
+        return {"status": "cancelled"}
+    raise HTTPException(
+        status_code=409,
+        detail=f"Job is in non-cancellable state: {job.status.value}",
+    )
+
+
+# --- New job-system endpoints (control-plane visibility) ---
+
+@app.get("/api/jobs")
+async def list_jobs(
+    repo_key: Optional[str] = None,
+    job_type: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: int = 100,
+):
+    store = _get_store()
+    jt = JobType(job_type) if job_type else None
+    st = JobStatus(status) if status else None
+    rows = await store.list_jobs(
+        repo_key=repo_key, job_type=jt, status=st, limit=limit
+    )
+    return [_job_to_dict(j) for j in rows]
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job_detail(job_id: str):
+    store = _get_store()
+    job = await store.get_job(job_id)
+    if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
-    return {"status": "cancelled"}
+    return _job_to_dict(job)
+
+
+@app.get("/api/jobs/{job_id}/events")
+async def get_job_events(job_id: str, limit: int = 100):
+    store = _get_store()
+    job = await store.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    events = await store.list_events(job_id, limit=limit)
+    return [{"id": e.id, "ts": e.ts, "kind": e.kind,
+             "payload": e.payload} for e in events]
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_job_endpoint(job_id: str):
+    return await wiki_cancel(job_id)
+
+
+from pydantic import BaseModel as _JobsBaseModel
+
+
+class _TriggerBody(_JobsBaseModel):
+    repo_key: str
+    params: Optional[Dict[str, Any]] = None
+    priority: Optional[str] = None  # "URGENT" | "HIGH" | "NORMAL"
+
+
+@app.post("/api/jobs/trigger/{job_type}")
+async def trigger_job(job_type: str, body: _TriggerBody):
+    """Manually create a HIGH-priority MANUAL job for the requested type.
+
+    Idempotent — if an active job already exists for
+    `(job_type, repo_key, params_hash)`, returns the existing job_id.
+    Different params for the same active `(job_type, repo_key)` →
+    409 (same idempotency rule as `POST /api/wiki/generate`).
+
+    `body.params` is merged on top of any saved schedule params for
+    this `(job_type, repo_key)` so callers can do `Run now` without
+    re-specifying every field. Body params win on conflict.
+    """
+    # Side-effect-import any handler the trigger may dispatch + the registry.
+    import api.jobs.generate_wiki  # noqa: F401
+    import api.jobs.stale_update   # noqa: F401
+    import api.jobs.full_regen     # noqa: F401
+    from api.jobs import JOB_HANDLERS
+
+    try:
+        jt = JobType(job_type)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown job_type: {job_type!r}. Valid: "
+                   f"{sorted(t.value for t in JobType)}",
+        )
+
+    if jt not in JOB_HANDLERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"job_type {jt.value} has no registered handler.",
+        )
+
+    store = _get_store()
+
+    # Pull saved schedule params if one exists for this (type, repo).
+    schedules = await store.list_schedules()
+    saved = next(
+        (s for s in schedules
+         if s.job_type == jt and s.repo_key == body.repo_key),
+        None,
+    )
+    saved_params: dict = {}
+    if saved is not None:
+        try:
+            saved_params = json.loads(saved.params or "{}")
+        except Exception:
+            saved_params = {}
+
+    # Backstop: every job-type handler we have today needs at least
+    # owner/repo/repo_type/language to do anything useful. Those are
+    # fully derivable from repo_key — derive them once and inject if
+    # the body+schedule didn't supply them, so a UI button that POSTs
+    # only `{repo_key}` (AutoUpdateCard's Run now, FullRegenModal's
+    # confirm) gets a runnable params dict instead of a Pydantic
+    # validation error 5 layers deep in the handler.
+    derived: dict = {}
+    try:
+        rt, ow, rp, lg = parse_repo_key(body.repo_key)
+        derived = {"repo_type": rt, "owner": ow, "repo": rp, "language": lg}
+    except ValueError:
+        # Malformed repo_key — let the handler surface the error.
+        pass
+
+    # `local_path` (and any other site-specific fields like
+    # `excluded_dirs`, `custom_guidance`) are not derivable. Pull
+    # them from the most-recent job for this repo_key — that job's
+    # params were a complete request, so reusing them here gives
+    # us the original onboarding context. Lowest precedence; later
+    # sources overwrite.
+    history_params: dict = {}
+    history = await store.list_jobs(repo_key=body.repo_key, limit=1)
+    if history:
+        try:
+            history_params = json.loads(history[0].params or "{}")
+        except Exception:
+            history_params = {}
+
+    # Precedence (highest → lowest): body > schedule > history > derived.
+    merged_params = {
+        **derived, **history_params, **saved_params, **(body.params or {}),
+    }
+    if "provider" not in merged_params:
+        merged_params["provider"] = os.environ.get(
+            "PRELUDE_DEFAULT_PROVIDER", "claude-code-subscription",
+        )
+
+    priority_map = {
+        "URGENT": Priority.URGENT,
+        "HIGH":   Priority.HIGH,
+        "NORMAL": Priority.NORMAL,
+    }
+    prio = priority_map.get((body.priority or "HIGH").upper(), Priority.HIGH)
+
+    try:
+        job = await store.create_job(
+            job_type=jt,
+            repo_key=body.repo_key,
+            trigger=TriggerType.MANUAL,
+            priority=prio,
+            provider=merged_params["provider"],
+            params=merged_params,
+        )
+    except IdempotencyConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "idempotency_conflict",
+                "existing_job_id": exc.existing_job_id,
+                "existing_params": exc.existing_params,
+            },
+        )
+    return {"job_id": job.job_id, "status": job.status.value.lower()}
+
+
+@app.post("/api/jobs/{job_id}/resume")
+async def resume_job(job_id: str):
+    """Manually re-queue a RATE_LIMITED job (skip the retry_at wait)."""
+    store = _get_store()
+    job = await store.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.status != JobStatus.RATE_LIMITED:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Only RATE_LIMITED jobs can be resumed (status={job.status.value})",
+        )
+    try:
+        await store.transition(
+            job_id, JobStatus.PENDING, priority=Priority.URGENT,
+        )
+    except Exception as exc:
+        # PoisonPillError or other — surface as 409.
+        raise HTTPException(status_code=409, detail=str(exc))
+    return {"status": "pending"}
+
+
+# --- Schedule endpoints ---
+
+@app.get("/api/schedules")
+async def list_schedules():
+    store = _get_store()
+    rows = await store.list_schedules()
+    return [
+        {
+            "id": s.id, "job_type": s.job_type.value, "repo_key": s.repo_key,
+            "cron": s.cron, "enabled": s.enabled, "params": s.params,
+            "last_fired": s.last_fired,
+        }
+        for s in rows
+    ]
+
+
+from pydantic import BaseModel as _SchedBaseModel
+
+
+class _SchedulePatch(_SchedBaseModel):
+    cron: Optional[str] = None
+    enabled: Optional[bool] = None
+
+
+@app.delete("/api/schedules/{job_type}/{repo_key}")
+async def delete_schedule(job_type: str, repo_key: str):
+    """Delete a schedule. 404 if no schedule exists for that
+    (job_type, repo_key). Does not cancel in-flight jobs already
+    created by the schedule."""
+    store = _get_store()
+    schedules = await store.list_schedules()
+    target = next(
+        (s for s in schedules
+         if s.job_type.value == job_type and s.repo_key == repo_key),
+        None,
+    )
+    if target is None:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    await store.delete_schedule(target.id)
+    return {"status": "deleted"}
+
+
+@app.put("/api/schedules/{job_type}/{repo_key}")
+async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
+    # Reject malformed cron at write time. The runtime path catches the
+    # same errors and skips the slot, but a silent-success+never-fires
+    # outcome is bad UX — the user typing in the UI deserves a 422.
+    if patch.cron is not None:
+        from croniter import croniter as _croniter
+        try:
+            _croniter(patch.cron)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "invalid_cron",
+                        "cron": patch.cron, "message": str(exc)},
+            )
+
+    store = _get_store()
+    try:
+        jt = JobType(job_type)
+    except ValueError:
+        raise HTTPException(
+            status_code=400, detail=f"unknown job_type {job_type!r}",
+        )
+
+    schedules = await store.list_schedules()
+    target = next(
+        (s for s in schedules
+         if s.job_type.value == job_type and s.repo_key == repo_key),
+        None,
+    )
+
+    # Upsert semantics. AutoUpdateCard's "Enable auto-update" click is
+    # the first PUT for that (job_type, repo_key) — there's no existing
+    # row to update. Treat the absence as "create" rather than 404,
+    # provided the request contains enough to define a schedule.
+    if target is None:
+        if patch.cron is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "no schedule exists for this (job_type, repo_key) "
+                    "and no cron was supplied — create requires both"
+                ),
+            )
+        await store.upsert_schedule(
+            job_type=jt, repo_key=repo_key, cron=patch.cron,
+            enabled=True if patch.enabled is None else patch.enabled,
+        )
+        return {"status": "created"}
+
+    await store.update_schedule(
+        target.id, cron=patch.cron, enabled=patch.enabled,
+    )
+    return {"status": "updated"}
+
+
+@app.get("/api/cron/preview")
+async def preview_cron(cron: str = Query(..., description="Cron expression to validate"),
+                       tz: Optional[str] = Query(None, description="IANA timezone, default = PRELUDE_TIMEZONE")):
+    """Validate a cron expression and return its next fire time + a
+    human-readable description. Used by the UI's CronInput component
+    to give users live feedback as they type.
+
+    Returns:
+      200 {valid: true, next_fire: <iso>, next_fire_in_seconds: <int>, description: <str>}
+      200 {valid: false, error: <str>} (200, NOT 422 — the endpoint is a
+          validator-as-a-service and the typed-and-still-typing UX
+          doesn't want flashes of error toasts).
+    """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from croniter import croniter
+    try:
+        zone = ZoneInfo(tz) if tz else None
+    except Exception:
+        zone = None
+    if zone is None:
+        from api.job_model import system_tz
+        zone = system_tz()
+
+    now = datetime.now(tz=zone)
+    try:
+        it = croniter(cron, now)
+        next_fire = it.get_next(datetime)
+        if next_fire.tzinfo is None:
+            next_fire = next_fire.replace(tzinfo=zone)
+        delta = int((next_fire - now).total_seconds())
+        # Best-effort human description: croniter doesn't ship one,
+        # so synthesise a minimal one for common shapes; otherwise
+        # echo the expression.
+        return {
+            "valid": True,
+            "next_fire": next_fire.isoformat(),
+            "next_fire_in_seconds": max(0, delta),
+            "description": _human_cron(cron),
+        }
+    except Exception as exc:
+        return {"valid": False, "error": str(exc)}
+
+
+def _human_cron(cron: str) -> str:
+    """Cheap human-readable description for the most common patterns.
+    Falls back to echoing the expression when no template matches."""
+    parts = cron.split()
+    if len(parts) != 5:
+        return cron
+    minute, hour, dom, mon, dow = parts
+    # 02:00 every day
+    if dom == "*" and mon == "*" and dow == "*" and minute.isdigit() and hour.isdigit():
+        return f"every day at {int(hour):02d}:{int(minute):02d}"
+    # Hourly
+    if minute.isdigit() and hour == "*" and dom == "*" and mon == "*" and dow == "*":
+        return f"every hour at minute {int(minute)}"
+    # Weekly
+    days = {"0": "Sunday", "1": "Monday", "2": "Tuesday", "3": "Wednesday",
+            "4": "Thursday", "5": "Friday", "6": "Saturday", "7": "Sunday"}
+    if dom == "*" and mon == "*" and dow in days and minute.isdigit() and hour.isdigit():
+        return f"every {days[dow]} at {int(hour):02d}:{int(minute):02d}"
+    # Every N minutes
+    if minute.startswith("*/") and hour == "*" and dom == "*" and mon == "*" and dow == "*":
+        return f"every {minute[2:]} minutes"
+    return cron
+
+
+@app.get("/api/quota")
+async def list_quota():
+    """Provider-quota status for the UI banner.
+
+    Returns ONLY currently-unavailable providers — healthy providers
+    are omitted from the array. Empty array means everything is OK.
+    Wire format per docs/SCHEDULER_UI.md §6 + QA_HANDOFF.md
+    UI-Q1 resolution.
+    """
+    store = _get_store()
+    rows = await store.list_unavailable_quotas()
+    return [
+        {"provider": q.provider, "available": False, "reset_at": q.reset_at}
+        for q in rows
+    ]
+
+
+def _job_to_dict(job) -> dict:
+    progress = JobProgress.from_json(job.progress)
+    return {
+        "job_id": job.job_id,
+        "job_type": job.job_type.value,
+        "repo_key": job.repo_key,
+        "status": job.status.value,
+        "trigger": job.trigger.value,
+        "priority": int(job.priority),
+        "provider": job.provider,
+        "retry_count": job.retry_count,
+        "requeue_count": job.requeue_count,
+        "error": job.error,
+        "created_at": job.created_at,
+        "started_at": job.started_at,
+        "completed_at": job.completed_at,
+        "retry_at": job.retry_at,
+        # `params` is the dict the job was created with; the drawer's
+        # ParamsSection reads this. Stored as a JSON string on the row
+        # to keep the schema simple — surfaced as a parsed dict here
+        # for consumer convenience. May contain repo-specific knobs
+        # (custom_guidance, excluded_dirs, etc.) but no secrets — the
+        # token field is filtered before storage.
+        "params": json.loads(job.params) if job.params else {},
+        "progress": {
+            "steps_total": progress.steps_total,
+            "steps_done": progress.steps_done,
+            "current_step": progress.current_step,
+            "pages_total": progress.pages_total,
+            "pages_completed": progress.pages_completed,
+            "pct": progress.pct,
+        },
+    }
 
 
 # --- Repo-specific guidance (for wiki generation) ---

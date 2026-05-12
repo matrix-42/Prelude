@@ -1,0 +1,212 @@
+"""JobScheduler — periodic tasks: re-queue rate-limited jobs, fire cron schedules.
+
+A simple asyncio loop. No external scheduler library (croniter is a parser,
+not a runner — we drive it).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from datetime import datetime, timedelta
+from typing import Optional
+
+from croniter import croniter
+
+from api.job_model import (
+    JobSchedule,
+    JobStatus,
+    PoisonPillError,
+    Priority,
+    TriggerType,
+    now_aware,
+    system_tz,
+)
+from api.job_store import JobStore
+
+
+logger = logging.getLogger(__name__)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+CRON_MAX_CATCHUP_MINUTES = _env_int("PRELUDE_CRON_MAX_CATCHUP_MINUTES", 60)
+SCHEDULER_TICK_SECONDS   = _env_int("PRELUDE_SCHEDULER_TICK_SECONDS", 30)
+
+
+class JobScheduler:
+    def __init__(
+        self,
+        store: JobStore,
+        *,
+        tz=None,
+        max_catchup: Optional[timedelta] = None,
+        tick_seconds: Optional[int] = None,
+    ):
+        self._store = store
+        self._tz = tz or system_tz()
+        self._max_catchup = max_catchup or timedelta(
+            minutes=CRON_MAX_CATCHUP_MINUTES
+        )
+        self._tick = tick_seconds or SCHEDULER_TICK_SECONDS
+        self._stop = asyncio.Event()
+
+    async def run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=self._tick)
+                # If wait() returned, _stop was set → exit.
+                return
+            except asyncio.TimeoutError:
+                pass
+
+            # Independent try/except per pass: a transient bug in one
+            # responsibility must not pause the other across the tick.
+            # See QA_HANDOFF.md "Should _promote_rate_limited and
+            # _fire_cron_schedules be independent passes within a tick?".
+            try:
+                await self._promote_rate_limited()
+            except Exception:
+                logger.exception("_promote_rate_limited error")
+            try:
+                await self._fire_cron_schedules()
+            except Exception:
+                logger.exception("_fire_cron_schedules error")
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    # ------------------------------------------------------------------
+    # Rate-limit promotion
+    # ------------------------------------------------------------------
+
+    async def _promote_rate_limited(self) -> None:
+        """Move RATE_LIMITED jobs whose retry_at has passed into PENDING(URGENT).
+
+        Note: PENDING jobs with future retry_at (RetryableError backoff) do
+        NOT need promotion — they self-unlock when dequeue_next sees retry_at
+        is no longer in the future.
+        """
+        for job in await self._store.get_due_retries():
+            if job.status != JobStatus.RATE_LIMITED:
+                # PENDING-with-retry_at is dequeue's problem, not ours.
+                continue
+            try:
+                await self._store.transition(
+                    job.job_id, JobStatus.PENDING,
+                    priority=Priority.URGENT,
+                )
+            except PoisonPillError:
+                # transition() already routed to FAILED.
+                logger.warning(json.dumps({
+                    "event": "job_poison_pill",
+                    "job_id": job.job_id,
+                }))
+                continue
+            else:
+                # Provider may now be available again. We mark it available
+                # here so the executor can dequeue. If the resumed run
+                # rate-limits again, the executor will re-mark unavailable.
+                await self._store.set_provider_available(job.provider)
+                logger.info(json.dumps({
+                    "event": "job_resumed_from_rate_limit",
+                    "job_id": job.job_id,
+                    "provider": job.provider,
+                }))
+
+    # ------------------------------------------------------------------
+    # Cron schedules
+    # ------------------------------------------------------------------
+
+    async def _fire_cron_schedules(self) -> None:
+        now = now_aware().astimezone(self._tz)
+        for sched in await self._store.get_enabled_schedules():
+            await self._maybe_fire(sched, now=now)
+
+    async def _maybe_fire(self, sched: JobSchedule, *, now: datetime) -> None:
+        last = (
+            datetime.fromisoformat(sched.last_fired)
+            if sched.last_fired
+            else (now - timedelta(days=365))
+        )
+        # Localize last to scheduler tz if it's naive (defensive — we always
+        # write aware ISOs, but be safe with old DB rows).
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=self._tz)
+
+        try:
+            it = croniter(sched.cron, last)
+            next_fire: datetime = it.get_next(datetime)
+        except Exception as exc:
+            logger.error(json.dumps({
+                "event": "schedule_invalid_cron",
+                "schedule_id": sched.id,
+                "cron": sched.cron,
+                "error": str(exc),
+            }))
+            return
+
+        if next_fire.tzinfo is None:
+            next_fire = next_fire.replace(tzinfo=self._tz)
+
+        if next_fire > now:
+            return
+
+        # Stale missed fire: skip and advance last_fired to now.
+        if (now - next_fire) > self._max_catchup:
+            await self._store.mark_schedule_fired(sched.id, fired_at=now)
+            logger.info(json.dumps({
+                "event": "schedule_skipped_stale",
+                "schedule_id": sched.id,
+                "next_fire": next_fire.isoformat(),
+                "skew_s": (now - next_fire).total_seconds(),
+            }))
+            return
+
+        # Idempotency: if there's already an active job for this (type, repo),
+        # skip and advance last_fired so we don't keep retrying.
+        active = await self._store.get_active_jobs(sched.job_type, sched.repo_key)
+        if active:
+            await self._store.mark_schedule_fired(sched.id, fired_at=now)
+            logger.info(json.dumps({
+                "event": "schedule_skipped_active_exists",
+                "schedule_id": sched.id,
+                "active_job_id": active[0].job_id,
+            }))
+            return
+
+        # Resolve a provider for the SCHEDULED trigger. Convention: if the
+        # schedule's params carry "provider" use it, otherwise fall back to
+        # the env-default. Tests can override via params.
+        params = json.loads(sched.params or "{}")
+        provider = params.get("provider", os.environ.get(
+            "PRELUDE_DEFAULT_PROVIDER", "claude-code-subscription"
+        ))
+
+        try:
+            job = await self._store.create_job(
+                job_type=sched.job_type,
+                repo_key=sched.repo_key,
+                trigger=TriggerType.SCHEDULED,
+                priority=Priority.NORMAL,
+                provider=provider,
+                params=params,
+            )
+        except Exception:
+            logger.exception(f"schedule {sched.id} create_job failed")
+            return
+
+        await self._store.mark_schedule_fired(sched.id, fired_at=now)
+        logger.info(json.dumps({
+            "event": "schedule_fired",
+            "schedule_id": sched.id,
+            "job_id": job.job_id,
+            "job_type": sched.job_type.value,
+            "repo_key": sched.repo_key,
+        }))

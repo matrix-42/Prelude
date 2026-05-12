@@ -399,14 +399,24 @@ def analyze_callgraph(repo_path: str, packages_data: Dict[str, Any]) -> Dict[str
             basename = os.path.splitext(os.path.basename(fp))[0]
             class_to_pkg[basename] = pkg_name
 
-    # Scan each package's service/controller files for cross-module references
+    # Scan ALL files in each package (not just services/controllers/configs).
+    # Limiting to Spring-shaped files used to leave non-Spring codebases (CLI
+    # tools, plain Java apps) with an empty callgraph and Round 3 skipped.
     for pkg_name, pkg_info in packages_data.items():
-        source_files = (
+        # Use all_files when present; fall back to the typed file lists.
+        source_files = pkg_info.get("all_files") or (
             pkg_info.get("services", []) +
             pkg_info.get("controllers", []) +
-            pkg_info.get("configs", [])
+            pkg_info.get("configs", []) +
+            pkg_info.get("entities", []) +
+            pkg_info.get("dtos", []) +
+            pkg_info.get("enums", [])
         )
         for fp in source_files:
+            # Only process Java/Kotlin source — others rarely have parseable
+            # package-level imports.
+            if not fp.endswith((".java", ".kt", ".kts")):
+                continue
             full_path = os.path.join(repo_path, fp)
             if not os.path.isfile(full_path):
                 continue
@@ -416,7 +426,7 @@ def analyze_callgraph(repo_path: str, packages_data: Dict[str, Any]) -> Dict[str
             except Exception:
                 continue
 
-            # Detect injected services (Spring @Autowired / constructor injection)
+            # ---- Detection layer 1: Spring-flavored DI (kept) ----
             for match in re.finditer(
                 r'(?:@Autowired|private\s+final)\s+\w*\s*(\w+Service\w*)\s',
                 content
@@ -429,25 +439,34 @@ def analyze_callgraph(repo_path: str, packages_data: Dict[str, Any]) -> Dict[str
                     if target_pkg in callgraph:
                         callgraph[target_pkg]["called_by"].add(pkg_name)
 
-            # Detect imports from other packages
-            for match in re.finditer(r'import\s+[\w.]+\.(\w+)\.(?:entity|dto|service)\.(\w+)', content):
-                imported_pkg = match.group(1)
-                imported_class = match.group(2)
-                if imported_pkg != pkg_name and imported_pkg in packages_data:
-                    callgraph[pkg_name]["calls"].add(imported_pkg)
-                    if imported_pkg in callgraph:
-                        callgraph[imported_pkg]["called_by"].add(pkg_name)
-                    # Track shared entities
-                    if 'Entity' in imported_class:
-                        callgraph[pkg_name]["shared_entities"].add(imported_class)
-                        if imported_pkg in callgraph:
-                            callgraph[imported_pkg]["shared_entities"].add(imported_class)
+            # ---- Detection layer 2: imports of any class declared in our
+            # package index. This is the framework-agnostic fallback that
+            # makes R3 work for plain Java / CLI / non-Spring codebases.
+            # We accept any `import a.b.c.SomeClass;` (or `... .*;`) where
+            # SomeClass appears in our class_to_pkg map.
+            for match in re.finditer(
+                r'^\s*import\s+(?:static\s+)?([\w.]+);', content, re.MULTILINE,
+            ):
+                fqn = match.group(1)
+                # Last segment is the class (or "*"); ignore wildcard imports.
+                last = fqn.rsplit(".", 1)[-1]
+                if last == "*" or not last:
+                    continue
+                target_pkg = class_to_pkg.get(last)
+                if target_pkg and target_pkg != pkg_name:
+                    callgraph[pkg_name]["calls"].add(target_pkg)
+                    if target_pkg in callgraph:
+                        callgraph[target_pkg]["called_by"].add(pkg_name)
+                    # Heuristic: if the class name ends in Entity/Dto/Event,
+                    # tag accordingly for richer R3 prompts.
+                    if last.endswith("Entity") or last.endswith("Dto"):
+                        callgraph[pkg_name]["shared_entities"].add(last)
+                        if target_pkg in callgraph:
+                            callgraph[target_pkg]["shared_entities"].add(last)
 
-            # Detect event publishing
+            # ---- Detection layer 3: Spring application-event signals (kept) ----
             for match in re.finditer(r'publishEvent\s*\(\s*new\s+(\w+Event)', content):
                 callgraph[pkg_name]["events_published"].add(match.group(1))
-
-            # Detect event consumption
             for match in re.finditer(r'@EventListener[\s\S]{0,100}(\w+Event)', content):
                 callgraph[pkg_name]["events_consumed"].add(match.group(1))
 

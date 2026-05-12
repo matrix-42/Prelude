@@ -22,7 +22,7 @@ import json
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Any
 
 logger = logging.getLogger(__name__)
@@ -197,7 +197,7 @@ def save_manifest(
         "provider": provider,
         "model": model,
         "language": language,
-        "updated_at": datetime.utcnow().isoformat() + "Z",
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z",
         "git": git,
         "guidance_used": guidance_used,
     }
@@ -325,6 +325,103 @@ def list_completed_page_ids(owner: str, repo: str, repo_type: str, language: str
     if not os.path.isdir(pages_dir):
         return []
     return [os.path.splitext(f)[0] for f in os.listdir(pages_dir) if f.endswith('.md')]
+
+
+# ---------------------------------------------------------------------------
+# Source-file-per-page index (used by STALE_UPDATE)
+# ---------------------------------------------------------------------------
+
+def read_page_sources(
+    owner: str, repo: str, repo_type: str, language: str,
+) -> Dict[str, List[str]]:
+    """Map `page_id → [source_file, ...]` for every page recorded on disk.
+
+    The data lives in `manifest.json`'s `wiki_structure.pages[].filePaths`
+    — already populated by the legacy pipeline at the point where the
+    LLM is told which source files inform each page. This function does
+    NOT introduce a separate index file; it reads what's already there.
+
+    - Single-module repo: reads `manifest.json` directly.
+    - Multi-module repo (has `generation.yaml`): walks
+      `modules/<mod>/manifest.json` for each module and namespaces the
+      page id as `<mod>__<page_id>`. Repo-level pages (under
+      `<storage>/pages/`) are namespaced with the `__repo__` prefix to
+      match `_resolve_multi_page_path`'s convention.
+
+    Source paths are returned verbatim from the manifest. By
+    convention they are relative to the repo root.
+    """
+    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+    out: Dict[str, List[str]] = {}
+
+    def _consume(manifest: Dict[str, Any], prefix: str) -> None:
+        for p in manifest.get("wiki_structure", {}).get("pages", []):
+            page_id = p.get("id")
+            if not page_id:
+                continue
+            out[f"{prefix}{page_id}"] = list(p.get("filePaths") or [])
+
+    if os.path.isfile(gen_path):
+        # Multi-module: per-module manifests, plus the optional
+        # repo-level manifest.
+        modules_dir = os.path.join(storage_dir, "modules")
+        if os.path.isdir(modules_dir):
+            for mod in sorted(os.listdir(modules_dir)):
+                mod_manifest = os.path.join(modules_dir, mod, "manifest.json")
+                if not os.path.isfile(mod_manifest):
+                    continue
+                try:
+                    with open(mod_manifest, "r", encoding="utf-8") as f:
+                        _consume(json.load(f), prefix=f"{mod}__")
+                except Exception as e:
+                    logger.warning(
+                        f"read_page_sources: failed to read {mod_manifest}: {e}"
+                    )
+        repo_manifest_path = get_manifest_path(owner, repo, repo_type, language)
+        if os.path.isfile(repo_manifest_path):
+            try:
+                with open(repo_manifest_path, "r", encoding="utf-8") as f:
+                    _consume(json.load(f), prefix="__repo__")
+            except Exception as e:
+                logger.warning(
+                    f"read_page_sources: failed to read {repo_manifest_path}: {e}"
+                )
+        return out
+
+    # Single-module: one manifest.
+    manifest_path = get_manifest_path(owner, repo, repo_type, language)
+    if not os.path.isfile(manifest_path):
+        return out
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            _consume(json.load(f), prefix="")
+    except Exception as e:
+        logger.warning(f"read_page_sources: failed to read {manifest_path}: {e}")
+    return out
+
+
+def pages_affected_by(
+    owner: str, repo: str, repo_type: str, language: str,
+    changed_files: List[str] | set,
+) -> set:
+    """Page IDs whose source list intersects `changed_files`.
+
+    `changed_files` items must be relative to the repo root (the same
+    convention as `manifest.json` `filePaths`). An empty
+    `changed_files` returns an empty set without reading the manifest.
+
+    Used by `STALE_UPDATE` to compute the regen target list from
+    `git log --name-only`.
+    """
+    changed = set(changed_files or ())
+    if not changed:
+        return set()
+    sources = read_page_sources(owner, repo, repo_type, language)
+    return {
+        page_id for page_id, files in sources.items()
+        if changed.intersection(files)
+    }
 
 
 def read_full_wiki_multi(owner: str, repo: str, repo_type: str, language: str) -> Optional[Dict[str, Any]]:
@@ -552,7 +649,7 @@ def archive_wiki(owner: str, repo: str, repo_type: str, language: str) -> Option
 
     parent = os.path.dirname(storage_dir)
     base = os.path.basename(storage_dir)
-    ts = datetime.utcnow().strftime("%Y%m%d-%H%M%S")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     archive_path = os.path.join(parent, f"{base}.archive-{ts}")
     try:
         os.rename(storage_dir, archive_path)

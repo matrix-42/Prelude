@@ -40,8 +40,14 @@ if is_development:
 import uvicorn
 
 if __name__ == "__main__":
-    # Get port from environment variable or use default
-    port = int(os.environ.get("PORT", 8001))
+    # PORT must be set via .env (committed) or .env.local. No default in code.
+    _port_env = os.environ.get("PORT")
+    if not _port_env:
+        sys.exit(
+            "PORT is not set. Run via ./start.sh or ./scripts/start.sh "
+            "(both load .env), or restore .env from .env.example."
+        )
+    port = int(_port_env)
 
     # Import the app here to ensure environment variables are set first
     from api.api import app

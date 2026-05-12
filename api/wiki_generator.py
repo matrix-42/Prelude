@@ -22,6 +22,7 @@ All storage helpers live in api/wiki_storage.py
 """
 
 import asyncio
+import contextvars
 import logging
 import os
 import re
@@ -34,8 +35,19 @@ from urllib.parse import unquote
 
 from pydantic import BaseModel
 
+
+# Context flag: set to True by the multi-module orchestrator before it
+# calls _generate_single_repo for an inner module. Read by
+# run_wiki_generation to suppress recursive multi-module dispatch — a
+# module's sub-directories are treated as folders/packages, not as
+# their own nested wikis. Multi-module is single-layer by design.
+INSIDE_MULTI_MODULE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "INSIDE_MULTI_MODULE", default=False
+)
+
 from api import wiki_storage
 from api import wiki_prompts
+from api.job_model import RateLimitError, RetryableError
 from api.wiki_analysis import (
     analyze_codebase,
     fetch_local_repo_structure,
@@ -334,8 +346,18 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                 [unquote(d) for d in request.excluded_dirs.split('\n') if d.strip()]
                 if request.excluded_dirs else None
             ),
+            include=(
+                # Honor user-supplied `included_dirs` at the multi-module
+                # discovery boundary. Without this, multi-module runs walk
+                # every qualifying child directory regardless of what the
+                # user asked to scope to. User-reported (2026-04-29):
+                # included_dirs="captive-portal\ndevice-support" was being
+                # dropped and the run went to "Module common (4445 files)".
+                [unquote(d) for d in request.included_dirs.split('\n') if d.strip()]
+                if request.included_dirs else None
+            ),
         )
-        if len(_modules) >= 2:
+        if len(_modules) >= 2 and not INSIDE_MULTI_MODULE.get():
             logger.info(
                 f"[{job_id}] Multi-module repo detected: "
                 f"{[m['display_name'] for m in _modules]}"
@@ -736,6 +758,19 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
         job.current_step = "Cancelled"
         job.updated_at = time.time()
         logger.info(f"[{job_id}] Job cancelled")
+    except (RateLimitError, RetryableError):
+        # Propagate recoverable errors UP so the multi-module orchestrator
+        # / outer handler / executor can transition the parent PreludeJob
+        # to RATE_LIMITED (with retry_at) — engaging auto-resume instead
+        # of silently swallowing the error as a per-module failure.
+        # Without this, the generic `except Exception` below would
+        # capture RateLimitError, set job.status=FAILED with the error
+        # string, and _generate_single_repo would re-raise as
+        # RuntimeError — losing the "this is a quota wall, not a bug"
+        # signal. (User-reported, 2026-04-30: monthly limit re-hit
+        # mid-run at page 28, orchestrator swallowed RateLimitError
+        # at this layer despite earlier orchestrator-level fix.)
+        raise
     except Exception as e:
         job.status = JobStatus.FAILED
         job.error = str(e)

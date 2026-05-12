@@ -2,6 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 import { ThemeProvider } from "next-themes";
 import { LanguageProvider } from "@/contexts/LanguageContext";
+import { QuotaBanner } from "@/components/jobs/QuotaBanner";
+import { TopNav } from "@/components/jobs/TopNav";
 
 export const metadata: Metadata = {
   title: "Prelude",
@@ -26,6 +28,8 @@ export default function RootLayout({
       <body className="antialiased">
         <ThemeProvider attribute="data-theme" defaultTheme="system" enableSystem>
           <LanguageProvider>
+            <QuotaBanner />
+            <TopNav />
             {children}
           </LanguageProvider>
         </ThemeProvider>

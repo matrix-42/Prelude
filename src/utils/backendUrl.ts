@@ -1,10 +1,17 @@
 // Backend-URL derivation.
 //
 // Browser: host = window.location.hostname (whatever the user loaded the page from).
-// Server (Next.js API routes, RSC): host = localhost (same process group as FastAPI).
-// Port: NEXT_PUBLIC_BACKEND_PORT (required because it differs from the frontend port).
+// Server (Next.js API routes, RSC): host = 127.0.0.1 (same process group as FastAPI).
+// Port: NEXT_PUBLIC_BACKEND_PORT — required, no default. .env (committed)
+// supplies it out of the box; fail loud if someone wires up an env that lacks it.
 
-const PORT = process.env.NEXT_PUBLIC_BACKEND_PORT || '8001';
+const PORT = process.env.NEXT_PUBLIC_BACKEND_PORT;
+if (!PORT) {
+  throw new Error(
+    "NEXT_PUBLIC_BACKEND_PORT is not set. Copy .env.example to .env or " +
+    "run via ./scripts/start.sh."
+  );
+}
 
 export function backendHttpUrl(): string {
   if (typeof window === 'undefined') {

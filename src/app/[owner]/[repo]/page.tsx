@@ -14,7 +14,10 @@ import { extractUrlDomain, extractUrlPath } from '@/utils/urlDecoder';
 import Link from 'next/link';
 import { useParams, useSearchParams } from 'next/navigation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FaBitbucket, FaBookOpen, FaComments, FaDownload, FaExclamationTriangle, FaFileExport, FaFolder, FaGithub, FaGitlab, FaHome, FaSync, FaTimes } from 'react-icons/fa';
+import { FaBitbucket, FaBookOpen, FaComments, FaDownload, FaExclamationTriangle, FaFileExport, FaFolder, FaGithub, FaGitlab, FaHome, FaSync, FaTimes, FaTrashAlt } from 'react-icons/fa';
+import { FullRegenModal } from '@/components/jobs/FullRegenModal';
+import { IdempotencyConflictModal } from '@/components/jobs/IdempotencyConflictModal';
+import { AutoUpdateCard } from '@/components/jobs/AutoUpdateCard';
 // Define the WikiSection and WikiStructure types directly in this file
 // since the imported types don't have the sections and rootSections properties
 interface WikiSection {
@@ -322,6 +325,19 @@ export default function RepoWikiPage() {
   const [guidanceUsed, setGuidanceUsed] = useState<string | null>(null);
   // Regenerate flow (used for spinner on the editor button)
   const [regenerating, setRegenerating] = useState<boolean>(false);
+  // FULL_REGEN flow — explicit "delete everything and rebuild" path
+  // distinct from the existing Regenerate Context button (which routes
+  // through ModelSelectionModal and the legacy /api/wiki/generate
+  // resume-from-disk path).
+  const [showFullRegenModal, setShowFullRegenModal] = useState(false);
+  // Idempotency conflict on POST /api/wiki/generate — populated when the
+  // backend returns 409 because an active job for this (repo, params)
+  // already exists with different params.
+  const [idempotencyConflict, setIdempotencyConflict] = useState<{
+    existing_job_id: string;
+    existing_params: Record<string, unknown>;
+    attempted_params: Record<string, unknown>;
+  } | null>(null);
 
   // Backend-driven context generation
   const startBackendGeneration = useCallback(async () => {
@@ -361,6 +377,24 @@ export default function RepoWikiPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
       });
+
+      // 409 — an active job for this repo exists with different params.
+      // Surface the IdempotencyConflictModal so the user can decide
+      // whether to view the existing job or cancel and start fresh.
+      if (response.status === 409) {
+        const body = await response.json().catch(() => ({}));
+        const detail = body?.detail ?? {};
+        if (detail?.error === 'idempotency_conflict' && detail?.existing_job_id) {
+          setIdempotencyConflict({
+            existing_job_id: detail.existing_job_id,
+            existing_params: detail.existing_params ?? {},
+            attempted_params: requestBody as Record<string, unknown>,
+          });
+          setIsLoading(false);
+          setLoadingMessage(undefined);
+          return;
+        }
+      }
 
       if (!response.ok) {
         throw new Error(`Failed to start generation: ${response.status}`);
@@ -1107,6 +1141,37 @@ export default function RepoWikiPage() {
                 </button>
               </div>
 
+              {/* Force-rebuild (FULL_REGEN) button. Distinct from the
+                  Regenerate Context button above — that one resumes from
+                  disk and skips already-completed pages. This one purges
+                  every artifact and rebuilds from zero. Hidden when no
+                  wiki has been generated yet. */}
+              {Object.keys(generatedPages).length > 0 && (
+                <div className="mb-3">
+                  <button
+                    onClick={() => setShowFullRegenModal(true)}
+                    disabled={isLoading}
+                    data-testid="force-rebuild-button"
+                    className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50 disabled:cursor-not-allowed border border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 transition-colors hover:cursor-pointer"
+                    title="Delete all generated pages and rebuild from scratch (FULL_REGEN)"
+                  >
+                    <FaTrashAlt className="mr-2" />
+                    Force rebuild
+                  </button>
+                </div>
+              )}
+
+              {/* Auto-update card. Shown only after the wiki has been
+                  generated (the schedule needs an existing wiki to
+                  refresh against). Wired to STALE_UPDATE under the hood. */}
+              {Object.keys(generatedPages).length > 0 && (
+                <div className="mb-5">
+                  <AutoUpdateCard
+                    repoKey={`${effectiveRepoInfo.type}__${effectiveRepoInfo.owner}__${effectiveRepoInfo.repo}__${language}`}
+                  />
+                </div>
+              )}
+
               {/* User Guidance button */}
               <div className="mb-5">
                 <button
@@ -1254,6 +1319,37 @@ export default function RepoWikiPage() {
         authCode={authCode}
         setAuthCode={setAuthCode}
         isAuthLoading={isAuthLoading}
+      />
+
+      {/* 409 idempotency-conflict modal — opened when POST
+          /api/wiki/generate returns 409 because an active job for
+          this (repo_key, params) already exists. */}
+      <IdempotencyConflictModal
+        conflict={idempotencyConflict}
+        onClose={() => setIdempotencyConflict(null)}
+        onCancelAndRetry={async () => {
+          // After the existing job is cancelled (handled inside the
+          // modal), retry the original generation.
+          setIdempotencyConflict(null);
+          await startBackendGeneration();
+        }}
+      />
+
+      {/* FULL_REGEN destructive-rebuild modal. */}
+      <FullRegenModal
+        open={showFullRegenModal}
+        onClose={() => setShowFullRegenModal(false)}
+        repoKey={`${effectiveRepoInfo.type}__${effectiveRepoInfo.owner}__${effectiveRepoInfo.repo}__${language}`}
+        onTriggered={() => {
+          setShowFullRegenModal(false);
+          // Reset the in-flight view state so the user sees the
+          // rebuild start fresh rather than "stuck" on the old wiki.
+          setCurrentPageId(undefined);
+          setWikiStructure(undefined);
+          setGeneratedPages({});
+          setIsLoading(true);
+          setLoadingMessage('Force rebuild started — old pages deleted; new generation running…');
+        }}
       />
 
     </div>

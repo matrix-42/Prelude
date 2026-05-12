@@ -53,8 +53,14 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
-.env*
+# env files
+# .env (shared, non-secret defaults like ports) IS committed so the project
+# works out of the box.
+# .env.local (and .env.<environment>.local) hold per-machine overrides and
+# any secrets — those stay local-only.
+.env.local
+.env.*.local
+!.env
 !.env.example
 
 # vercel
@@ -79,3 +85,7 @@ certs/
 docs/
 tmp/
 
+
+# Playwright artifacts
+test-results/
+tests/playwright-report/
