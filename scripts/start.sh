@@ -28,8 +28,16 @@ else
     echo "[backend] pid $!"
 fi
 
-if lsof -ti :"$FRONT_PORT" >/dev/null 2>&1; then
+if curl -sf -o /dev/null "http://127.0.0.1:$FRONT_PORT/" 2>/dev/null; then
     echo "[frontend] already running on $FRONT_PORT — skip"
+elif lsof -ti :"$FRONT_PORT" >/dev/null 2>&1; then
+    echo "[frontend] port $FRONT_PORT bound but not serving — killing stale process"
+    lsof -ti :"$FRONT_PORT" | xargs kill -9 2>/dev/null || true
+    sleep 1
+    echo "[frontend] launching on $FRONT_PORT"
+    FRONT_PORT="$FRONT_PORT" nohup npm run dev \
+        > /tmp/prelude-frontend.log 2>&1 &
+    echo "[frontend] pid $!"
 else
     echo "[frontend] launching on $FRONT_PORT"
     FRONT_PORT="$FRONT_PORT" nohup npm run dev \
@@ -37,8 +45,8 @@ else
     echo "[frontend] pid $!"
 fi
 
-echo "[wait] checking readiness..."
-for _ in $(seq 1 30); do
+echo "[wait] checking readiness (up to 90s for Next.js cold compile)..."
+for _ in $(seq 1 90); do
     if curl -sf -o /dev/null "http://127.0.0.1:$PORT/api/quota" \
        && curl -sf -o /dev/null "http://127.0.0.1:$FRONT_PORT/"; then
         echo "[ok] backend + frontend ready"
@@ -49,5 +57,7 @@ for _ in $(seq 1 30); do
     sleep 1
 done
 
-echo "[warn] services launched but not both responsive yet — tail the logs"
+echo "[warn] services launched but not both responsive after 90s"
+echo "  backend  log: /tmp/prelude-backend.log"
+echo "  frontend log: /tmp/prelude-frontend.log"
 exit 1
