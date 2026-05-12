@@ -395,6 +395,12 @@ async def run_multi_module_wiki(
             with gen_path.open(encoding="utf-8") as _f:
                 _plan = _yaml.safe_load(_f) or {}
             _plan["git"] = git_info
+            if "stale_update_state" not in _plan:
+                _plan["stale_update_state"] = {
+                    "last_run_commit": None,
+                    "pending_pages": [],
+                    "last_run_at": None,
+                }
             _wm.write_generation_yaml(gen_path, _plan)
 
     # Summary log

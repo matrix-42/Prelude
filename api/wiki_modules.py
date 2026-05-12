@@ -231,6 +231,7 @@ def _default_generation_plan(
 ) -> dict:
     """Produce the 'plan' half of generation.yaml from built-in defaults."""
     plan = {
+        "type": "multi_module",
         "init": {
             "owner": owner,
             "repo": repo,

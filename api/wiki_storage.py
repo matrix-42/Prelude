@@ -90,6 +90,101 @@ def ensure_storage_dir(owner: str, repo: str, repo_type: str, language: str) -> 
 
 
 # ---------------------------------------------------------------------------
+# Wiki-type detection and unified runtime state
+# ---------------------------------------------------------------------------
+
+def is_multi_module_storage(storage_dir: str) -> bool:
+    """Detect wiki type from generation.yaml content, not file presence.
+
+    Backward-compat rules (priority order):
+      1. generation.yaml present + type == "multi_module" → True
+      2. generation.yaml present + type == "single_module" → False
+      3. generation.yaml present + no type field → True  (legacy multi-module wiki)
+      4. no generation.yaml → False  (legacy single-module wiki)
+    """
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+    if not os.path.isfile(gen_path):
+        return False
+    try:
+        import yaml as _yaml
+        with open(gen_path, encoding="utf-8") as f:
+            gen = _yaml.safe_load(f) or {}
+        t = gen.get("type")
+        if t == "single_module":
+            return False
+        return True  # "multi_module" or absent (legacy)
+    except Exception:
+        return True  # treat unreadable generation.yaml as multi-module (safe default)
+
+
+def load_wiki_state(storage_dir: str) -> dict:
+    """Return stale_update_state dict for any wiki type.
+
+    Reads from generation.yaml if present; falls back to manifest.json
+    for legacy single-module wikis. Returns {} if no state recorded.
+    """
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+    if os.path.isfile(gen_path):
+        try:
+            import yaml as _yaml
+            with open(gen_path, encoding="utf-8") as f:
+                gen = _yaml.safe_load(f) or {}
+            return gen.get("stale_update_state") or {}
+        except Exception as e:
+            logger.warning(f"load_wiki_state: failed to read generation.yaml: {e}")
+            return {}
+    manifest_path = os.path.join(storage_dir, "manifest.json")
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, encoding="utf-8") as f:
+                m = json.load(f)
+            return m.get("stale_update_state") or {}
+        except Exception as e:
+            logger.warning(f"load_wiki_state: failed to read manifest.json: {e}")
+    return {}
+
+
+def save_wiki_state(storage_dir: str, state: dict) -> None:
+    """Write stale_update_state into generation.yaml (both wiki types).
+
+    Creates generation.yaml with type=single_module for old single-module
+    wikis that don't have one yet (lazy migration). Uses atomic write.
+    """
+    import yaml as _yaml
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+    if os.path.isfile(gen_path):
+        try:
+            with open(gen_path, encoding="utf-8") as f:
+                gen = _yaml.safe_load(f) or {}
+        except Exception as e:
+            logger.error(f"save_wiki_state: failed to read generation.yaml: {e}")
+            return
+    else:
+        git = {}
+        manifest_path = os.path.join(storage_dir, "manifest.json")
+        if os.path.isfile(manifest_path):
+            try:
+                with open(manifest_path, encoding="utf-8") as f:
+                    m = json.load(f)
+                git = m.get("git") or {}
+            except Exception:
+                pass
+        gen = {"type": "single_module", "git": git}
+    gen["stale_update_state"] = state
+    tmp_path = gen_path + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            _yaml.safe_dump(gen, f, sort_keys=False, default_flow_style=False)
+        os.replace(tmp_path, gen_path)
+    except Exception as e:
+        logger.error(f"save_wiki_state: failed to write generation.yaml: {e}")
+        try:
+            os.unlink(tmp_path)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # Per-round LLM output cache (Phase 4 rounds + Phase 6 facts/revised marker).
 #
 # Layout:
@@ -229,9 +324,9 @@ def read_manifest(owner: str, repo: str, repo_type: str, language: str) -> Optio
       <module>__<stem>  →  modules/<module>/pages/  directory
     """
     storage_dir = get_storage_dir(owner, repo, repo_type, language)
-    gen_path = os.path.join(storage_dir, "generation.yaml")
-    if os.path.isfile(gen_path):
+    if is_multi_module_storage(storage_dir):
         # Multi-module: build a synthetic manifest
+        gen_path = os.path.join(storage_dir, "generation.yaml")
         try:
             import yaml as _yaml
             with open(gen_path, encoding="utf-8") as f:
@@ -302,9 +397,8 @@ def read_page(owner: str, repo: str, repo_type: str, language: str, page_id: str
     Handles both single-module (flat pages/) and multi-module (namespaced IDs).
     """
     storage_dir = get_storage_dir(owner, repo, repo_type, language)
-    gen_path = os.path.join(storage_dir, "generation.yaml")
 
-    if os.path.isfile(gen_path):
+    if is_multi_module_storage(storage_dir):
         path = _resolve_multi_page_path(storage_dir, page_id)
     else:
         path = get_page_path(owner, repo, repo_type, language, page_id)
@@ -352,7 +446,6 @@ def read_page_sources(
     convention they are relative to the repo root.
     """
     storage_dir = get_storage_dir(owner, repo, repo_type, language)
-    gen_path = os.path.join(storage_dir, "generation.yaml")
     out: Dict[str, List[str]] = {}
 
     def _consume(manifest: Dict[str, Any], prefix: str) -> None:
@@ -362,7 +455,7 @@ def read_page_sources(
                 continue
             out[f"{prefix}{page_id}"] = list(p.get("filePaths") or [])
 
-    if os.path.isfile(gen_path):
+    if is_multi_module_storage(storage_dir):
         # Multi-module: per-module manifests, plus the optional
         # repo-level manifest.
         modules_dir = os.path.join(storage_dir, "modules")
@@ -580,7 +673,7 @@ def read_full_wiki(owner: str, repo: str, repo_type: str, language: str) -> Opti
     WikiCacheData shape, for backward compat with existing API consumers.
     """
     storage_dir = get_storage_dir(owner, repo, repo_type, language)
-    if os.path.isfile(os.path.join(storage_dir, "generation.yaml")):
+    if is_multi_module_storage(storage_dir):
         return read_full_wiki_multi(owner, repo, repo_type, language)
 
     manifest = read_manifest(owner, repo, repo_type, language)
@@ -747,7 +840,7 @@ def list_all_wikis() -> List[Dict[str, str]]:
                 "owner": parts[1],
                 "repo": parts[2],
                 "language": parts[3],
-                "multi_module": has_generation and not has_manifest,
+                "multi_module": is_multi_module_storage(full),
             })
     return wikis
 

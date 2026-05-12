@@ -5,15 +5,17 @@ need refreshing (informed by the mechanical source-file index), and
 runs the LLM in-place updater on each. See `docs/SCHEDULER_UI.md` §10
 Phase B and the prompts at `wiki_prompts/stale_update_*.md`.
 
-Per-job state: stored in `manifest.json` under `stale_update_state`:
+Per-job state: stored in `generation.yaml` under `stale_update_state`
+(both single-module and multi-module wikis). Legacy single-module wikis
+without a `generation.yaml` fall back to `manifest.json` on read;
+`save_wiki_state` creates `generation.yaml` on first write.
 
-    {
-      "last_run_commit": "<sha>",
-      "last_run_at": "<iso>"
-    }
+    stale_update_state:
+      last_run_commit: "<sha>"
+      last_run_at: "<iso>"
 
 When unset, the baseline is the original generation commit captured
-in `manifest.git.commit` at first generation.
+in `generation.yaml` (or `manifest.git.commit` for legacy wikis).
 """
 from __future__ import annotations
 
@@ -77,29 +79,35 @@ def _write_manifest_raw(repo_type, owner, repo, language, manifest: dict) -> Non
 def _baseline_commit(repo_type, owner, repo, language) -> str | None:
     """Return the commit SHA the wiki was last brought up-to-date against.
 
-    Falls back to the original generation commit (manifest.git.commit) if
-    no stale_update_state has been recorded yet. None if no baseline at
-    all (un-generated repo or non-git source).
+    Falls back to the original generation commit if no stale_update_state
+    has been recorded yet. None if no baseline at all.
     """
-    m = _read_manifest_raw(repo_type, owner, repo, language)
-    state = m.get("stale_update_state") or {}
-    if isinstance(state, dict) and state.get("last_run_commit"):
+    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language)
+    state = wiki_storage.load_wiki_state(storage_dir)
+    if state.get("last_run_commit"):
         return state["last_run_commit"]
-    git = m.get("git") or {}
-    if isinstance(git, dict) and git.get("commit"):
-        return git["commit"]
-    return None
+    # Fall back to original generation commit from generation.yaml or manifest.json
+    import yaml as _yaml
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+    if os.path.isfile(gen_path):
+        try:
+            with open(gen_path, encoding="utf-8") as f:
+                gen = _yaml.safe_load(f) or {}
+            commit = (gen.get("git") or {}).get("commit")
+            if commit:
+                return commit
+        except Exception:
+            pass
+    m = _read_manifest_raw(repo_type, owner, repo, language)
+    return (m.get("git") or {}).get("commit") or None
 
 
 def _record_stale_run(repo_type, owner, repo, language, head: str) -> None:
-    m = _read_manifest_raw(repo_type, owner, repo, language)
-    if not m:
-        return  # nothing to update; manifest didn't exist
-    m["stale_update_state"] = {
+    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language)
+    wiki_storage.save_wiki_state(storage_dir, {
         "last_run_commit": head,
         "last_run_at": now_aware().isoformat(),
-    }
-    _write_manifest_raw(repo_type, owner, repo, language, m)
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -447,7 +455,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         )
 
         page_path = wiki_storage._resolve_multi_page_path(storage_dir, page_id) \
-            if os.path.isfile(os.path.join(storage_dir, "generation.yaml")) \
+            if wiki_storage.is_multi_module_storage(storage_dir) \
             else wiki_storage.get_page_path(owner, repo, repo_type, language, page_id)
 
         await store.update_progress(job.job_id, JobProgress(

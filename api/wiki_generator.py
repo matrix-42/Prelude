@@ -173,6 +173,30 @@ def _save_manifest(job: WikiJob):
         )
     except Exception as e:
         logger.error(f"Failed to save manifest: {e}")
+    # Write generation.yaml for single-module wikis so type detection and
+    # runtime state (stale_update_state) work the same as multi-module.
+    try:
+        import yaml as _yaml
+        storage_dir = wiki_storage.get_storage_dir(
+            job.owner, job.repo, job.repo_type, job.language
+        )
+        gen_path = os.path.join(storage_dir, "generation.yaml")
+        if not os.path.isfile(gen_path):
+            gen = {
+                "type": "single_module",
+                "git": job.git_info or {},
+                "stale_update_state": {
+                    "last_run_commit": None,
+                    "pending_pages": [],
+                    "last_run_at": None,
+                },
+            }
+            tmp = gen_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                _yaml.safe_dump(gen, f, sort_keys=False, default_flow_style=False)
+            os.replace(tmp, gen_path)
+    except Exception as e:
+        logger.error(f"Failed to write generation.yaml for single-module wiki: {e}")
 
 
 # Guard against degraded LLM responses (e.g. "Permission needed to write to…"
