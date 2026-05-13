@@ -160,6 +160,7 @@ async def _generate_module(
     request: "WikiGenerateRequest",
     repo_path: str,
     wiki_root: Path,
+    parent_guidance: str | None = None,
 ) -> dict:
     """Generate wiki for one module and return a result dict.
 
@@ -199,8 +200,14 @@ async def _generate_module(
         "page_count": _page_count_hint(module),
         "__legacy_job_id": legacy_id,
     }
-    if request.custom_guidance:
-        params["custom_guidance"] = request.custom_guidance
+    # Forward the resolved guidance to sub-modules. custom_guidance (explicit UI
+    # override) takes priority; parent_guidance is the outer job's resolved text
+    # (from file). Without this, sub-modules look up guidance under the synthetic
+    # repo name "Prelude_api" which has no file → guidance_used stays null even
+    # though the parent repo had a guidance file.
+    effective_guidance = request.custom_guidance or parent_guidance or None
+    if effective_guidance:
+        params["custom_guidance"] = effective_guidance
 
     t0 = time.time()
     status = "completed"
@@ -370,7 +377,8 @@ async def run_multi_module_wiki(
         )
         logger.info(f"[{job_id}] Starting module: {m['display_name']}")
 
-        r = await _generate_module(m, request, repo_path, wiki_root)
+        r = await _generate_module(m, request, repo_path, wiki_root,
+                                   parent_guidance=job.guidance or None)
         results.append(r)
         completed_pages += r["pages_completed"]
         job.pages_completed = completed_pages
