@@ -29,6 +29,35 @@ from api.job_store import JobStore
 logger = logging.getLogger(__name__)
 
 
+def _enrich_scheduled_params(repo_key: str, params: dict) -> dict:
+    """Fill in fields that the schedule row doesn't store but the job handler needs.
+
+    Recovers repo_path (stored as local_path in job params) from generation.yaml
+    → init.repo_path for both local repos and cloned github/gitlab repos.
+    """
+    if params.get("local_path"):
+        return params
+    try:
+        from api.job_model import parse_repo_key
+        rt, ow, rp, lg = parse_repo_key(repo_key)
+    except (ValueError, Exception):
+        return params
+    try:
+        import yaml as _yaml
+        import api.wiki_storage as _ws
+        _sd = _ws.get_storage_dir(ow, rp, rt, lg)
+        _gp = os.path.join(_sd, "generation.yaml")
+        if os.path.isfile(_gp):
+            with open(_gp, encoding="utf-8") as _f:
+                _gen = _yaml.safe_load(_f) or {}
+            _repo_path = (_gen.get("init") or {}).get("repo_path")
+            if _repo_path:
+                params = {**params, "local_path": _repo_path}
+    except Exception:
+        pass
+    return params
+
+
 def _env_int(name: str, default: int) -> int:
     try:
         return int(os.environ.get(name, default))
@@ -188,6 +217,10 @@ class JobScheduler:
         provider = params.get("provider", os.environ.get(
             "PRELUDE_DEFAULT_PROVIDER", "claude-code-subscription"
         ))
+
+        # Enrich params with fields derivable from repo_key + wiki storage
+        # (e.g. local_path for local repos) that the schedule row doesn't carry.
+        params = _enrich_scheduled_params(sched.repo_key, params)
 
         try:
             job = await self._store.create_job(

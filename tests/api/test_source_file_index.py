@@ -51,9 +51,10 @@ def test_read_page_sources_returns_filePaths_per_page():
         {"id": "db",    "filePaths": ["src/db.py"]},
     ])
     out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG)
+    # Root manifest.json is the repo-level (cross-module) manifest — pages get __repo__ prefix
     assert out == {
-        "auth": ["src/auth.py", "src/users.py"],
-        "db":   ["src/db.py"],
+        "__repo__auth": ["src/auth.py", "src/users.py"],
+        "__repo__db":   ["src/db.py"],
     }
 
 
@@ -63,7 +64,7 @@ def test_read_page_sources_handles_missing_filePaths_field():
         {"id": "details", "filePaths": []},  # empty list
     ])
     out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG)
-    assert out == {"intro": [], "details": []}
+    assert out == {"__repo__intro": [], "__repo__details": []}
 
 
 def test_read_page_sources_skips_pages_without_id():
@@ -72,7 +73,7 @@ def test_read_page_sources_skips_pages_without_id():
         {"filePaths": ["src/orphan.py"]},  # no id
     ])
     out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG)
-    assert out == {"auth": ["src/auth.py"]}
+    assert out == {"__repo__auth": ["src/auth.py"]}
 
 
 def test_read_page_sources_recovers_from_corrupt_manifest():
@@ -173,7 +174,7 @@ def test_pages_affected_by_single_match():
     ])
     assert wiki_storage.pages_affected_by(
         OWNER, REPO, REPO_TYPE, LANG, ["src/auth.py"],
-    ) == {"auth"}
+    ) == {"__repo__auth"}
 
 
 def test_pages_affected_by_one_file_multiple_pages():
@@ -184,7 +185,7 @@ def test_pages_affected_by_one_file_multiple_pages():
     ])
     assert wiki_storage.pages_affected_by(
         OWNER, REPO, REPO_TYPE, LANG, ["src/api.py"],
-    ) == {"auth", "users"}
+    ) == {"__repo__auth", "__repo__users"}
 
 
 def test_pages_affected_by_no_match_returns_empty():
@@ -203,7 +204,7 @@ def test_pages_affected_by_handles_set_input():
     ])
     assert wiki_storage.pages_affected_by(
         OWNER, REPO, REPO_TYPE, LANG, {"src/auth.py"},
-    ) == {"auth"}
+    ) == {"__repo__auth"}
 
 
 def test_pages_affected_by_multi_module():
@@ -230,4 +231,4 @@ def test_read_page_sources_paths_returned_verbatim():
     ])
     out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG)
     # Duplicates and ./ prefix are preserved — caller's job to canonicalise.
-    assert out["x"] == ["./src/auth.py", "src/db.py", "src/db.py"]
+    assert out["__repo__x"] == ["./src/auth.py", "src/db.py", "src/db.py"]

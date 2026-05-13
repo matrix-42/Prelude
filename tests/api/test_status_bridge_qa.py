@@ -33,6 +33,7 @@ REPO_KEY = make_repo_key(REPO_TYPE, OWNER, REPO, LANG)
 PROVIDER = "claude-code-subscription"
 PARAMS = {"owner": OWNER, "repo": REPO, "repo_type": REPO_TYPE,
           "language": LANG, "local_path": "/tmp/x", "provider": PROVIDER}
+MOD = REPO  # Synthetic-root module name == repo name
 
 
 @pytest.fixture
@@ -41,24 +42,34 @@ def store(db_path):
 
 
 def _seed_manifest(pages_meta: list[dict]) -> None:
-    """Write a single-module manifest.json describing the given pages."""
+    """Write generation.yaml + modules/{MOD}/manifest.json for multi-module layout."""
+    import json as _json
+    import os
     from api import wiki_storage
-    structure = {
-        "id": "wiki",
-        "title": "Test Wiki",
-        "description": "Disk-authoritative status bridge test",
-        "pages": pages_meta,
-    }
-    wiki_storage.save_manifest(
-        OWNER, REPO, REPO_TYPE, LANG,
-        wiki_structure=structure,
-        provider=PROVIDER, model="sonnet",
+    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    os.makedirs(storage_dir, exist_ok=True)
+    wiki_storage.update_generation_yaml_safe(
+        storage_dir,
+        updates={"init": {"owner": OWNER, "repo": REPO,
+                          "repo_type": REPO_TYPE, "language": LANG}},
     )
+    mod_dir = os.path.join(storage_dir, "modules", MOD)
+    os.makedirs(os.path.join(mod_dir, "pages"), exist_ok=True)
+    with open(os.path.join(mod_dir, "manifest.json"), "w", encoding="utf-8") as _f:
+        _json.dump({
+            "wiki_structure": {"id": MOD, "title": REPO, "pages": pages_meta},
+        }, _f)
 
 
 def _seed_page_file(page_id: str, content: str) -> None:
+    """Write a page file into the module pages directory."""
+    import os
     from api import wiki_storage
-    wiki_storage.save_page(OWNER, REPO, REPO_TYPE, LANG, page_id, content)
+    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    pages_dir = os.path.join(storage_dir, "modules", MOD, "pages")
+    os.makedirs(pages_dir, exist_ok=True)
+    with open(os.path.join(pages_dir, f"{page_id}.md"), "w", encoding="utf-8") as _f:
+        _f.write(content)
 
 
 async def _new_running_job_with_empty_progress(store) -> str:
@@ -107,12 +118,12 @@ async def test_status_returns_disk_pages_when_progress_empty(
     assert body["pages_completed"] == 2
 
     completed = body["completed_pages"]
-    assert set(completed.keys()) == {"intro", "arch"}
-    assert completed["intro"]["content"] == "# Intro\n\nWelcome."
-    assert completed["intro"]["title"] == "Intro"
-    assert completed["intro"]["filePaths"] == ["README.md"]
-    assert completed["intro"]["importance"] == "high"
-    assert completed["intro"]["relatedPages"] == ["arch"]
+    assert set(completed.keys()) == {f"{MOD}__intro", f"{MOD}__arch"}
+    assert completed[f"{MOD}__intro"]["content"] == "# Intro\n\nWelcome."
+    assert completed[f"{MOD}__intro"]["title"] == "Intro"
+    assert completed[f"{MOD}__intro"]["filePaths"] == ["README.md"]
+    assert completed[f"{MOD}__intro"]["importance"] == "high"
+    assert completed[f"{MOD}__intro"]["relatedPages"] == ["arch"]
 
 
 # ---------------------------------------------------------------------------
@@ -136,7 +147,7 @@ async def test_status_omits_disk_pages_not_in_manifest(client, app, store):
     body = resp.json()
 
     assert body["pages_completed"] == 1
-    assert set(body["completed_pages"].keys()) == {"intro"}
+    assert set(body["completed_pages"].keys()) == {f"{MOD}__intro"}
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +176,7 @@ async def test_status_omits_manifest_pages_with_missing_files(
 
     assert body["pages_total"] == 2
     assert body["pages_completed"] == 1
-    assert "missing" not in body["completed_pages"]
+    assert f"{MOD}__missing" not in body["completed_pages"]
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +201,7 @@ async def test_status_omits_empty_page_files(client, app, store):
     resp = await client.get(f"/api/wiki/status/{job_id}")
     body = resp.json()
     assert body["pages_completed"] == 1
-    assert "empty" not in body["completed_pages"]
+    assert f"{MOD}__empty" not in body["completed_pages"]
 
 
 # ---------------------------------------------------------------------------

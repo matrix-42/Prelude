@@ -147,6 +147,38 @@ def discover_modules(
     return modules
 
 
+def ensure_modules(
+    repo_path: Path,
+    modules: list[dict],
+    repo_name: str,
+    include: Optional[list[str]] = None,
+    nested_excludes: Optional[list[str]] = None,
+) -> list[dict]:
+    """Ensure at least one module exists for orchestrator routing.
+
+    When fewer than 2 modules found and no include-filter was used, wrap
+    the whole repo as one synthetic root module. When `include` is non-empty
+    the caller explicitly scoped generation — return the filtered result
+    unchanged so that scope is honoured (do NOT collapse to whole-repo root).
+    """
+    if len(modules) >= 2:
+        return modules
+    if include:          # user scoped with included_dirs — honour as-is
+        return modules
+    import re as _re
+    ne = nested_excludes if nested_excludes is not None else NESTED_EXCLUDES
+    fc = count_source_files(repo_path, ne)
+    slug = _re.sub(r"[^a-z0-9_-]", "-", repo_name.lower()).strip("-") or "root"
+    return [{
+        "name": slug,
+        "display_name": repo_name,
+        "path": ".",
+        "file_count": fc,
+        "has_descriptor": has_build_descriptor(repo_path),
+        "synthetic_root": True,
+    }]
+
+
 # ---- tier + plan -----------------------------------------------------------
 
 
@@ -293,7 +325,9 @@ def ensure_generation_yaml(
         owner=owner, repo=repo, repo_type=repo_type,
         repo_path=repo_path, language=language, branch=branch,
     )
-    write_generation_yaml(path, plan)
+    # Use the safe helper so concurrent requests don't race on the initial create.
+    from api import wiki_storage as _ws
+    _ws.update_generation_yaml_safe(str(path.parent), plan)
     return path, plan
 
 

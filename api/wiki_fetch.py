@@ -94,6 +94,7 @@ def ensure_repo_local(
     repo: str,
     access_token: Optional[str] = None,
     *,
+    branch: Optional[str] = None,
     refresh: bool = False,
 ) -> Path:
     """Make sure a working checkout exists for (repo_type, owner, repo)
@@ -144,9 +145,12 @@ def ensure_repo_local(
     log_url = repo_url  # never log the clone_url — it carries the token
     logger.info(f"cloning {log_url} → {dest}")
     try:
+        clone_cmd = ["git", "clone", "--depth=1", "--single-branch"]
+        if branch:
+            clone_cmd += ["--branch", branch]
+        clone_cmd += [clone_url, str(dest)]
         subprocess.run(
-            ["git", "clone", "--depth=1", "--single-branch",
-             clone_url, str(dest)],
+            clone_cmd,
             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
     except subprocess.CalledProcessError as e:

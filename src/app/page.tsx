@@ -75,43 +75,45 @@ export default function Home() {
   };
 
   const [repositoryInput, setRepositoryInput] = useState('');
+  const filterDebounceRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const REPO_CONFIG_CACHE_KEY = 'preludeRepoConfigCache';
-
-  const loadConfigFromCache = (repoUrl: string) => {
-    if (!repoUrl) return;
+  const loadFiltersFromBackend = async (repoUrl: string) => {
+    const parsed = parseRepositoryInput(repoUrl);
+    if (!parsed || parsed.type === 'local') return;
     try {
-      const cachedConfigs = localStorage.getItem(REPO_CONFIG_CACHE_KEY);
-      if (cachedConfigs) {
-        const configs = JSON.parse(cachedConfigs);
-        const config = configs[repoUrl.trim()];
-        if (config) {
-          setSelectedLanguage(config.selectedLanguage || language);
-          setSelectedPlatform(config.selectedPlatform || 'github');
-          setExcludedDirs(config.excludedDirs || '');
-          setExcludedFiles(config.excludedFiles || '');
-          setIncludedDirs(config.includedDirs || '');
-          setIncludedFiles(config.includedFiles || '');
-        }
+      const params = new URLSearchParams({
+        owner: parsed.owner,
+        repo: parsed.repo,
+        repo_type: parsed.type,
+        language,
+      });
+      const res = await fetch(`/api/wiki_cache?${params}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const ff = data?.file_filters;
+      if (ff) {
+        setExcludedDirs(ff.excluded_dirs ?? '');
+        setExcludedFiles(ff.excluded_files ?? '');
+        setIncludedDirs(ff.included_dirs ?? '');
+        setIncludedFiles(ff.included_files ?? '');
       }
-    } catch (error) {
-      console.error('Error loading config from localStorage:', error);
+    } catch {
+      // backend not available or no existing wiki — leave fields empty
     }
   };
 
   const handleRepositoryInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const newRepoUrl = e.target.value;
     setRepositoryInput(newRepoUrl);
-    if (newRepoUrl.trim() === "") {
-      // Optionally reset fields if input is cleared
-    } else {
-        loadConfigFromCache(newRepoUrl);
+    if (filterDebounceRef.current) clearTimeout(filterDebounceRef.current);
+    if (newRepoUrl.trim()) {
+      filterDebounceRef.current = setTimeout(() => loadFiltersFromBackend(newRepoUrl), 250);
     }
   };
 
   useEffect(() => {
     if (repositoryInput) {
-      loadConfigFromCache(repositoryInput);
+      loadFiltersFromBackend(repositoryInput);
     }
   }, []);
 
@@ -121,6 +123,7 @@ export default function Home() {
   const [includedFiles, setIncludedFiles] = useState('');
   const [guidance, setGuidance] = useState('');
   const [selectedPlatform, setSelectedPlatform] = useState<'github' | 'gitlab' | 'bitbucket'>('github');
+  const [branch, setBranch] = useState('');
   const [accessToken, setAccessToken] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -245,9 +248,9 @@ export default function Home() {
       return;
     }
 
-    // If valid, open the configuration modal
+    // Navigate directly — GenerationModal on the repo page handles all settings.
     setError(null);
-    setIsConfigModalOpen(true);
+    handleGenerateWiki();
   };
 
   const validateAuthCode = async () => {
@@ -292,25 +295,6 @@ export default function Home() {
       return;
     }
 
-    try {
-      const currentRepoUrl = repositoryInput.trim();
-      if (currentRepoUrl) {
-        const existingConfigs = JSON.parse(localStorage.getItem(REPO_CONFIG_CACHE_KEY) || '{}');
-        const configToSave = {
-          selectedLanguage,
-          selectedPlatform,
-          excludedDirs,
-          excludedFiles,
-          includedDirs,
-          includedFiles,
-        };
-        existingConfigs[currentRepoUrl] = configToSave;
-        localStorage.setItem(REPO_CONFIG_CACHE_KEY, JSON.stringify(existingConfigs));
-      }
-    } catch (error) {
-      console.error('Error saving config to localStorage:', error);
-    }
-
     setIsSubmitting(true);
 
     // Parse repository input
@@ -326,6 +310,9 @@ export default function Home() {
 
     // Store tokens in query params if they exist
     const params = new URLSearchParams();
+    if (branch.trim()) {
+      params.append('branch', branch.trim());
+    }
     if (accessToken) {
       params.append('token', accessToken);
     }
@@ -437,6 +424,8 @@ export default function Home() {
             supportedLanguages={supportedLanguages}
             selectedPlatform={selectedPlatform}
             setSelectedPlatform={setSelectedPlatform}
+            branch={branch}
+            setBranch={setBranch}
             accessToken={accessToken}
             setAccessToken={setAccessToken}
             excludedDirs={excludedDirs}

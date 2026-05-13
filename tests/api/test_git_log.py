@@ -202,3 +202,189 @@ def test_changed_files_since_raises_on_unknown_revision(repo):
     _write_and_commit(repo, {"a": "1"}, "init")
     with pytest.raises(GitError):
         changed_files_since(str(repo), since="not-a-sha-or-ref")
+
+
+# ---------------------------------------------------------------------------
+# pull()
+# ---------------------------------------------------------------------------
+
+from api.git_log import pull as git_pull  # noqa: E402
+
+
+pytestmark_unit = pytest.mark.unit
+
+
+@pytest.fixture
+def bare_origin(tmp_path):
+    """A bare git repository acting as a remote origin."""
+    origin = tmp_path / "origin.git"
+    origin.mkdir()
+    subprocess.run(
+        ["git", "init", "--bare", "-q", "-b", "main"],
+        cwd=origin, capture_output=True, text=True, check=True,
+    )
+    return origin
+
+
+@pytest.fixture
+def cloned_repo(tmp_path, bare_origin):
+    """A clone of bare_origin with user config set up."""
+    clone = tmp_path / "clone"
+    subprocess.run(
+        ["git", "clone", "-q", str(bare_origin), str(clone)],
+        capture_output=True, text=True, check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=clone, capture_output=True, text=True, check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Tester"],
+        cwd=clone, capture_output=True, text=True, check=True,
+    )
+    subprocess.run(
+        ["git", "config", "commit.gpgsign", "false"],
+        cwd=clone, capture_output=True, text=True, check=True,
+    )
+    return clone
+
+
+def _commit_to_origin(origin, clone_dir, files: dict[str, str], message: str) -> str:
+    """Commit files through the clone and push to bare origin. Returns SHA."""
+    for rel, content in files.items():
+        full = clone_dir / rel
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(content, encoding="utf-8")
+    subprocess.run(
+        ["git", "add"] + list(files.keys()),
+        cwd=clone_dir, capture_output=True, text=True, check=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-q", "-m", message],
+        cwd=clone_dir, capture_output=True, text=True, check=True,
+    )
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=clone_dir, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "push", "-q", "origin", "main"],
+        cwd=clone_dir, capture_output=True, text=True, check=True,
+    )
+    return sha
+
+
+def test_pull_no_remote_returns_false(repo):
+    """Repo has no remote configured — git pull fails; pull() returns False."""
+    _write_and_commit(repo, {"a.txt": "x\n"}, "init")
+    result = git_pull(str(repo))
+    assert result is False
+
+
+def test_pull_ff_success_returns_true(tmp_path, bare_origin, cloned_repo):
+    """Clone B can fast-forward from origin after a new commit — pull() returns True."""
+    # First commit goes to origin via clone, then we reset clone to simulate being behind.
+    _commit_to_origin(bare_origin, cloned_repo, {"a.txt": "first\n"}, "first commit")
+    # Now create a *second* clone to push a new commit to origin from.
+    pusher = tmp_path / "pusher"
+    subprocess.run(
+        ["git", "clone", "-q", str(bare_origin), str(pusher)],
+        capture_output=True, text=True, check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=pusher, capture_output=True, text=True, check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Tester"],
+        cwd=pusher, capture_output=True, text=True, check=True,
+    )
+    subprocess.run(
+        ["git", "config", "commit.gpgsign", "false"],
+        cwd=pusher, capture_output=True, text=True, check=True,
+    )
+    (pusher / "b.txt").write_text("new\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "add", "b.txt"],
+        cwd=pusher, capture_output=True, text=True, check=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "second commit"],
+        cwd=pusher, capture_output=True, text=True, check=True,
+    )
+    subprocess.run(
+        ["git", "push", "-q", "origin", "main"],
+        cwd=pusher, capture_output=True, text=True, check=True,
+    )
+    # cloned_repo is behind; fast-forward pull should succeed.
+    result = git_pull(str(cloned_repo))
+    assert result is True
+
+
+def test_pull_dirty_tree_returns_false(tmp_path, bare_origin, cloned_repo):
+    """Uncommitted local changes prevent fast-forward pull — pull() returns False."""
+    # Push one commit so origin has content.
+    _commit_to_origin(bare_origin, cloned_repo, {"a.txt": "first\n"}, "first")
+    # Push another commit from a second pusher.
+    pusher = tmp_path / "pusher"
+    subprocess.run(
+        ["git", "clone", "-q", str(bare_origin), str(pusher)],
+        capture_output=True, text=True, check=True,
+    )
+    subprocess.run(["git", "config", "user.email", "t@t.com"], cwd=pusher,
+                   capture_output=True, text=True, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=pusher,
+                   capture_output=True, text=True, check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=pusher,
+                   capture_output=True, text=True, check=True)
+    (pusher / "a.txt").write_text("changed\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.txt"], cwd=pusher,
+                   capture_output=True, text=True, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "remote change"], cwd=pusher,
+                   capture_output=True, text=True, check=True)
+    subprocess.run(["git", "push", "-q", "origin", "main"], cwd=pusher,
+                   capture_output=True, text=True, check=True)
+    # Make the clone dirty (same file, different content).
+    (cloned_repo / "a.txt").write_text("local dirty change\n", encoding="utf-8")
+    result = git_pull(str(cloned_repo))
+    assert result is False
+
+
+def test_pull_network_error_returns_false(tmp_path):
+    """Using a bogus remote URL makes pull fail — pull() returns False."""
+    repo_dir = tmp_path / "local"
+    repo_dir.mkdir()
+    subprocess.run(
+        ["git", "init", "-q", "-b", "main"],
+        cwd=repo_dir, capture_output=True, text=True, check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "t@t.com"],
+        cwd=repo_dir, capture_output=True, text=True, check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "T"],
+        cwd=repo_dir, capture_output=True, text=True, check=True,
+    )
+    subprocess.run(
+        ["git", "config", "commit.gpgsign", "false"],
+        cwd=repo_dir, capture_output=True, text=True, check=True,
+    )
+    (repo_dir / "a.txt").write_text("x\n")
+    subprocess.run(["git", "add", "a.txt"], cwd=repo_dir,
+                   capture_output=True, text=True, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo_dir,
+                   capture_output=True, text=True, check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "git://192.0.2.1/no-such-repo.git"],
+        cwd=repo_dir, capture_output=True, text=True, check=True,
+    )
+    result = git_pull(str(repo_dir))
+    assert result is False
+
+
+def test_pull_never_raises(tmp_path):
+    """Calling pull() on a non-existent path must return False, not raise."""
+    nonexistent = str(tmp_path / "does_not_exist")
+    result = git_pull(nonexistent)
+    assert result is False

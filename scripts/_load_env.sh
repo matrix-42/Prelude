@@ -16,7 +16,14 @@ _load_env_file() {
     set +a
 }
 
-_PRELUDE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# BASH_SOURCE[0] is empty when sourced without a path (e.g. from interactive
+# shells or tool runners). Fall back to pwd, which works when the caller is
+# already in the project root.
+if [ -n "${BASH_SOURCE[0]:-}" ]; then
+    _PRELUDE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+else
+    _PRELUDE_ROOT="$(pwd)"
+fi
 _load_env_file "$_PRELUDE_ROOT/.env"
 _load_env_file "$_PRELUDE_ROOT/.env.local"
 

@@ -5,6 +5,14 @@ import Link from 'next/link';
 import { FaTimes, FaTh, FaList } from 'react-icons/fa';
 import GitBanner, { GitInfo } from './GitBanner';
 
+interface AutoUpdateStatus {
+  enabled: boolean;
+  cron?: string;
+  next_run_at?: string;
+  last_run_at?: string;
+  last_run_status?: string;
+}
+
 // Interface should match the structure from the API
 interface ProcessedProject {
   id: string;
@@ -17,6 +25,9 @@ interface ProcessedProject {
   title?: string;
   description?: string;
   git?: GitInfo | null;
+  repo_url?: string;
+  local_path?: string;
+  auto_update?: AutoUpdateStatus | null;
 }
 
 interface ProcessedProjectsProps {
@@ -103,6 +114,26 @@ export default function ProcessedProjects({
 
   const clearSearch = () => {
     setSearchQuery('');
+  };
+
+  const handleAutoUpdateToggle = async (project: ProcessedProject, enable: boolean) => {
+    const repoKey = project.id;
+    const jobType = 'STALE_UPDATE';
+    try {
+      const resp = await fetch(`/api/schedules/${jobType}/${encodeURIComponent(repoKey)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: enable }),
+      });
+      if (!resp.ok) throw new Error(`${resp.status}`);
+      setProjects(prev => prev.map(p =>
+        p.id === project.id
+          ? { ...p, auto_update: { ...(p.auto_update ?? { enabled: false }), enabled: enable } }
+          : p
+      ));
+    } catch (e) {
+      console.error('Failed to toggle auto-update:', e);
+    }
   };
 
   const handleDelete = async (project: ProcessedProject) => {
@@ -209,7 +240,7 @@ export default function ProcessedProjects({
                   <FaTimes className="h-4 w-4" />
                 </button>
                 <Link
-                  href={`/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}`}
+                  href={`/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}${project.repo_url ? `&repo_url=${encodeURIComponent(project.repo_url)}` : ''}${project.local_path ? `&local_path=${encodeURIComponent(project.local_path)}` : ''}`}
                   className="block"
                 >
                   <h3 className="text-lg font-semibold text-[var(--link-color)] hover:underline mb-2 line-clamp-2">
@@ -224,10 +255,44 @@ export default function ProcessedProjects({
                     </span>
                   </div>
                   {project.git && <GitBanner git={project.git} variant="compact" className="mb-2" />}
+                  {/* Auto-update status chip */}
+                  {project.auto_update ? (
+                    <div className={`flex items-center gap-1.5 mb-2 text-xs px-2 py-0.5 rounded-full w-fit border ${
+                      project.auto_update.last_run_status === 'failed'
+                        ? 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-400/30'
+                        : project.auto_update.enabled
+                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                          : 'bg-[var(--background)] text-[var(--muted)] border-[var(--border-color)]'
+                    }`}>
+                      <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
+                        project.auto_update.last_run_status === 'failed' ? 'bg-red-500'
+                          : project.auto_update.enabled ? 'bg-emerald-500' : 'bg-gray-400'
+                      }`} />
+                      {project.auto_update.last_run_status === 'failed'
+                        ? `Auto: FAILED${project.auto_update.last_run_at ? ' ' + new Date(project.auto_update.last_run_at).toLocaleDateString() : ''}`
+                        : project.auto_update.enabled
+                          ? `Auto: ON${project.auto_update.last_run_at ? ' · updated ' + new Date(project.auto_update.last_run_at).toLocaleDateString() : ''}`
+                          : 'Auto: OFF'}
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1.5 mb-2 text-xs px-2 py-0.5 rounded-full w-fit border bg-[var(--background)] text-[var(--muted)] border-[var(--border-color)]">
+                      <span className="w-1.5 h-1.5 rounded-full flex-shrink-0 bg-gray-400" />
+                      Auto: OFF
+                    </div>
+                  )}
                   <p className="text-xs text-[var(--muted)]">
                     {t('processedOn')} {new Date(project.submittedAt).toLocaleDateString()}
                   </p>
                 </Link>
+                {/* Auto-update toggle (outside Link so click doesn't navigate) */}
+                <button
+                  type="button"
+                  onClick={(e) => { e.preventDefault(); handleAutoUpdateToggle(project, !(project.auto_update?.enabled ?? false)); }}
+                  className="mt-2 text-xs text-[var(--muted)] hover:text-[var(--accent-primary)] transition-colors"
+                  title={project.auto_update?.enabled ? 'Disable auto-update' : 'Enable auto-update'}
+                >
+                  {project.auto_update?.enabled ? 'Disable auto-update' : 'Enable auto-update'}
+                </button>
               </div>
             ) : (
               <div key={project.id} className="relative p-3 border border-[var(--border-color)] rounded-lg bg-[var(--card-bg)] hover:bg-[var(--background)] transition-colors">
@@ -240,7 +305,7 @@ export default function ProcessedProjects({
                   <FaTimes className="h-4 w-4" />
                 </button>
                 <Link
-                  href={`/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}`}
+                  href={`/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}${project.repo_url ? `&repo_url=${encodeURIComponent(project.repo_url)}` : ''}${project.local_path ? `&local_path=${encodeURIComponent(project.local_path)}` : ''}`}
                   className="flex items-center justify-between"
                 >
                   <div className="flex-1 min-w-0">

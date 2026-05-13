@@ -23,19 +23,10 @@ async def test_processed_projects_lists_seeded_wikis(client):
     Verifies the populated-list shape: each entry has the expected fields.
     """
     from api import wiki_storage
-    structure = {
-        "id": "wiki", "title": "Test Wiki", "description": "test fixture",
-        "pages": [{"id": "p1", "title": "P1", "filePaths": [],
-                   "importance": "low", "relatedPages": []}],
-    }
-    wiki_storage.save_manifest(
-        owner="alice", repo="myrepo", repo_type="local", language="en",
-        wiki_structure=structure, provider="claude-code-subscription",
-        model="sonnet",
-    )
-    wiki_storage.save_page(
-        owner="alice", repo="myrepo", repo_type="local", language="en",
-        page_id="p1", content="# P1",
+    wiki_storage.update_generation_yaml_safe(
+        wiki_storage.get_storage_dir("alice", "myrepo", "local", "en"),
+        updates={"init": {"owner": "alice", "repo": "myrepo",
+                          "repo_type": "local", "language": "en"}},
     )
 
     resp = await client.get("/api/processed_projects")

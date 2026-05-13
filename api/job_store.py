@@ -861,12 +861,52 @@ class JobStore:
                     "WHERE id=1",
                     (ts,),
                 )
+                # Clear stale provider quota blocks. Rate-limit state from a
+                # previous server lifetime (possibly a different token/account)
+                # must not carry over and silently starve the new session's jobs.
+                quota_cleared = conn.execute(
+                    "DELETE FROM quota_state"
+                ).rowcount
+
+                # Promote every RATE_LIMITED job to PENDING(URGENT) now that
+                # quota_state is wiped. The old retry_at timer belongs to the
+                # previous session's rate-limit; a fresh start (possibly with a
+                # new token) has no reason to keep honoring it.
+                rate_limited_rows = conn.execute(
+                    "SELECT job_id FROM jobs WHERE status='RATE_LIMITED'"
+                ).fetchall()
+                rate_limited_resumed = 0
+                for row in rate_limited_rows:
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                           SET status='PENDING',
+                               priority=?,
+                               trigger='RETRY',
+                               retry_at=NULL,
+                               error=NULL
+                         WHERE job_id=?
+                        """,
+                        (int(Priority.URGENT), row["job_id"]),
+                    )
+                    conn.execute(
+                        "INSERT INTO job_events (job_id, ts, kind, payload) "
+                        "VALUES (?, ?, 'transition', ?)",
+                        (row["job_id"], ts, json.dumps({
+                            "from": "RATE_LIMITED", "to": "PENDING",
+                            "reason": "startup_quota_cleared",
+                        })),
+                    )
+                    rate_limited_resumed += 1
+
                 conn.execute("COMMIT")
                 logger.info(json.dumps({
                     "event": "reconcile_on_startup",
                     "graceful_prior_shutdown": clean,
                     "running_jobs_rescued": rescued,
                     "poison_pill_failed": poisoned,
+                    "quota_state_cleared": quota_cleared,
+                    "rate_limited_resumed": rate_limited_resumed,
                 }))
             except Exception:
                 conn.execute("ROLLBACK")
@@ -1077,3 +1117,26 @@ class JobStore:
                        reset_at=r["reset_at"])
             for r in rows
         ]
+
+
+def staggered_cron_for_key(
+    repo_key: str,
+    *,
+    window_start_hour: int = 1,
+    window_minutes: int = 240,
+) -> str:
+    """Return a stable daily cron for `repo_key` spread across a time window.
+
+    Hashes the key to a deterministic minute offset within a window of
+    `window_minutes` starting at `window_start_hour` (default 1am–5am).
+    Produces consistent, spread-out times with no coordination logic.
+
+    Examples for 10 repos: 1:07, 1:31, 1:58, 2:24, 2:49, 3:15, 3:42, 4:08, 4:34, 4:58
+    """
+    import hashlib
+    h = int(hashlib.md5(repo_key.encode()).hexdigest(), 16)
+    offset = h % window_minutes
+    total_minute = window_start_hour * 60 + offset
+    hour = total_minute // 60
+    minute = total_minute % 60
+    return f"{minute} {hour} * * *"

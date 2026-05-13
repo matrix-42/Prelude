@@ -157,8 +157,8 @@ def install_from_env() -> None:
     obvious in production logs if someone misconfigures the deploy.
 
     Registering for every JobType means a single stub can drive an
-    onboarding E2E that exercises GENERATE_WIKI → STALE_UPDATE →
-    FULL_REGEN in sequence with one PRELUDE_TEST_HANDLER value.
+    onboarding E2E that exercises GENERATE_WIKI → STALE_UPDATE
+    in sequence with one PRELUDE_TEST_HANDLER value.
     Stubs that need different behaviour per type should branch
     internally on `job.job_type`.
     """

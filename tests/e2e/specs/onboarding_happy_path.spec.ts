@@ -7,8 +7,8 @@
  * that breaks the overall flow.
  *
  * Backend stub: `instant_complete`. The new register-for-every-JobType
- * behaviour means GENERATE_WIKI, STALE_UPDATE, FULL_REGEN all complete
- * instantly through the same stub, so the spec sees jobs reach
+ * behaviour means GENERATE_WIKI, STALE_UPDATE all complete instantly
+ * through the same stub, so the spec sees jobs reach
  * COMPLETED without simulating LLM latency.
  *
  * QuotaBanner verification is intentionally NOT in this spec — that
@@ -162,7 +162,7 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
             }).toBeGreaterThan(initialJobCount);
         }
 
-        // ---- 8. Force Rebuild → FULL_REGEN job.
+        // ---- 8. Force Rebuild → GENERATE_WIKI job with force_rebuild=true.
         await page.goto(repoPageURL);
         const forceRebuild = page.getByTestId('force-rebuild-button');
         if ((await forceRebuild.count()) > 0) {
@@ -171,20 +171,17 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
             await page.getByTestId('full-regen-confirm').click();
             await expect(page.getByTestId('full-regen-modal')).not.toBeVisible();
 
-            // Navigate to /jobs and verify a FULL_REGEN row is there.
+            // Navigate to /jobs and verify a GENERATE_WIKI row is there.
             await page.getByTestId('top-nav-jobs').click();
-            // Filter to FULL_REGEN if the dropdown supports it.
-            // For now just check that there's at least one FULL_REGEN
-            // somewhere in the list — page renders type per row.
             await expect.poll(async () => {
                 const rows = await page.getByTestId('job-row').all();
                 for (const row of rows) {
                     const t = await row.textContent();
-                    if (t && t.includes('FULL_REGEN')) return true;
+                    if (t && t.includes('GENERATE_WIKI')) return true;
                 }
                 return false;
             }, {
-                message: 'No FULL_REGEN row appeared after force-rebuild confirm',
+                message: 'No GENERATE_WIKI row appeared after force-rebuild confirm',
                 timeout: 15_000,
             }).toBe(true);
         }

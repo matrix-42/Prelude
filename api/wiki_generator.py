@@ -93,6 +93,7 @@ class WikiGenerateRequest(BaseModel):
     repo_url: Optional[str] = None
     local_path: Optional[str] = None
     token: Optional[str] = None
+    branch: Optional[str] = None  # clone this branch; None = remote default
     provider: str = "claude-code-subscription"
     model: Optional[str] = None
     language: str = "en"
@@ -109,6 +110,7 @@ class WikiGenerateRequest(BaseModel):
     included_files: Optional[str] = None
     custom_guidance: Optional[str] = None  # UI override for .prelude/guidance.md
     custom_guidance_save: bool = False  # if True, persist custom_guidance to the file
+    force_rebuild: bool = False  # wipe all artifacts before generating (set by UI "Regenerate")
 
 
 class WikiJob(BaseModel):
@@ -154,10 +156,18 @@ MAX_README_CHARS = 20_000
 # Storage helpers (thin wrappers for wiki_storage)
 # ---------------------------------------------------------------------------
 
-def _save_manifest(job: WikiJob):
+def _save_manifest(job: WikiJob, request: Optional[WikiGenerateRequest] = None):
     """Write the wiki structure manifest to disk."""
     if not job.wiki_structure:
         return
+    file_filters = None
+    if request:
+        file_filters = {
+            "excluded_dirs": request.excluded_dirs,
+            "excluded_files": request.excluded_files,
+            "included_dirs": request.included_dirs,
+            "included_files": request.included_files,
+        }
     try:
         wiki_storage.save_manifest(
             job.owner, job.repo, job.repo_type, job.language,
@@ -170,9 +180,27 @@ def _save_manifest(job: WikiJob):
             model=job.model,
             git=job.git_info,
             guidance_used=job.guidance_used,
+            file_filters=file_filters,
         )
     except Exception as e:
         logger.error(f"Failed to save manifest: {e}")
+    # Write git info + stale defaults into generation.yaml for this module's
+    # sub-wiki (called with INSIDE_MULTI_MODULE=True by the orchestrator).
+    try:
+        storage_dir = wiki_storage.get_storage_dir(
+            job.owner, job.repo, job.repo_type, job.language
+        )
+        wiki_storage.update_generation_yaml_safe(
+            storage_dir,
+            updates={"git": job.git_info or {}},
+            defaults={"stale_update_state": {
+                "last_run_commit": None,
+                "pending_pages": [],
+                "last_run_at": None,
+            }},
+        )
+    except Exception as e:
+        logger.error(f"Failed to write generation.yaml for module wiki: {e}")
 
 
 # Guard against degraded LLM responses (e.g. "Permission needed to write to…"
@@ -298,15 +326,10 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
         # Capture git metadata for display on the generated context.
         # Soft mode: a dirty working tree does not block; it just gets flagged.
         from api.git_info import capture_git_info
-        job.git_info = capture_git_info(request.local_path) if request.repo_type == "local" else None
-        if job.git_info:
-            g = job.git_info
-            logger.info(
-                f"[{job_id}] Git: {g.get('branch') or '(detached)'} @ {g.get('commit_short') or '?'} "
-                f"{'(dirty)' if g.get('dirty') else '(clean)'}"
-            )
-        else:
-            logger.info(f"[{job_id}] Git: no git repo detected at local_path")
+        # For local repos use local_path; for cloned repos (github/gitlab/…)
+        # use the clone directory (save_repo_dir, set just below if needed).
+        _git_capture_path = request.local_path if request.repo_type == "local" else None
+        job.git_info = capture_git_info(_git_capture_path) if _git_capture_path else None
 
         # Parse excluded_dirs (newline-separated) so it can exclude directories
         # from Phase 1 file-tree + code analysis, not just Phase 2 RAG.
@@ -329,37 +352,47 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                 owner=request.owner,
                 repo=request.repo,
                 access_token=request.token,
+                branch=request.branch or None,
             )
             save_repo_dir = str(cloned)
             repo_path = save_repo_dir
             logger.info(f"[{job_id}] Using cloned repo at {repo_path}")
+            # Capture git info from the clone now that the path is known.
+            if not job.git_info:
+                job.git_info = capture_git_info(repo_path)
         file_tree, readme = fetch_local_repo_structure(repo_path, excluded_dirs=ph1_excluded_dirs)
 
-        # Auto-detect multi-module layout.  If the repo has ≥2 qualifying
-        # sub-directories (each with a build descriptor or ≥5 source files),
-        # delegate to the multi-module orchestrator.  Single-module dirs and
-        # flat repos fall through to the single-repo path below.
-        from api.wiki_modules import discover_modules as _discover_modules
-        _modules = _discover_modules(
-            Path(repo_path),
-            top_level_excludes=(
-                [unquote(d) for d in request.excluded_dirs.split('\n') if d.strip()]
-                if request.excluded_dirs else None
-            ),
-            include=(
-                # Honor user-supplied `included_dirs` at the multi-module
-                # discovery boundary. Without this, multi-module runs walk
-                # every qualifying child directory regardless of what the
-                # user asked to scope to. User-reported (2026-04-29):
+        # All repos route through the multi-module orchestrator. Inner calls
+        # (INSIDE_MULTI_MODULE=True, i.e. the orchestrator calling back for a
+        # single module) skip discovery and fall through to the single-repo
+        # generation path below.
+        if not INSIDE_MULTI_MODULE.get():
+            from api.wiki_modules import (
+                discover_modules as _discover_modules,
+                ensure_modules as _ensure_modules,
+            )
+            include_list = (
+                # Honor user-supplied `included_dirs` at the module-discovery
+                # boundary. Without this, runs walk every qualifying child dir
+                # regardless of the user's scope. User-reported (2026-04-29):
                 # included_dirs="captive-portal\ndevice-support" was being
                 # dropped and the run went to "Module common (4445 files)".
                 [unquote(d) for d in request.included_dirs.split('\n') if d.strip()]
                 if request.included_dirs else None
-            ),
-        )
-        if len(_modules) >= 2 and not INSIDE_MULTI_MODULE.get():
+            )
+            _modules = _discover_modules(
+                Path(repo_path),
+                top_level_excludes=(
+                    [unquote(d) for d in request.excluded_dirs.split('\n') if d.strip()]
+                    if request.excluded_dirs else None
+                ),
+                include=include_list,
+            )
+            _modules = _ensure_modules(
+                Path(repo_path), _modules, request.repo, include=include_list
+            )
             logger.info(
-                f"[{job_id}] Multi-module repo detected: "
+                f"[{job_id}] Routing to orchestrator: "
                 f"{[m['display_name'] for m in _modules]}"
             )
             job.status = JobStatus.GENERATING_PAGES
@@ -367,6 +400,17 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             from api.wiki_orchestrator import run_multi_module_wiki
             await run_multi_module_wiki(job_id, job, request, repo_path, _modules,
                                         git_info=job.git_info)
+            # Persist file_filters into the parent manifest so Regenerate
+            # Context modal can restore them on next page load.
+            wiki_storage.patch_manifest_file_filters(
+                job.owner, job.repo, job.repo_type, job.language,
+                file_filters={
+                    "excluded_dirs": request.excluded_dirs,
+                    "excluded_files": request.excluded_files,
+                    "included_dirs": request.included_dirs,
+                    "included_files": request.included_files,
+                },
+            )
             job.status = JobStatus.COMPLETED
             job.progress_pct = 1.0
             job.current_step = "Completed"
@@ -649,7 +693,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                 )
 
             job.progress_pct = 0.4
-            _save_manifest(job)
+            _save_manifest(job, request)
             logger.info(f"[{job_id}] Wiki structure determined: {job.pages_total} pages")
 
         if job.status == JobStatus.CANCELLED:
@@ -734,7 +778,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                         job.progress_pct = 0.4 + 0.6 * (job.pages_completed / job.pages_total)
                         job.updated_at = time.time()
                         _save_page_md(job, page_id, content)
-                        _save_manifest(job)
+                        _save_manifest(job, request)
                         logger.info(f"[{job_id}] Page completed: {page_info['title']} ({job.pages_completed}/{job.pages_total})")
 
                     except Exception as e:
@@ -750,7 +794,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
         job.progress_pct = 1.0
         job.current_step = "Completed"
         job.updated_at = time.time()
-        _save_manifest(job)
+        _save_manifest(job, request)
         logger.info(f"[{job_id}] Wiki generation completed")
 
     except asyncio.CancelledError:

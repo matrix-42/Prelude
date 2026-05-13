@@ -30,6 +30,7 @@ from api.job_store import JobStore
 from api.jobs import JOB_HANDLERS
 import api.jobs.stale_update as su_mod
 from api.jobs.stale_update import (
+    DEFAULT_MAX_PAGES,
     _baseline_commit,
     _parse_llm_json,
     _strip_json_fence,
@@ -194,13 +195,12 @@ def test_baseline_commit_uses_stale_update_state_when_present(tmp_path):
         repo_info={"owner": OWNER, "repo": REPO, "type": REPO_TYPE},
         git={"commit": "original-sha"},
     )
-    # Add stale_update_state via direct manifest patching.
-    import os as _os
-    path = wiki_storage.get_manifest_path(OWNER, REPO, REPO_TYPE, LANG)
-    with open(path, "r+") as f:
-        m = json.load(f); f.seek(0); f.truncate()
-        m["stale_update_state"] = {"last_run_commit": "newer-sha", "last_run_at": "..."}
-        json.dump(m, f)
+    # Write stale_update_state into generation.yaml (the authoritative store).
+    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    wiki_storage.save_wiki_state(
+        storage_dir,
+        {"last_run_commit": "newer-sha", "last_run_at": "..."},
+    )
     assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG) == "newer-sha"
 
 
@@ -510,3 +510,234 @@ async def test_handle_resume_skips_already_completed_pages(
     # Page b was updated; page a was NOT touched in this run.
     assert "new" in wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "b")
     assert "old" in wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "a")
+
+
+# ---------------------------------------------------------------------------
+# DEFAULT_MAX_PAGES constant
+# ---------------------------------------------------------------------------
+
+def test_default_max_pages_is_10():
+    assert DEFAULT_MAX_PAGES == 10
+
+
+# ---------------------------------------------------------------------------
+# git pull integration
+# ---------------------------------------------------------------------------
+
+async def test_pull_called_before_baseline(repo, store, monkeypatch):
+    """pull() is called at the start of handler, before the baseline check."""
+    import api.git_log as git_log_mod
+    pull_calls = []
+
+    def fake_pull(path):
+        pull_calls.append(path)
+        return True
+
+    monkeypatch.setattr(git_log_mod, "pull", fake_pull)
+    # Also patch import alias in stale_update module.
+    import api.jobs.stale_update as su
+    monkeypatch.setattr(su, "_git_pull", fake_pull)
+
+    # Use same HEAD as baseline so handler exits early (no-op) after pull.
+    sha = _commit(repo, {"src/auth.py": "x\n"}, "init")
+    _seed_wiki(baseline_sha=sha,
+               pages_with_sources={"auth": ["src/auth.py"]},
+               pages_with_content={"auth": "# Auth\n\nbody\n"})
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    _stub_llm(monkeypatch, [])
+
+    await handle_stale_update(await store.get_job(job.job_id), store)
+
+    assert len(pull_calls) == 1
+    assert pull_calls[0] == str(repo)
+
+
+async def test_pull_failure_does_not_block_run(repo, store, monkeypatch):
+    """pull() returning False must not prevent the handler from proceeding."""
+    import api.jobs.stale_update as su
+    monkeypatch.setattr(su, "_git_pull", lambda path: False)
+
+    base = _commit(repo, {"src/auth.py": "old\n"}, "init")
+    _seed_wiki(
+        baseline_sha=base,
+        pages_with_sources={"auth": ["src/auth.py"]},
+        pages_with_content={"auth": "# Auth\n\n## Body\n\nold content.\n"},
+    )
+    _commit(repo, {"src/auth.py": "new impl\n"}, "update auth")
+
+    selector_resp = json.dumps({
+        "to_update": [{"page_id": "auth", "priority": 1, "reason": "changed"}],
+        "summary": "auth changed",
+    })
+    updater_resp = json.dumps({
+        "mode": "edits",
+        "edits": [{"op": "replace_section_body", "heading_path": ["Body"],
+                   "new_body": "new content."}],
+        "summary": "updated body",
+    })
+    _stub_llm(monkeypatch, [selector_resp, updater_resp])
+
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await handle_stale_update(await store.get_job(job.job_id), store)
+
+    # Despite pull failing, the page update should have completed.
+    content = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "auth")
+    assert "new content." in content
+
+
+# ---------------------------------------------------------------------------
+# Phase C — cross-module page selection
+# ---------------------------------------------------------------------------
+
+async def test_phase_c_skipped_when_no_repo_pages_dir(repo, store, monkeypatch):
+    """Phase C is skipped when there is no modules/ dir (single-module / legacy wikis).
+    _seed_wiki creates a legacy flat layout without modules/, so Phase C should not fire.
+    The flow is: 1 selector call + 1 updater call = exactly 2 LLM calls."""
+    base = _commit(repo, {"src/auth.py": "old\n"}, "init")
+    _seed_wiki(
+        baseline_sha=base,
+        pages_with_sources={"auth": ["src/auth.py"]},
+        pages_with_content={"auth": "# Auth\n\n## Body\n\nold.\n"},
+    )
+    _commit(repo, {"src/auth.py": "new\n"}, "change auth")
+
+    selector_resp = json.dumps({
+        "to_update": [{"page_id": "auth", "priority": 1, "reason": "changed"}],
+        "summary": "auth changed",
+    })
+    updater_resp = json.dumps({
+        "mode": "edits",
+        "edits": [{"op": "replace_section_body", "heading_path": ["Body"],
+                   "new_body": "new."}],
+        "summary": "updated",
+    })
+    calls = _stub_llm(monkeypatch, [selector_resp, updater_resp])
+
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await handle_stale_update(await store.get_job(job.job_id), store)
+
+    # Exactly 2 calls: selector + updater. Phase C cross-module selector not called.
+    assert len(calls) == 2
+
+
+async def test_phase_c_selector_called_when_repo_pages_exist(repo, store, monkeypatch):
+    """When __repo__ synthesis pages are registered in the source-file index,
+    Phase C fires and the cross-module selector + updater are called — 4 LLM
+    calls total.
+
+    Detection uses the source-file index (repo-level manifest.json with
+    __repo__ prefix), NOT filename scanning. This avoids false positives from
+    bare-ID pages (like "auth") that also land in pages/.
+
+    read_page("__repo__arch") resolves via _resolve_multi_page_path to
+    pages/arch.md (strips the __repo__ prefix). The handler writes the updated
+    content back to the same path.
+    """
+    import os
+    from pathlib import Path
+
+    base = _commit(repo, {"src/auth.py": "old auth\n"}, "init")
+    _seed_wiki(
+        baseline_sha=base,
+        pages_with_sources={"auth": ["src/auth.py"]},
+        pages_with_content={"auth": "# Auth\n\n## Body\n\nold.\n"},
+    )
+    _commit(repo, {"src/auth.py": "new auth\n"}, "change auth")
+
+    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    pages_dir = Path(storage_dir) / "pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+
+    # Simulate a real multi-module wiki by creating a modules/ directory.
+    # Phase C skips wikis that lack a modules/ dir (single-module / legacy).
+    modules_dir = Path(storage_dir) / "modules" / REPO
+    modules_dir.mkdir(parents=True, exist_ok=True)
+
+    # Content file: read_page("__repo__arch") → pages/arch.md.
+    content_path = pages_dir / "arch.md"
+    content_path.write_text("# Arch\n\n## Overview\n\nold arch.\n", encoding="utf-8")
+
+    selector_resp = json.dumps({
+        "to_update": [{"page_id": "auth", "priority": 1, "reason": "changed"}],
+        "summary": "auth changed",
+    })
+    updater_resp = json.dumps({
+        "mode": "edits",
+        "edits": [{"op": "replace_section_body", "heading_path": ["Body"],
+                   "new_body": "new."}],
+        "summary": "updated",
+    })
+    cross_selector_resp = json.dumps({
+        "to_update": [
+            {"page_id": "__repo__arch", "priority": 1, "reason": "arch change"},
+        ],
+        "summary": "update arch",
+    })
+    cross_updater_resp = json.dumps({
+        "mode": "full_rewrite",
+        "content": "# Arch\n\n## Overview\n\nnew arch.\n",
+        "summary": "updated arch",
+    })
+    calls = _stub_llm(monkeypatch, [
+        selector_resp, updater_resp, cross_selector_resp, cross_updater_resp,
+    ])
+
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await handle_stale_update(await store.get_job(job.job_id), store)
+
+    # 4 LLM calls: selector + updater(auth) + cross-module-selector + cross-updater(__repo__arch)
+    assert len(calls) == 4
+
+    # Handler writes directly to _resolve_multi_page_path("__repo__arch") = pages/arch.md.
+    updated_path = pages_dir / "arch.md"
+    assert updated_path.exists(), (
+        f"expected {updated_path} to be written; "
+        f"pages dir contains: {list(pages_dir.iterdir())}"
+    )
+    arch_content = updated_path.read_text(encoding="utf-8")
+    assert "new arch." in arch_content
+
+
+async def test_max_pages_param_from_job(repo, store, monkeypatch):
+    """job.params['max_pages'] caps the number of updater calls.
+
+    When the selector returns 3 pages but max_pages=2, only 2 updater
+    calls should fire (not 3).
+    """
+    base = _commit(repo, {
+        "src/p1.py": "1\n", "src/p2.py": "2\n", "src/p3.py": "3\n",
+    }, "init")
+    _seed_wiki(
+        baseline_sha=base,
+        pages_with_sources={f"p{i}": [f"src/p{i}.py"] for i in range(1, 4)},
+        pages_with_content={f"p{i}": f"# P{i}\n\n## A\n\nbody\n" for i in range(1, 4)},
+    )
+    _commit(repo, {f"src/p{i}.py": f"changed {i}\n" for i in range(1, 4)}, "touch all")
+
+    selector_resp = json.dumps({
+        "to_update": [
+            {"page_id": "p1", "priority": 1, "reason": "x"},
+            {"page_id": "p2", "priority": 2, "reason": "x"},
+            {"page_id": "p3", "priority": 3, "reason": "x"},
+        ],
+        "summary": "all 3 affected",
+    })
+    updater_resp = json.dumps({
+        "mode": "edits",
+        "edits": [{"op": "replace_section_body", "heading_path": ["A"],
+                   "new_body": "updated"}],
+        "summary": "updated",
+    })
+    # Provide only 2 updater responses; a 3rd would exhaust the stub.
+    calls = _stub_llm(monkeypatch, [selector_resp, updater_resp, updater_resp])
+
+    job = await _create_job(store, repo_path=str(repo), max_pages=2)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await handle_stale_update(await store.get_job(job.job_id), store)
+
+    # 1 selector + 2 updaters = 3 total (not 4 which would happen with max_pages=3)
+    assert len(calls) == 3

@@ -1,0 +1,476 @@
+'use client';
+
+import React, { useEffect, useMemo, useState } from 'react';
+import { FaSave, FaTimes, FaUndo } from 'react-icons/fa';
+import Markdown from '@/components/Markdown';
+import TokenInput from '@/components/TokenInput';
+
+// ─── Guidance helpers (same logic as GuidanceModal) ──────────────────────────
+
+type Tab = 'edit' | 'preview' | 'compare';
+type StatusTone = 'ok' | 'warn' | 'muted';
+interface Status { label: string; tone: StatusTone }
+
+function computeStatus(text: string, fileText: string, used: string | null): Status {
+  if (text !== fileText) return { label: 'Unsaved changes', tone: 'warn' };
+  if (!text.trim())      return { label: 'Empty', tone: 'muted' };
+  if ((used ?? '') === text) return { label: 'In effect', tone: 'ok' };
+  return { label: 'Saved — not yet applied', tone: 'warn' };
+}
+
+const toneClass: Record<StatusTone, string> = {
+  ok:   'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+  warn: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
+  muted:'bg-[var(--background)] text-[var(--muted)] border-[var(--border-color)]',
+};
+
+type DiffMark = 'same' | 'add' | 'del';
+interface DiffLine { text: string; mark: DiffMark }
+
+function diffLines(a: string, b: string): { left: DiffLine[]; right: DiffLine[] } {
+  const aL = a.split('\n'), bL = b.split('\n');
+  const n = aL.length, m = bL.length;
+  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--)
+    for (let j = m - 1; j >= 0; j--)
+      dp[i][j] = aL[i] === bL[j] ? dp[i+1][j+1]+1 : Math.max(dp[i+1][j], dp[i][j+1]);
+  const left: DiffLine[] = [], right: DiffLine[] = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (aL[i] === bL[j]) {
+      left.push({ text: aL[i], mark: 'same' }); right.push({ text: bL[j], mark: 'same' }); i++; j++;
+    } else if (dp[i+1][j] >= dp[i][j+1]) {
+      left.push({ text: aL[i], mark: 'del' }); right.push({ text: '', mark: 'same' }); i++;
+    } else {
+      left.push({ text: '', mark: 'same' }); right.push({ text: bL[j], mark: 'add' }); j++;
+    }
+  }
+  while (i < n) { left.push({ text: aL[i++], mark: 'del' }); right.push({ text: '', mark: 'same' }); }
+  while (j < m) { left.push({ text: '', mark: 'same' }); right.push({ text: bL[j++], mark: 'add' }); }
+  return { left, right };
+}
+
+const markBg: Record<DiffMark, string> = {
+  same: '',
+  add:  'bg-emerald-500/15',
+  del:  'bg-rose-500/15',
+};
+
+// ─── Props ────────────────────────────────────────────────────────────────────
+
+interface GenerationModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  /** true = wiki already exists → "Regenerate" label + "Save to file" button */
+  isRegen: boolean;
+  // File filters (local copy flushed to parent on confirm)
+  excludedDirs: string;    setExcludedDirs: (v: string) => void;
+  excludedFiles: string;   setExcludedFiles: (v: string) => void;
+  includedDirs: string;    setIncludedDirs: (v: string) => void;
+  includedFiles: string;   setIncludedFiles: (v: string) => void;
+  // Guidance (controlled by parent, same as GuidanceModal)
+  guidanceText: string;    setGuidanceText: (v: string) => void;
+  guidanceFileText: string;
+  guidanceUsed: string | null;
+  guidancePath: string;
+  guidanceBusy: boolean;
+  onSaveGuidance: () => Promise<void>;
+  // Token / auth / branch (non-local repos)
+  showTokenInput: boolean;
+  repositoryType?: 'github' | 'gitlab' | 'bitbucket';
+  branch?: string;
+  onBranchChange?: (v: string) => void;
+  authRequired: boolean;
+  authCode: string;        setAuthCode: (v: string) => void;
+  isAuthLoading: boolean;
+  // Primary action — filter values passed explicitly to avoid React stale-state race
+  onGenerate: (token?: string, filters?: {
+    excludedDirs: string; excludedFiles: string;
+    includedDirs: string; includedFiles: string;
+  }) => void;
+}
+
+// ─── Component ────────────────────────────────────────────────────────────────
+
+export function GenerationModal({
+  isOpen, onClose, isRegen,
+  excludedDirs, setExcludedDirs,
+  excludedFiles, setExcludedFiles,
+  includedDirs, setIncludedDirs,
+  includedFiles, setIncludedFiles,
+  guidanceText, setGuidanceText,
+  guidanceFileText, guidanceUsed, guidancePath,
+  guidanceBusy, onSaveGuidance,
+  showTokenInput, repositoryType = 'github',
+  branch = '', onBranchChange,
+  authRequired, authCode, setAuthCode, isAuthLoading,
+  onGenerate,
+}: GenerationModalProps) {
+  const [tab, setTab] = useState<Tab>('edit');
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  // Local copies of file filters — flushed to parent on confirm only
+  const [localExcludedDirs, setLocalExcludedDirs] = useState(excludedDirs);
+  const [localExcludedFiles, setLocalExcludedFiles] = useState(excludedFiles);
+  const [localIncludedDirs, setLocalIncludedDirs] = useState(includedDirs);
+  const [localIncludedFiles, setLocalIncludedFiles] = useState(includedFiles);
+  const [localToken, setLocalToken] = useState('');
+  const [localPlatform, setLocalPlatform] = useState<'github'|'gitlab'|'bitbucket'>(repositoryType);
+  const [showTokenSection, setShowTokenSection] = useState(showTokenInput);
+
+  // Sync local state when modal opens
+  useEffect(() => {
+    if (!isOpen) return;
+    setLocalExcludedDirs(excludedDirs);
+    setLocalExcludedFiles(excludedFiles);
+    setLocalIncludedDirs(includedDirs);
+    setLocalIncludedFiles(includedFiles);
+    setLocalPlatform(repositoryType);
+    setLocalToken('');
+    setShowTokenSection(showTokenInput);
+    setTab('edit');
+    setSubmitting(false);
+    setSubmitError(null);
+  }, [isOpen, excludedDirs, excludedFiles, includedDirs, includedFiles, repositoryType, showTokenInput]);
+
+  const busy = guidanceBusy || submitting;
+
+  const status = useMemo(
+    () => computeStatus(guidanceText, guidanceFileText, guidanceUsed),
+    [guidanceText, guidanceFileText, guidanceUsed],
+  );
+  const dirty = guidanceText !== guidanceFileText;
+
+  const diff = useMemo(
+    () => tab === 'compare' ? diffLines(guidanceUsed ?? '', guidanceText) : null,
+    [tab, guidanceUsed, guidanceText],
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !busy) onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, busy, onClose]);
+
+  if (!isOpen) return null;
+
+  const handleRevert = () => {
+    if (!dirty) return;
+    if (confirm('Discard unsaved changes and revert to the file on disk?')) {
+      setGuidanceText(guidanceFileText);
+    }
+  };
+
+  const handleSave = async () => {
+    try {
+      await onSaveGuidance();
+    } catch (e) {
+      alert(`Save failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const handleGenerate = async () => {
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      // Save guidance to disk whenever the user has entered something,
+      // so it persists and shows up pre-filled on the next open.
+      if (dirty) {
+        await onSaveGuidance();
+      }
+      // Flush file filters to parent state (for UI display after close)
+      setExcludedDirs(localExcludedDirs);
+      setExcludedFiles(localExcludedFiles);
+      setIncludedDirs(localIncludedDirs);
+      setIncludedFiles(localIncludedFiles);
+      // Pass filter values explicitly — parent cannot read updated state synchronously
+      onGenerate(localToken || undefined, {
+        excludedDirs: localExcludedDirs,
+        excludedFiles: localExcludedFiles,
+        includedDirs: localIncludedDirs,
+        includedFiles: localIncludedFiles,
+      });
+    } catch (e) {
+      setSubmitError(e instanceof Error ? e.message : 'Failed to save guidance');
+      setSubmitting(false);
+    }
+  };
+
+  const tabBtn = (id: Tab, label: string) => (
+    <button
+      type="button"
+      onClick={() => setTab(id)}
+      className={`px-3 py-1.5 text-xs rounded-md border transition-colors ${
+        tab === id
+          ? 'bg-[var(--accent-primary)]/15 text-[var(--accent-primary)] border-[var(--accent-primary)]/30'
+          : 'bg-[var(--background)] text-[var(--foreground)] border-[var(--border-color)] hover:bg-[var(--background)]/80'
+      }`}
+    >
+      {label}
+    </button>
+  );
+
+  const filterField = (
+    id: string,
+    label: string,
+    value: string,
+    onChange: (v: string) => void,
+    placeholder: string,
+  ) => (
+    <div>
+      <label htmlFor={id} className="block text-xs font-medium text-[var(--foreground)] mb-1">
+        {label}
+      </label>
+      <textarea
+        id={id}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        rows={2}
+        placeholder={placeholder}
+        className="input-japanese block w-full px-3 py-2 text-xs rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] resize-y"
+      />
+    </div>
+  );
+
+  const primaryLabel = submitting
+    ? (isRegen ? 'Regenerating…' : 'Generating…')
+    : (isRegen ? 'Regenerate' : 'Generate');
+
+  return (
+    <div
+      data-testid="generation-modal"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm"
+      onClick={(e) => { if (e.target === e.currentTarget && !busy) onClose(); }}
+    >
+      <div className="bg-[var(--card-bg)] border border-[var(--border-color)] rounded-lg shadow-xl w-full max-w-2xl max-h-[92vh] flex flex-col">
+
+        {/* Header */}
+        <div className="flex items-center justify-between px-5 py-3 border-b border-[var(--border-color)] shrink-0">
+          <div>
+            <h3 className="text-base font-bold text-[var(--foreground)] font-serif">
+              {isRegen ? 'Regenerate Context' : 'Generate Context'}
+            </h3>
+            <p className="text-xs text-[var(--muted)] mt-0.5">
+              Configure settings before {isRegen ? 'regenerating' : 'generating'} the wiki.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={busy}
+            className="text-[var(--muted)] hover:text-[var(--foreground)] disabled:opacity-40 p-1"
+            title="Close"
+          >
+            <FaTimes />
+          </button>
+        </div>
+
+        {/* Scrollable body */}
+        <div className="flex-1 min-h-0 overflow-y-auto">
+
+          {/* ── File Filters ── */}
+          <div className="px-5 py-4 border-b border-[var(--border-color)]">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)] mb-3">
+              File Filters
+            </h4>
+            <div className="space-y-3">
+              {filterField('gen-excl-dirs', 'Excluded directories', localExcludedDirs, setLocalExcludedDirs, 'One path per line, e.g. node_modules')}
+              {filterField('gen-excl-files', 'Excluded files', localExcludedFiles, setLocalExcludedFiles, 'One path per line')}
+              {filterField('gen-incl-dirs', 'Included directories', localIncludedDirs, setLocalIncludedDirs, 'Leave empty to include all')}
+              {filterField('gen-incl-files', 'Included files', localIncludedFiles, setLocalIncludedFiles, 'Leave empty to include all')}
+            </div>
+          </div>
+
+          {/* ── User Guidance ── */}
+          <div className="px-5 py-4 border-b border-[var(--border-color)]">
+            <div className="flex items-center justify-between mb-3">
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                User Guidance
+              </h4>
+              {isRegen && (
+                <button
+                  type="button"
+                  data-testid="guidance-save-button"
+                  onClick={handleSave}
+                  disabled={!dirty || busy}
+                  className="flex items-center gap-1.5 text-xs px-2.5 py-1 bg-[var(--background)] text-[var(--foreground)] rounded border border-[var(--border-color)] hover:bg-[var(--background)]/80 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                  <FaSave className="text-[10px]" /> Save to file
+                </button>
+              )}
+            </div>
+
+            {/* Status + path + tabs row */}
+            <div className="flex flex-wrap items-center gap-2 mb-3 text-xs">
+              <span className={`px-2 py-0.5 rounded-full border ${toneClass[status.tone]}`}>
+                {status.label}
+              </span>
+              {guidancePath && (
+                <span className="text-[var(--muted)] font-mono truncate max-w-[200px]" title={guidancePath}>
+                  {guidancePath}
+                </span>
+              )}
+              <div className="ml-auto flex items-center gap-1.5">
+                {tabBtn('edit', 'Edit')}
+                {tabBtn('preview', 'Preview')}
+                {tabBtn('compare', 'Compare')}
+              </div>
+            </div>
+
+            {/* Tab content */}
+            {tab === 'edit' && (
+              <div className="space-y-1.5">
+                <textarea
+                  value={guidanceText}
+                  onChange={(e) => setGuidanceText(e.target.value)}
+                  spellCheck={false}
+                  disabled={busy}
+                  placeholder="Describe this repo for the LLM: architecture, domain terms, what to emphasize, what to ignore. Markdown supported."
+                  className="w-full min-h-[180px] p-3 font-mono text-xs leading-relaxed border border-[var(--border-color)] rounded-md bg-[var(--background)] text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] focus:ring-1 focus:ring-[var(--accent-primary)] resize-y disabled:opacity-60"
+                />
+                {dirty && (
+                  <button
+                    type="button"
+                    onClick={handleRevert}
+                    disabled={busy}
+                    className="flex items-center gap-1.5 text-xs text-[var(--muted)] hover:text-[var(--foreground)] disabled:opacity-40 transition-colors"
+                  >
+                    <FaUndo className="text-[10px]" /> Revert to saved
+                  </button>
+                )}
+              </div>
+            )}
+
+            {tab === 'preview' && (
+              <div className="min-h-[180px] p-3 border border-[var(--border-color)] rounded-md bg-[var(--background)]">
+                {guidanceText.trim() ? (
+                  <div className="prose prose-sm max-w-none">
+                    <Markdown content={guidanceText} />
+                  </div>
+                ) : (
+                  <p className="text-[var(--muted)] text-xs italic">Nothing to preview — guidance is empty.</p>
+                )}
+              </div>
+            )}
+
+            {tab === 'compare' && diff && (
+              <div>
+                <div className="grid grid-cols-2 gap-2 text-xs text-[var(--muted)] mb-1.5">
+                  <span>In effect (frozen in current context)</span>
+                  <span>Your edit</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {(['left', 'right'] as const).map((side) => (
+                    <pre key={side} className="min-h-[180px] max-h-[280px] overflow-auto p-2.5 border border-[var(--border-color)] rounded-md bg-[var(--background)] font-mono text-xs leading-relaxed">
+                      {diff[side].map((l, idx) => (
+                        <div key={idx} className={`${markBg[l.mark]} whitespace-pre-wrap`}>
+                          <span className="inline-block w-4 text-[var(--muted)] select-none">
+                            {l.mark === 'del' ? '−' : l.mark === 'add' ? '+' : ' '}
+                          </span>
+                          {l.text || ' '}
+                        </div>
+                      ))}
+                    </pre>
+                  ))}
+                </div>
+                {guidanceUsed === null && (
+                  <p className="mt-2 text-xs text-[var(--muted)] italic">
+                    No frozen guidance in the current context yet — everything on the right will be new.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* ── Branch / Token / Auth (non-local repos only) ── */}
+          {(showTokenInput || authRequired || isAuthLoading) && (
+            <div className="px-5 py-4 border-b border-[var(--border-color)]">
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)] mb-3">
+                Access
+              </h4>
+              {showTokenInput && (
+                <div className="flex items-center gap-3 mb-3">
+                  <label htmlFor="gen-branch" className="text-sm text-[var(--foreground)] whitespace-nowrap">Branch</label>
+                  <input
+                    id="gen-branch"
+                    type="text"
+                    value={branch}
+                    onChange={(e) => onBranchChange?.(e.target.value)}
+                    placeholder="default"
+                    className="input-japanese w-40 px-3 py-1.5 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
+                  />
+                  <span className="text-xs text-[var(--muted)]">Leave empty for remote default</span>
+                </div>
+              )}
+              {showTokenInput && !localToken && (
+                <div className="mb-3 px-3 py-2 rounded-md bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs">
+                  A personal access token is required for private repositories. Enter it below, or leave empty for public repos.
+                </div>
+              )}
+              {showTokenInput && (
+                <TokenInput
+                  selectedPlatform={localPlatform}
+                  setSelectedPlatform={setLocalPlatform}
+                  accessToken={localToken}
+                  setAccessToken={setLocalToken}
+                  showTokenSection={showTokenSection}
+                  onToggleTokenSection={() => setShowTokenSection(!showTokenSection)}
+                  allowPlatformChange={false}
+                />
+              )}
+              {isAuthLoading && (
+                <p className="text-xs text-[var(--muted)]">Loading authentication status…</p>
+              )}
+              {!isAuthLoading && authRequired && (
+                <div className="mt-3">
+                  <label htmlFor="gen-auth-code" className="block text-xs font-medium text-[var(--foreground)] mb-1">
+                    Authorization Code
+                  </label>
+                  <input
+                    type="password"
+                    id="gen-auth-code"
+                    value={authCode}
+                    onChange={(e) => setAuthCode(e.target.value)}
+                    className="input-japanese block w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)]"
+                    placeholder="Enter your authorization code"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="shrink-0 px-5 py-3 border-t border-[var(--border-color)] flex items-center justify-between gap-3">
+          {submitError ? (
+            <p className="text-xs text-rose-600 dark:text-rose-400 flex-1">{submitError}</p>
+          ) : (
+            <span />
+          )}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={busy}
+              className="px-4 py-2 text-sm rounded-md border border-[var(--border-color)]/50 text-[var(--muted)] bg-transparent hover:bg-[var(--background)] hover:text-[var(--foreground)] disabled:opacity-40 transition-colors"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              data-testid="generation-confirm"
+              onClick={handleGenerate}
+              disabled={busy}
+              className="btn-japanese px-4 py-2 text-sm rounded-md disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {primaryLabel}
+            </button>
+          </div>
+        </div>
+
+      </div>
+    </div>
+  );
+}

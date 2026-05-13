@@ -6,7 +6,7 @@
  */
 
 export type JobType = 'GENERATE_WIKI' | 'STALE_UPDATE';
-// Future: 'FAQ_UPDATE' | 'CORRECTIONS' | 'FULL_REGEN'
+// Future: 'FAQ_UPDATE' | 'CORRECTIONS'
 
 export type JobStatus =
   | 'PENDING'

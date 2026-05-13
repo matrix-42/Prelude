@@ -41,7 +41,6 @@ async def lifespan(_app: "FastAPI"):
     from api.job_scheduler import JobScheduler
     import api.jobs.generate_wiki  # noqa: F401  side-effect: register handler
     import api.jobs.stale_update    # noqa: F401  side-effect: register handler
-    import api.jobs.full_regen      # noqa: F401  side-effect: register handler
 
     # Test-only stub override. Loaded ONLY when PRELUDE_TEST_HANDLER is
     # non-empty. Replaces the GENERATE_WIKI handler with a canned stub
@@ -114,6 +113,14 @@ class WikiPage(BaseModel):
     importance: str # Should ideally be Literal['high', 'medium', 'low']
     relatedPages: List[str]
 
+class AutoUpdateStatus(BaseModel):
+    enabled: bool
+    cron: Optional[str] = None
+    next_run_at: Optional[str] = None   # ISO timestamp
+    last_run_at: Optional[str] = None   # ISO timestamp
+    last_run_status: Optional[str] = None  # "completed" | "failed" | "running" | ...
+
+
 class ProcessedProjectEntry(BaseModel):
     id: str  # Filename
     owner: str
@@ -125,6 +132,9 @@ class ProcessedProjectEntry(BaseModel):
     title: Optional[str] = None  # wiki_structure.title from manifest
     description: Optional[str] = None  # wiki_structure.description
     git: Optional[Dict[str, Any]] = None  # Git metadata captured at generation time
+    repo_url: Optional[str] = None   # remote URL for github/gitlab/bitbucket repos
+    local_path: Optional[str] = None  # absolute path for local repos
+    auto_update: Optional[AutoUpdateStatus] = None
 
 class RepoInfo(BaseModel):
     owner: str
@@ -169,6 +179,7 @@ class WikiCacheData(BaseModel):
     git: Optional[Dict[str, Any]] = None  # Git metadata captured at generation time
     guidance_used: Optional[str] = None  # Frozen snapshot of guidance used at generation
     multi_module: Optional[bool] = False
+    file_filters: Optional[Dict[str, Optional[str]]] = None  # excluded/included dirs/files from last generation
 
 class WikiCacheRequest(BaseModel):
     """
@@ -505,6 +516,9 @@ async def wiki_generate(request: WikiGenerateRequest):
     exists. Returns 409 with the existing job's id+params if a
     different-params active job exists for the same repo. Otherwise
     creates a new job.
+
+    Also persists file_filters to generation.yaml atomically before the job
+    starts, so the values are durable even if the job fails mid-run.
     """
     # Ensure the handler is registered (side-effect import).
     import api.jobs.generate_wiki  # noqa: F401
@@ -514,6 +528,13 @@ async def wiki_generate(request: WikiGenerateRequest):
         request.repo_type, request.owner, request.repo, request.language
     )
     params = request.model_dump(exclude_none=False)
+
+    # force_rebuild is a one-shot pre-job operation: purge artifacts now,
+    # then drop the flag before storing params so resume/retry never re-purges.
+    if params.pop("force_rebuild", False):
+        from api.jobs.generate_wiki import _purge_repo_artifacts
+        _purge_repo_artifacts(request.repo_type, request.owner, request.repo, request.language)
+
     try:
         job = await store.create_job(
             job_type=JobType.GENERATE_WIKI,
@@ -532,6 +553,20 @@ async def wiki_generate(request: WikiGenerateRequest):
                 "existing_params": exc.existing_params,
             },
         )
+
+    # Persist filters only after the job is accepted, so stored filters always
+    # match the job that actually owns this run (not a 409-rejected request).
+    await asyncio.to_thread(
+        wiki_storage.save_file_filters,
+        request.owner, request.repo, request.repo_type, request.language,
+        {
+            "excluded_dirs": request.excluded_dirs or "",
+            "excluded_files": request.excluded_files or "",
+            "included_dirs": request.included_dirs or "",
+            "included_files": request.included_files or "",
+        },
+    )
+
     return {"job_id": job.job_id, "status": job.status.value.lower()}
 
 
@@ -748,7 +783,6 @@ async def trigger_job(job_type: str, body: _TriggerBody):
     # Side-effect-import any handler the trigger may dispatch + the registry.
     import api.jobs.generate_wiki  # noqa: F401
     import api.jobs.stale_update   # noqa: F401
-    import api.jobs.full_regen     # noqa: F401
     from api.jobs import JOB_HANDLERS
 
     try:
@@ -786,9 +820,8 @@ async def trigger_job(job_type: str, body: _TriggerBody):
     # owner/repo/repo_type/language to do anything useful. Those are
     # fully derivable from repo_key — derive them once and inject if
     # the body+schedule didn't supply them, so a UI button that POSTs
-    # only `{repo_key}` (AutoUpdateCard's Run now, FullRegenModal's
-    # confirm) gets a runnable params dict instead of a Pydantic
-    # validation error 5 layers deep in the handler.
+    # only `{repo_key}` (AutoUpdateCard's Run now) gets a runnable
+    # params dict instead of a Pydantic validation error 5 layers deep.
     derived: dict = {}
     try:
         rt, ow, rp, lg = parse_repo_key(body.repo_key)
@@ -810,6 +843,11 @@ async def trigger_job(job_type: str, body: _TriggerBody):
             history_params = json.loads(history[0].params or "{}")
         except Exception:
             history_params = {}
+
+    # For local repos: if local_path still missing, recover from generation.yaml.
+    if not history_params.get("local_path"):
+        from api.job_scheduler import _enrich_scheduled_params
+        history_params = _enrich_scheduled_params(body.repo_key, history_params)
 
     # Precedence (highest → lowest): body > schedule > history > derived.
     merged_params = {
@@ -948,7 +986,7 @@ async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
     # row to update. Treat the absence as "create" rather than 404,
     # provided the request contains enough to define a schedule.
     if target is None:
-        if patch.cron is None:
+        if patch.cron is None and jt != JobType.STALE_UPDATE:
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -956,11 +994,14 @@ async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
                     "and no cron was supplied — create requires both"
                 ),
             )
+        from api.job_store import staggered_cron_for_key
+        # Auto-assign a staggered daily time for STALE_UPDATE when no cron given.
+        cron_to_use = patch.cron or staggered_cron_for_key(repo_key)
         await store.upsert_schedule(
-            job_type=jt, repo_key=repo_key, cron=patch.cron,
+            job_type=jt, repo_key=repo_key, cron=cron_to_use,
             enabled=True if patch.enabled is None else patch.enabled,
         )
-        return {"status": "created"}
+        return {"status": "created", "cron": cron_to_use, "auto_assigned": patch.cron is None}
 
     await store.update_schedule(
         target.id, cron=patch.cron, enabled=patch.enabled,
@@ -1198,17 +1239,18 @@ async def wiki_guidance_regenerate(body: GuidanceRegenerateRequest):
 
 from fastapi.responses import PlainTextResponse
 from api import wiki_storage as _ws
+from api.job_model import parse_repo_key as _parse_repo_key
 
 
 def _parse_wiki_key(key: str) -> tuple:
-    """Parse a wiki key into (repo_type, owner, repo, language)."""
-    parts = key.split("__")
-    if len(parts) != 4:
+    """Parse a wiki key — delegates to the canonical parse_repo_key."""
+    try:
+        return _parse_repo_key(key)
+    except ValueError:
         raise HTTPException(
             status_code=400,
             detail=f"Invalid wiki key. Expected 'repo_type__owner__repo__language', got: {key}",
         )
-    return tuple(parts)
 
 
 @app.get("/api/wiki/lookup/list")
@@ -1302,24 +1344,37 @@ async def read_wiki_cache(owner: str, repo: str, repo_type: str, language: str) 
 
 
 async def save_wiki_cache(data: WikiCacheRequest) -> bool:
-    """Save wiki cache using file-based storage (manifest.json + per-page .md files)."""
+    """Save wiki cache using multi-module storage layout."""
+    import json as _json
     try:
-        wiki_storage.save_manifest(
-            data.repo.owner, data.repo.repo, data.repo.type, data.language,
-            wiki_structure=data.wiki_structure.model_dump(),
-            repo_info=data.repo.model_dump(),
-            provider=data.provider,
-            model=data.model,
+        owner = data.repo.owner
+        repo = data.repo.repo
+        repo_type = data.repo.type
+        lang = data.language
+
+        storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, lang)
+        wiki_storage.update_generation_yaml_safe(
+            storage_dir,
+            updates={"init": {"owner": owner, "repo": repo,
+                               "repo_type": repo_type, "language": lang}},
         )
+
+        # Use repo name as the module name (single synthetic-root convention)
+        mod_dir = os.path.join(storage_dir, "modules", repo)
+        os.makedirs(os.path.join(mod_dir, "pages"), exist_ok=True)
+
+        struct = data.wiki_structure.model_dump()
+        with open(os.path.join(mod_dir, "manifest.json"), "w", encoding="utf-8") as _f:
+            _json.dump({"wiki_structure": struct}, _f)
+
         for page_id, page in data.generated_pages.items():
             content = page.content if hasattr(page, 'content') else page.get('content', '')
             if content:
-                wiki_storage.save_page(
-                    data.repo.owner, data.repo.repo, data.repo.type, data.language,
-                    page_id=page_id,
-                    content=content,
-                )
-        logger.info(f"Saved wiki: {data.repo.owner}/{data.repo.repo} ({len(data.generated_pages)} pages)")
+                page_path = os.path.join(mod_dir, "pages", f"{page_id}.md")
+                with open(page_path, "w", encoding="utf-8") as _f:
+                    _f.write(content)
+
+        logger.info(f"Saved wiki: {owner}/{repo} ({len(data.generated_pages)} pages)")
         return True
     except Exception as e:
         logger.error(f"Failed to save wiki: {e}", exc_info=True)
@@ -1370,6 +1425,43 @@ async def store_wiki_cache(request_data: WikiCacheRequest):
     else:
         raise HTTPException(status_code=500, detail="Failed to save wiki cache")
 
+
+class WikiFiltersRequest(BaseModel):
+    owner: str
+    repo: str
+    repo_type: str
+    language: str
+    excluded_dirs: Optional[str] = None
+    excluded_files: Optional[str] = None
+    included_dirs: Optional[str] = None
+    included_files: Optional[str] = None
+
+
+@app.post("/api/wiki/filters")
+async def save_wiki_filters(request: WikiFiltersRequest):
+    """Persist file filters to generation.yaml immediately on Generate click.
+
+    Called before job creation so filters survive a page refresh during a
+    long-running generation.  generation.yaml is the authoritative store;
+    manifest.json is output metadata updated only at job completion.
+    """
+    try:
+        await asyncio.to_thread(
+            wiki_storage.save_file_filters,
+            request.owner, request.repo, request.repo_type, request.language,
+            {
+                "excluded_dirs": request.excluded_dirs or "",
+                "excluded_files": request.excluded_files or "",
+                "included_dirs": request.included_dirs or "",
+                "included_files": request.included_files or "",
+            },
+        )
+        return {"ok": True}
+    except Exception as e:
+        logger.error(f"save_wiki_filters failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.delete("/api/wiki_cache")
 async def delete_wiki_cache(
     owner: str = Query(..., description="Repository owner"),
@@ -1404,6 +1496,20 @@ async def delete_wiki_cache(
             deleted = True
         except Exception as e:
             logger.warning(f"Failed to delete legacy cache: {e}")
+
+    # Delete any associated STALE_UPDATE schedule so the auto-update
+    # job does not fire for a wiki that no longer exists.
+    from api.job_model import make_repo_key, JobType
+    repo_key = make_repo_key(repo_type, owner, repo, language)
+    store = _get_store()
+    try:
+        schedules = await store.list_schedules()
+        for sched in schedules:
+            if sched.repo_key == repo_key and sched.job_type == JobType.STALE_UPDATE:
+                await store.delete_schedule(sched.id)
+                logger.info(f"Deleted STALE_UPDATE schedule {sched.id} for {repo_key}")
+    except Exception as e:
+        logger.warning(f"Failed to clean up schedule for {repo_key}: {e}")
 
     if deleted:
         return {"message": f"Wiki cache for {owner}/{repo} ({language}) deleted successfully"}
@@ -1462,62 +1568,75 @@ async def get_processed_projects():
 
         wikis = await asyncio.to_thread(wiki_storage.list_all_wikis)
 
+        # Fetch all schedules once; index by repo_key.
+        from api.job_model import JobType as _JobType
+        _store = _get_store()
+        all_schedules = await _store.list_schedules()
+        schedule_by_key = {
+            s.repo_key: s for s in all_schedules
+            if s.job_type == _JobType.STALE_UPDATE
+        }
+
         for wiki in wikis:
             try:
-                if wiki.get("multi_module"):
-                    # Multi-module wiki: use generation.yaml for metadata
-                    import yaml
-                    gen_path = os.path.join(
-                        wiki_storage.get_storage_dir(
-                            wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
-                        ),
-                        "generation.yaml"
-                    )
+                import yaml as _yaml
+                storage_dir = wiki_storage.get_storage_dir(
+                    wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
+                )
+                gen_path = os.path.join(storage_dir, "generation.yaml")
+                gen: dict = {}
+                if os.path.isfile(gen_path):
                     stats = await asyncio.to_thread(os.stat, gen_path)
-                    gen = {}
                     with open(gen_path, encoding="utf-8") as f:
-                        gen = yaml.safe_load(f) or {}
-                    init = gen.get("init", {})
-                    repo_name = init.get("repo", wiki["repo"])
-                    repo_name = repo_name[:1].upper() + repo_name[1:] if repo_name else repo_name
-                    project_entries.append(
-                        ProcessedProjectEntry(
-                            id=wiki["key"],
-                            owner=wiki["owner"],
-                            repo=wiki["repo"],
-                            name=f"{wiki['owner']}/{wiki['repo']}",
-                            repo_type=wiki["repo_type"],
-                            submittedAt=int(stats.st_mtime * 1000),
-                            language=wiki["language"],
-                            title=repo_name,
-                            description=f"Multi-module repo — {len(gen.get('record', {}).get('modules', []))} modules",
-                            git=gen.get("git"),
-                        )
-                    )
+                        gen = _yaml.safe_load(f) or {}
                 else:
-                    manifest_path = wiki_storage.get_manifest_path(
-                        wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
+                    stats = await asyncio.to_thread(os.stat, storage_dir)
+                init = gen.get("init", {})
+                repo_name = init.get("repo", wiki["repo"])
+                repo_name = repo_name[:1].upper() + repo_name[1:] if repo_name else repo_name
+
+                # Build auto_update status.
+                repo_key = wiki["key"]
+                sched = schedule_by_key.get(repo_key)
+                auto_update: Optional[AutoUpdateStatus] = None
+                if sched is not None:
+                    next_run_at: Optional[str] = None
+                    try:
+                        from croniter import croniter
+                        from datetime import timezone
+                        ci = croniter(sched.cron, datetime.now(tz=timezone.utc))
+                        next_run_at = ci.get_next(datetime).isoformat()
+                    except Exception:
+                        pass
+                    # Look up last STALE_UPDATE job for this repo.
+                    last_jobs = await _store.list_jobs(
+                        repo_key=repo_key, job_type=_JobType.STALE_UPDATE, limit=1,
                     )
-                    stats = await asyncio.to_thread(os.stat, manifest_path)
-                    manifest = await asyncio.to_thread(
-                        wiki_storage.read_manifest,
-                        wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
-                    ) or {}
-                    ws = manifest.get("wiki_structure") or {}
-                    project_entries.append(
-                        ProcessedProjectEntry(
-                            id=wiki["key"],
-                            owner=wiki["owner"],
-                            repo=wiki["repo"],
-                            name=f"{wiki['owner']}/{wiki['repo']}",
-                            repo_type=wiki["repo_type"],
-                            submittedAt=int(stats.st_mtime * 1000),
-                            language=wiki["language"],
-                            title=ws.get("title"),
-                            description=ws.get("description"),
-                            git=manifest.get("git"),
-                        )
+                    last_job = last_jobs[0] if last_jobs else None
+                    auto_update = AutoUpdateStatus(
+                        enabled=sched.enabled,
+                        cron=sched.cron,
+                        next_run_at=next_run_at,
+                        last_run_at=last_job.completed_at if last_job else None,
+                        last_run_status=last_job.status.value if last_job else None,
                     )
+
+                project_entries.append(
+                    ProcessedProjectEntry(
+                        id=wiki["key"],
+                        owner=wiki["owner"],
+                        repo=wiki["repo"],
+                        name=f"{wiki['owner']}/{wiki['repo']}",
+                        repo_type=wiki["repo_type"],
+                        submittedAt=int(stats.st_mtime * 1000),
+                        language=wiki["language"],
+                        title=repo_name,
+                        description=gen.get("description") or wiki["repo"],
+                        git=gen.get("git"),
+                        local_path=init.get("repo_path"),
+                        auto_update=auto_update,
+                    )
+                )
             except Exception as e:
                 logger.error(f"Error reading wiki {wiki['key']}: {e}")
                 continue

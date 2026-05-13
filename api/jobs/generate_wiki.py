@@ -212,16 +212,39 @@ def _new_legacy_id() -> str:
     return f"bridge-{uuid.uuid4()}"
 
 
+def _purge_repo_artifacts(
+    repo_type: str, owner: str, repo: str, language: str,
+) -> None:
+    """Delete and recreate the wiki output directory for a repo.
+
+    Idempotent — a missing directory is not an error. Called by
+    handle_generate_wiki when force_rebuild=True is in job params.
+    """
+    import os
+    import shutil
+    from api import wiki_storage
+    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language)
+    if os.path.isdir(storage_dir):
+        shutil.rmtree(storage_dir, ignore_errors=False)
+        logger.info(f"force_rebuild: purged {storage_dir}")
+    os.makedirs(storage_dir, exist_ok=True)
+
+
 async def handle_generate_wiki(job: PreludeJob, store) -> None:
     """Top-level handler invoked by JobExecutor.
 
     Wires a progress-mirror task and runs the legacy pipeline. Errors
     (including RateLimitError raised by wiki_llm) propagate up to the
     executor, which transitions to RATE_LIMITED / FAILED appropriately.
+
+    Artifact purging (force_rebuild) is handled at the API endpoint level
+    before this handler is invoked, so job params never contain force_rebuild
+    and resume/retry runs never accidentally re-purge partial progress.
     """
     from api import wiki_generator as wg
 
     params = job.params_dict()
+
     # Bridge: reuse the PreludeJob's id as the legacy job_id so the legacy
     # /wiki/status endpoint and the legacy `_jobs` dict can be looked up
     # with the same id the new endpoints use.

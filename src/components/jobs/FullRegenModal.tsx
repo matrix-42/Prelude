@@ -14,9 +14,9 @@ export interface FullRegenModalProps {
 
 
 /**
- * Confirmation modal for the "Regenerate Context" button. Copy is
- * deliberately destructive — FULL_REGEN deletes the entire wiki
- * output directory before re-running. The user must opt in.
+ * Confirmation modal for the "Force full rebuild" button.
+ * Triggers GENERATE_WIKI with force_rebuild=true — purges all wiki
+ * artifacts and regenerates from scratch. The user must opt in.
  */
 export function FullRegenModal({
   open, onClose, repoKey, onTriggered,
@@ -29,10 +29,10 @@ export function FullRegenModal({
   const handleConfirm = async () => {
     setPending(true);
     setError(null);
-    const resp = await fetch('/api/jobs/trigger/FULL_REGEN', {
+    const resp = await fetch('/api/jobs/trigger/GENERATE_WIKI', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ repo_key: repoKey }),
+      body: JSON.stringify({ repo_key: repoKey, params: { force_rebuild: true } }),
     });
     setPending(false);
     if (resp.status === 409) {

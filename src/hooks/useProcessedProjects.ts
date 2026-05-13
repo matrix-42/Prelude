@@ -1,6 +1,14 @@
 import { useState, useEffect } from 'react';
 
-interface ProcessedProject {
+export interface AutoUpdateStatus {
+  enabled: boolean;
+  cron?: string;
+  next_run_at?: string;
+  last_run_at?: string;
+  last_run_status?: string;
+}
+
+export interface ProcessedProject {
   id: string;
   owner: string;
   repo: string;
@@ -8,6 +16,9 @@ interface ProcessedProject {
   repo_type: string;
   submittedAt: number;
   language: string;
+  repo_url?: string;
+  local_path?: string;
+  auto_update?: AutoUpdateStatus | null;
 }
 
 export function useProcessedProjects() {

@@ -78,23 +78,35 @@ def get_language_name(code: str) -> str:
 # LLM call dispatcher
 # ---------------------------------------------------------------------------
 
+# Signals checked in error output (rc≠0, stderr, combined streams).
+# These are broad terms safe in error context where LLM content is absent.
 RATE_LIMIT_SIGNALS: tuple[str, ...] = (
     "rate limit", "rate-limit", "rate_limit",
     "429", "529",
     "overloaded", "too many requests",
     "quota exceeded", "usage limit",
-    # Claude Code CLI 5-hour-window phrasing observed in the wild:
+    # Claude Code CLI 5-hour-window phrasing:
     # "You've hit your limit · resets 1:40am (America/Los_Angeles)"
     "hit your limit", "your limit",
     "limit · resets", "limit. resets",
 )
 
+# Signals checked in successful stdout (rc=0). Must be Claude-CLI-specific
+# UI strings that cannot appear in legitimate LLM-generated content.
+# "rate limit" alone is too broad — a wiki about a service that handles
+# rate limits will contain that phrase in normal page descriptions.
+RATE_LIMIT_SIGNALS_STRICT: tuple[str, ...] = (
+    "hit your limit", "your limit",
+    "limit · resets", "limit. resets",
+)
 
-def _is_rate_limit(text: str) -> bool:
+
+def _is_rate_limit(text: str, strict: bool = False) -> bool:
     if not text:
         return False
     lo = text.lower()
-    return any(sig in lo for sig in RATE_LIMIT_SIGNALS)
+    signals = RATE_LIMIT_SIGNALS_STRICT if strict else RATE_LIMIT_SIGNALS
+    return any(sig in lo for sig in signals)
 
 
 async def call_llm(
@@ -150,6 +162,16 @@ async def call_llm(
         )
         proc: Optional[subprocess.Popen] = None
         try:
+            # Build a clean env: start from the current process env, then
+            # strip Claude Code session markers so the subprocess authenticates
+            # fresh via CLAUDE_CODE_OAUTH_TOKEN rather than binding to the
+            # parent session's quota (CLAUDECODE=1 / CLAUDE_CODE_SESSION_ID
+            # cause the CLI to act as a sub-agent of the current session,
+            # sharing its rate-limit pool).
+            clean_env = {k: v for k, v in os.environ.items()
+                         if k not in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID",
+                                      "CLAUDE_CODE_ENTRYPOINT",
+                                      "CLAUDE_CODE_EXECPATH")}
             proc = subprocess.Popen(
                 cli_cmd,
                 stdin=subprocess.PIPE,
@@ -157,6 +179,7 @@ async def call_llm(
                 stderr=subprocess.PIPE,
                 cwd=cwd,
                 text=True,
+                env=clean_env,
             )
 
             def _communicate(p):
@@ -232,8 +255,9 @@ async def call_llm(
                 )
 
             # Some providers signal rate-limit in stdout text rather than
-            # exit code. Be defensive.
-            if _is_rate_limit(response_text[:2000]):
+            # exit code. Use strict patterns only — broad terms like
+            # "rate limit" can appear in legitimate wiki content.
+            if _is_rate_limit(response_text[:2000], strict=True):
                 raise RateLimitError(
                     retry_at=None, scope="provider", provider=provider,
                     message=response_text[:200],

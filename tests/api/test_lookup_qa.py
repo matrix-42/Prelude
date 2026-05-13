@@ -11,28 +11,30 @@ pytestmark = pytest.mark.api
 
 
 KEY = "local__alice__myrepo__en"
+MOD = "myrepo"
 
 
 def _seed_wiki():
+    """Create a minimal multi-module wiki fixture with one synthetic root module."""
+    import os
+    import yaml as _yaml
     from api import wiki_storage
-    structure = {
-        "id": "wiki", "title": "Test", "description": "test fixture",
-        "pages": [
-            {"id": "intro", "title": "Intro", "filePaths": ["README.md"],
-             "importance": "high", "relatedPages": ["arch"]},
-            {"id": "arch", "title": "Architecture", "filePaths": [],
-             "importance": "high", "relatedPages": []},
-        ],
-    }
-    wiki_storage.save_manifest(
-        owner="alice", repo="myrepo", repo_type="local", language="en",
-        wiki_structure=structure, provider="claude-code-subscription",
-        model="sonnet",
-    )
-    wiki_storage.save_page("alice", "myrepo", "local", "en",
-                           "intro", "# Intro\n\nWelcome to the wiki.")
-    wiki_storage.save_page("alice", "myrepo", "local", "en",
-                           "arch", "# Architecture\n\nDesign details here.")
+
+    storage_dir = wiki_storage.get_storage_dir("alice", "myrepo", "local", "en")
+    os.makedirs(storage_dir, exist_ok=True)
+
+    # generation.yaml — required by read_manifest / read_full_wiki_multi
+    gen = {"init": {"owner": "alice", "repo": "myrepo", "repo_type": "local", "language": "en"}}
+    with open(os.path.join(storage_dir, "generation.yaml"), "w") as f:
+        _yaml.safe_dump(gen, f)
+
+    # Module pages
+    mod_pages_dir = os.path.join(storage_dir, "modules", MOD, "pages")
+    os.makedirs(mod_pages_dir, exist_ok=True)
+    with open(os.path.join(mod_pages_dir, "intro.md"), "w") as f:
+        f.write("# Intro\n\nWelcome to the wiki.")
+    with open(os.path.join(mod_pages_dir, "arch.md"), "w") as f:
+        f.write("# Architecture\n\nDesign details here.")
 
 
 async def test_lookup_list_all_returns_wikis(client):
@@ -52,7 +54,7 @@ async def test_lookup_list_known_key_returns_manifest(client):
     assert "wiki_structure" in body
     pages = body["wiki_structure"]["pages"]
     page_ids = {p["id"] for p in pages}
-    assert {"intro", "arch"}.issubset(page_ids)
+    assert {f"{MOD}__intro", f"{MOD}__arch"}.issubset(page_ids)
 
 
 async def test_lookup_list_unknown_key_returns_404(client):
@@ -67,7 +69,7 @@ async def test_lookup_list_malformed_key_returns_400(client):
 
 async def test_lookup_page_returns_markdown(client):
     _seed_wiki()
-    resp = await client.get(f"/api/wiki/lookup/page/{KEY}/intro")
+    resp = await client.get(f"/api/wiki/lookup/page/{KEY}/{MOD}__intro")
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("text/markdown")
     assert "# Intro" in resp.text

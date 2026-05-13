@@ -1,6 +1,14 @@
 import { NextResponse } from 'next/server';
 import { backendHttpUrl } from '@/utils/backendUrl';
 
+interface AutoUpdateStatus {
+  enabled: boolean;
+  cron?: string;
+  next_run_at?: string;
+  last_run_at?: string;
+  last_run_status?: string;
+}
+
 // This should match the expected structure from your Python backend
 interface ApiProcessedProject {
   id: string;
@@ -10,6 +18,7 @@ interface ApiProcessedProject {
   repo_type: string;
   submittedAt: number;
   language: string;
+  auto_update?: AutoUpdateStatus | null;
 }
 // Payload for deleting a project cache
 interface DeleteProjectCachePayload {
