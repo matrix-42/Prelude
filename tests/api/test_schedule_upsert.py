@@ -6,8 +6,9 @@ AutoUpdateCard's "Enable auto-update" click is by definition the
 first PUT for a (job_type, repo_key) — the row doesn't exist yet.
 
 Fix: PUT now has upsert semantics. Missing target + cron supplied →
-create. Missing target + no cron supplied → 400 (we won't fabricate
-a default cron).
+create with that cron. Missing target + no cron supplied → create
+with a staggered auto-assigned cron (hash of repo_key → deterministic
+daily time in 1am–5am window). The old 400 is no longer returned.
 """
 from __future__ import annotations
 
@@ -77,16 +78,28 @@ async def test_put_updates_existing_schedule(lifespan_client):
     assert matches[0]["enabled"] is False
 
 
-async def test_put_missing_target_no_cron_returns_400(lifespan_client):
-    """Can't toggle enabled on a schedule that doesn't exist —
-    create requires cron."""
+async def test_put_no_cron_auto_assigns_staggered_cron(lifespan_client):
+    """No cron supplied → auto-assign a staggered daily cron (1am–5am window)."""
+    from api.job_store import staggered_cron_for_key
     client = lifespan_client["client"]
     resp = await client.put(
         f"/api/schedules/STALE_UPDATE/{REPO_KEY}",
         json={"enabled": True},
     )
-    assert resp.status_code == 400
-    assert "cron" in resp.json()["detail"].lower()
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "created"
+    assert body["auto_assigned"] is True
+    # Verify the assigned cron matches the deterministic hash.
+    expected_cron = staggered_cron_for_key(REPO_KEY)
+    assert body["cron"] == expected_cron
+
+    listed = (await client.get("/api/schedules")).json()
+    matches = [s for s in listed
+               if s["job_type"] == "STALE_UPDATE" and s["repo_key"] == REPO_KEY]
+    assert len(matches) == 1
+    assert matches[0]["cron"] == expected_cron
+    assert matches[0]["enabled"] is True
 
 
 async def test_put_invalid_cron_returns_422_even_on_create(lifespan_client):

@@ -369,7 +369,7 @@ function ScheduleEditor({
       <p className="text-xs text-gray-500">
         Auto-update reads commits since the last run and refreshes only
         the pages whose source files changed. To rebuild the wiki from
-        scratch, click &quot;Regenerate Context&quot; on the main repo card.
+        scratch, click &quot;Regenerate wiki&quot; on the main repo card.
       </p>
 
       <div className="flex items-center gap-2 pt-1">

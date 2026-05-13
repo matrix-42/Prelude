@@ -113,6 +113,14 @@ class WikiPage(BaseModel):
     importance: str # Should ideally be Literal['high', 'medium', 'low']
     relatedPages: List[str]
 
+class AutoUpdateStatus(BaseModel):
+    enabled: bool
+    cron: Optional[str] = None
+    next_run_at: Optional[str] = None   # ISO timestamp
+    last_run_at: Optional[str] = None   # ISO timestamp
+    last_run_status: Optional[str] = None  # "completed" | "failed" | "running" | ...
+
+
 class ProcessedProjectEntry(BaseModel):
     id: str  # Filename
     owner: str
@@ -126,6 +134,7 @@ class ProcessedProjectEntry(BaseModel):
     git: Optional[Dict[str, Any]] = None  # Git metadata captured at generation time
     repo_url: Optional[str] = None   # remote URL for github/gitlab/bitbucket repos
     local_path: Optional[str] = None  # absolute path for local repos
+    auto_update: Optional[AutoUpdateStatus] = None
 
 class RepoInfo(BaseModel):
     owner: str
@@ -965,7 +974,7 @@ async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
     # row to update. Treat the absence as "create" rather than 404,
     # provided the request contains enough to define a schedule.
     if target is None:
-        if patch.cron is None:
+        if patch.cron is None and jt != JobType.STALE_UPDATE:
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -973,11 +982,14 @@ async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
                     "and no cron was supplied — create requires both"
                 ),
             )
+        from api.job_store import staggered_cron_for_key
+        # Auto-assign a staggered daily time for STALE_UPDATE when no cron given.
+        cron_to_use = patch.cron or staggered_cron_for_key(repo_key)
         await store.upsert_schedule(
-            job_type=jt, repo_key=repo_key, cron=patch.cron,
+            job_type=jt, repo_key=repo_key, cron=cron_to_use,
             enabled=True if patch.enabled is None else patch.enabled,
         )
-        return {"status": "created"}
+        return {"status": "created", "cron": cron_to_use, "auto_assigned": patch.cron is None}
 
     await store.update_schedule(
         target.id, cron=patch.cron, enabled=patch.enabled,
@@ -1530,6 +1542,15 @@ async def get_processed_projects():
 
         wikis = await asyncio.to_thread(wiki_storage.list_all_wikis)
 
+        # Fetch all schedules once; index by repo_key.
+        from api.job_model import JobType as _JobType
+        _store = _get_store()
+        all_schedules = await _store.list_schedules()
+        schedule_by_key = {
+            s.repo_key: s for s in all_schedules
+            if s.job_type == _JobType.STALE_UPDATE
+        }
+
         for wiki in wikis:
             try:
                 import yaml as _yaml
@@ -1538,17 +1559,42 @@ async def get_processed_projects():
                 )
                 gen_path = os.path.join(storage_dir, "generation.yaml")
                 gen: dict = {}
-                ts_src = gen_path  # prefer generation.yaml mtime
                 if os.path.isfile(gen_path):
                     stats = await asyncio.to_thread(os.stat, gen_path)
                     with open(gen_path, encoding="utf-8") as f:
                         gen = _yaml.safe_load(f) or {}
                 else:
-                    # Fallback timestamp: first file found in storage dir
                     stats = await asyncio.to_thread(os.stat, storage_dir)
                 init = gen.get("init", {})
                 repo_name = init.get("repo", wiki["repo"])
                 repo_name = repo_name[:1].upper() + repo_name[1:] if repo_name else repo_name
+
+                # Build auto_update status.
+                repo_key = wiki["key"]
+                sched = schedule_by_key.get(repo_key)
+                auto_update: Optional[AutoUpdateStatus] = None
+                if sched is not None:
+                    next_run_at: Optional[str] = None
+                    try:
+                        from croniter import croniter
+                        from datetime import timezone
+                        ci = croniter(sched.cron, datetime.now(tz=timezone.utc))
+                        next_run_at = ci.get_next(datetime).isoformat()
+                    except Exception:
+                        pass
+                    # Look up last STALE_UPDATE job for this repo.
+                    last_jobs = await _store.list_jobs(
+                        repo_key=repo_key, job_type=_JobType.STALE_UPDATE, limit=1,
+                    )
+                    last_job = last_jobs[0] if last_jobs else None
+                    auto_update = AutoUpdateStatus(
+                        enabled=sched.enabled,
+                        cron=sched.cron,
+                        next_run_at=next_run_at,
+                        last_run_at=last_job.completed_at if last_job else None,
+                        last_run_status=last_job.status.value if last_job else None,
+                    )
+
                 project_entries.append(
                     ProcessedProjectEntry(
                         id=wiki["key"],
@@ -1562,6 +1608,7 @@ async def get_processed_projects():
                         description=gen.get("description") or wiki["repo"],
                         git=gen.get("git"),
                         local_path=init.get("repo_path"),
+                        auto_update=auto_update,
                     )
                 )
             except Exception as e:

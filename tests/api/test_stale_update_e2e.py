@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import subprocess
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -253,9 +254,183 @@ async def test_real_stale_update_flow(repo, store, monkeypatch):
     #    the page-completed state).
     refreshed = await store.get_job(job.job_id)
     ctx = json.loads(refreshed.resume_context or "{}")
-    assert ctx.get("phase") == "updating"
+    # Phase may be "updating" (no cross-module pages) or "cross_module" (after Phase C).
+    assert ctx.get("phase") in ("updating", "cross_module")
     assert "auth" in (ctx.get("pages_completed") or [])
     assert ctx.get("head") == new_sha
+
+
+async def test_phase_c_cross_module_page_updated(repo, store, monkeypatch):
+    """End-to-end: a cross-module synthesis page is updated by Phase C when
+    `__repo__*.md` sentinel files exist in pages/.
+
+    Storage note — two distinct path conventions in wiki_storage:
+    - `_select_cross_module_pages` detects Phase C candidates by scanning
+      `pages/` for filenames matching `__repo__*.md`.
+    - `read_page("__repo__architecture")` resolves via `_resolve_multi_page_path`
+      to `pages/architecture.md` (strips the `__repo__` prefix).
+    - `save_page("__repo__architecture", new_md)` writes to `pages/repo__architecture.md`
+      (`_safe_filename` strips the leading `__`).
+
+    So the test must provide:
+      pages/__repo__architecture.md  — triggers Phase C detection
+      pages/architecture.md          — content read by `read_page`
+
+    And the post-update assertion checks `pages/repo__architecture.md`.
+    """
+    # ───── Step 1: repo with one source file ─────
+    initial_sha = _commit(
+        repo,
+        {"src/auth.py": "def login(): pass\n"},
+        "initial: auth module",
+    )
+
+    # ───── Step 2: seed wiki with auth module page ─────
+    auth_md = (
+        "# Auth\n\n"
+        "## Overview\n\n"
+        "Authentication module.\n\n"
+        "## Validation\n\n"
+        "Validates tokens via `login()`.\n"
+    )
+    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    wiki_storage.save_manifest(
+        OWNER, REPO, REPO_TYPE, LANG,
+        wiki_structure={
+            "id": REPO, "title": REPO,
+            "pages": [
+                {"id": "auth", "title": "Auth", "filePaths": ["src/auth.py"]},
+            ],
+        },
+        repo_info={"owner": OWNER, "repo": REPO, "type": REPO_TYPE},
+        git={"commit": initial_sha, "branch": "main"},
+    )
+    wiki_storage.save_page(OWNER, REPO, REPO_TYPE, LANG, "auth", auth_md)
+
+    # ───── Step 3: seed cross-module synthesis page with two files ─────
+    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    pages_dir = Path(storage_dir) / "pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+
+    arch_md_initial = (
+        "# Architecture\n\n"
+        "## Auth Layer\n\n"
+        "Authentication is handled by a basic login function.\n"
+    )
+    # Sentinel: triggers `has_synthesis` check in `_select_cross_module_pages`.
+    (pages_dir / "__repo__architecture.md").write_text(
+        arch_md_initial, encoding="utf-8"
+    )
+    # Content file: read by `read_page("__repo__architecture")` via
+    # `_resolve_multi_page_path` → `pages/architecture.md`.
+    (pages_dir / "architecture.md").write_text(arch_md_initial, encoding="utf-8")
+
+    # ───── Step 4: make a real code change ─────
+    new_sha = _commit(
+        repo,
+        {"src/auth.py": "import jwt\n\ndef login():\n    return jwt.encode({})\n"},
+        "feat: switch to JWT",
+    )
+
+    # ───── Step 5: stub LLM with 4 responses ─────
+    selector_response = json.dumps({
+        "to_update": [
+            {"page_id": "auth", "priority": 1,
+             "reason": "login() now uses JWT"},
+        ],
+        "skipped_candidates": [],
+        "summary": "JWT migration",
+    })
+    updater_response = json.dumps({
+        "mode": "edits",
+        "edits": [
+            {
+                "op": "replace_section_body",
+                "heading_path": ["Validation"],
+                "new_body": "Tokens are JWTs encoded by `login()` in `src/auth.py`.",
+            },
+        ],
+        "summary": "auth updated",
+    })
+    cross_selector_response = json.dumps({
+        "to_update": [
+            {"page_id": "__repo__architecture", "priority": 1,
+             "reason": "auth layer changed"},
+        ],
+        "summary": "update architecture page",
+    })
+    cross_updater_response = json.dumps({
+        "mode": "full_rewrite",
+        "content": (
+            "# Architecture\n\n"
+            "## Auth Layer\n\n"
+            "Authentication now uses JWT tokens via `login()` in `src/auth.py`.\n"
+        ),
+        "summary": "architecture page updated",
+    })
+    calls = _stub_llm_with_responses(
+        monkeypatch,
+        responses=[
+            selector_response,
+            updater_response,
+            cross_selector_response,
+            cross_updater_response,
+        ],
+    )
+
+    # ───── Step 6: create job and run handler ─────
+    job = await store.create_job(
+        job_type=JobType.STALE_UPDATE,
+        repo_key=make_repo_key(REPO_TYPE, OWNER, REPO, LANG),
+        trigger=TriggerType.MANUAL,
+        priority=Priority.HIGH,
+        provider=PROVIDER,
+        params={
+            "owner": OWNER, "repo": REPO, "repo_type": REPO_TYPE,
+            "language": LANG, "local_path": str(repo),
+            "provider": PROVIDER,
+        },
+    )
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await handle_stale_update(await store.get_job(job.job_id), store)
+
+    # ───── Step 7: assertions ─────
+
+    # a) All 4 LLM calls fired.
+    assert len(calls) == 4, (
+        f"expected 4 LLM calls (selector + updater + cross-selector + cross-updater), "
+        f"got {len(calls)}"
+    )
+
+    # b) Module page `auth` was updated.
+    auth_md_after = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "auth")
+    assert "JWT" in auth_md_after, "auth page was not updated with JWT content"
+    assert "Validates tokens via `login()`" not in auth_md_after, (
+        "old Validation body still present in auth page"
+    )
+
+    # c) Cross-module synthesis page was updated.
+    # `save_page("__repo__architecture", ...)` writes to pages/repo__architecture.md
+    # because `_safe_filename("__repo__architecture")` strips leading underscores.
+    updated_arch_path = pages_dir / "repo__architecture.md"
+    assert updated_arch_path.exists(), (
+        f"expected {updated_arch_path} to be written after cross-module update; "
+        f"pages dir contains: {sorted(p.name for p in pages_dir.iterdir())}"
+    )
+    arch_md_after = updated_arch_path.read_text(encoding="utf-8")
+    assert "JWT tokens" in arch_md_after, (
+        f"architecture page was not updated:\n{arch_md_after}"
+    )
+    assert "basic login function" not in arch_md_after, (
+        "old architecture content still present"
+    )
+
+    # d) Baseline advanced to new_sha.
+    from api.jobs.stale_update import _baseline_commit
+    new_baseline = _baseline_commit(REPO_TYPE, OWNER, REPO, LANG)
+    assert new_baseline == new_sha, (
+        f"baseline did not advance: expected {new_sha!r}, got {new_baseline!r}"
+    )
 
 
 async def test_real_stale_update_no_op_when_nothing_changed(

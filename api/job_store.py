@@ -1117,3 +1117,26 @@ class JobStore:
                        reset_at=r["reset_at"])
             for r in rows
         ]
+
+
+def staggered_cron_for_key(
+    repo_key: str,
+    *,
+    window_start_hour: int = 1,
+    window_minutes: int = 240,
+) -> str:
+    """Return a stable daily cron for `repo_key` spread across a time window.
+
+    Hashes the key to a deterministic minute offset within a window of
+    `window_minutes` starting at `window_start_hour` (default 1am–5am).
+    Produces consistent, spread-out times with no coordination logic.
+
+    Examples for 10 repos: 1:07, 1:31, 1:58, 2:24, 2:49, 3:15, 3:42, 4:08, 4:34, 4:58
+    """
+    import hashlib
+    h = int(hashlib.md5(repo_key.encode()).hexdigest(), 16)
+    offset = h % window_minutes
+    total_minute = window_start_hour * 60 + offset
+    hour = total_minute // 60
+    minute = total_minute % 60
+    return f"{minute} {hour} * * *"

@@ -33,6 +33,7 @@ from api.git_log import (
     diff_for_files,
     head_sha,
     is_git_repo,
+    pull as _git_pull,
 )
 from api.job_model import (
     JobProgress,
@@ -48,7 +49,8 @@ from api.wiki_markdown import EditError, apply_edits
 logger = logging.getLogger(__name__)
 
 
-DEFAULT_MAX_PAGES = 5
+DEFAULT_MAX_PAGES = 10
+DEFAULT_MAX_CROSS_MODULE_PAGES = 5
 SELECTOR_COMMIT_LIMIT = 50         # cap commit list shown to selector
 DIFF_MAX_CHARS_PER_PAGE = 50_000   # cap diff per updater call
 
@@ -184,6 +186,7 @@ async def _select_pages_to_update(
     changed_files: list[str],
     since_sha: str,
     head: str,
+    max_pages: int = DEFAULT_MAX_PAGES,
 ) -> list[dict]:
     """Call the selector LLM. Returns sorted list of {page_id, priority, reason}."""
     from api.wiki_llm import call_llm
@@ -204,6 +207,7 @@ async def _select_pages_to_update(
         commit_log=_format_commit_log(commits),
         changed_files=_format_changed_files(changed_files),
         candidate_block=_format_candidate_block(candidate_pages),
+        max_pages=max_pages,
     )
 
     raw = await call_llm(
@@ -240,6 +244,92 @@ async def _select_pages_to_update(
         f"(summary: {parsed.get('summary', '')!r})"
     )
     return out
+
+
+# ---------------------------------------------------------------------------
+# Cross-module selector (Phase C)
+# ---------------------------------------------------------------------------
+
+async def _select_cross_module_pages(
+    *,
+    job: PreludeJob,
+    repo_path: str,
+    storage_dir: str,
+    commits: list,
+    changed_files: list[str],
+    module_updates: list[str],
+    since_sha: str,
+    head: str,
+    max_cross: int,
+) -> list[dict]:
+    """Call the cross-module selector. Returns [{page_id, priority, reason}].
+
+    Returns [] immediately when no cross-module pages directory exists.
+    """
+    repo_pages_dir = os.path.join(storage_dir, "pages")
+    if not os.path.isdir(repo_pages_dir):
+        return []
+    # Only run Phase C when actual synthesis pages (prefixed __repo__) exist.
+    has_synthesis = any(
+        f.startswith("__repo__") and f.endswith(".md")
+        for f in os.listdir(repo_pages_dir)
+    )
+    if not has_synthesis:
+        return []
+
+    from api.wiki_llm import call_llm
+    from api import wiki_prompts
+
+    params = job.params_dict()
+    tmpl = wiki_prompts.load("stale_update_cross_module_selector")
+
+    module_block = (
+        "\n".join(f"- {pid}" for pid in module_updates)
+        if module_updates else "(none — all module pages were already current)"
+    )
+
+    prompt = tmpl.format(
+        repo_display_name=params.get("repo", "<repo>"),
+        repo_root=repo_path,
+        wiki_root=storage_dir,
+        repo_pages_dir=repo_pages_dir,
+        commit_count=len(commits),
+        since_short=(since_sha[:8] if since_sha else "?"),
+        head_short=(head[:8] if head else "?"),
+        commit_log=_format_commit_log(commits),
+        changed_files=_format_changed_files(changed_files),
+        module_updates_block=module_block,
+        max_cross_module=max_cross,
+    )
+
+    raw = await call_llm(
+        provider=job.provider, model=params.get("model"),
+        prompt=prompt, cwd=repo_path, effort="medium",
+    )
+    parsed = _parse_llm_json(raw)
+    to_update = parsed.get("to_update") or []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for entry in to_update:
+        pid = entry.get("page_id")
+        if not isinstance(pid, str) or not pid.startswith("__repo__") or pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            priority = max(1, min(5, int(entry.get("priority", 3))))
+        except (TypeError, ValueError):
+            priority = 3
+        out.append({
+            "page_id": pid,
+            "priority": priority,
+            "reason": entry.get("reason", "") or "",
+        })
+    out.sort(key=lambda e: (e["priority"], e["page_id"]))
+    logger.info(
+        f"[{job.job_id}] cross-module selector: {len(out)} pages selected "
+        f"(summary: {parsed.get('summary', '')!r})"
+    )
+    return out[:max_cross]
 
 
 # ---------------------------------------------------------------------------
@@ -342,19 +432,28 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
     if not is_git_repo(repo_path):
         raise RuntimeError(f"STALE_UPDATE requires a git repo at {repo_path!r}")
 
+    # Best-effort pull — non-fatal; all failure modes return False.
+    pulled = _git_pull(repo_path)
+    if not pulled:
+        logger.debug(f"[{job.job_id}] git pull skipped or failed — continuing with local HEAD")
+
     storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language)
 
     # Resume context: progress baseline.
     resume = _read_resume(job)
     pages_completed: list[str] = list(resume.get("pages_completed") or [])
+    cross_completed: list[str] = list(resume.get("cross_completed") or [])
     selected_cached: list[dict] | None = resume.get("selected") or None
+    cross_selected_cached: list[dict] | None = resume.get("cross_selected") or None
 
     # Initial seed of resume_context so transition(RATE_LIMITED) has
     # something to read. Real progress overwrites this on each step.
     await store.update_resume_context(job.job_id, {
         "phase": "starting",
         "pages_completed": pages_completed,
+        "cross_completed": cross_completed,
         "selected": selected_cached,
+        "cross_selected": cross_selected_cached,
     })
 
     # Determine baseline → HEAD.
@@ -410,6 +509,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             job=job, repo_path=repo_path, storage_dir=storage_dir,
             candidate_pages=candidate_pages, commits=commits,
             changed_files=changed, since_sha=since_sha, head=head,
+            max_pages=max_pages,
         )
         # Cap to max_pages (highest priority first).
         selected = selected[:max_pages]
@@ -417,6 +517,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             "phase": "updating",
             "selected": selected,
             "pages_completed": pages_completed,
+            "cross_completed": cross_completed,
             "since": since_sha,
             "head": head,
         })
@@ -479,17 +580,95 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             "phase": "updating",
             "selected": selected,
             "pages_completed": pages_completed,
+            "cross_completed": cross_completed,
+            "since": since_sha,
+            "head": head,
+        })
+
+    # ----- Phase C: Cross-module update pass -----
+    max_cross = int(params.get("max_cross_module_pages", DEFAULT_MAX_CROSS_MODULE_PAGES))
+    if cross_selected_cached is None:
+        await store.update_progress(job.job_id, JobProgress(
+            steps_total=5, steps_done=3,
+            current_step="selecting cross-module pages",
+            pages_total=total, pages_completed=len(pages_completed),
+            pages_done=list(pages_completed),
+        ))
+        cross_selected = await _select_cross_module_pages(
+            job=job, repo_path=repo_path, storage_dir=storage_dir,
+            commits=commits, changed_files=changed,
+            module_updates=list(pages_completed),
+            since_sha=since_sha, head=head, max_cross=max_cross,
+        )
+        await store.update_resume_context(job.job_id, {
+            "phase": "cross_module",
+            "selected": selected,
+            "pages_completed": pages_completed,
+            "cross_selected": cross_selected,
+            "cross_completed": cross_completed,
+            "since": since_sha,
+            "head": head,
+        })
+    else:
+        cross_selected = list(cross_selected_cached)
+        logger.info(
+            f"[{job.job_id}] resumed cross-module with cached selector ({len(cross_selected)} pages)"
+        )
+
+    cross_total = len(cross_selected)
+    for idx, entry in enumerate(cross_selected, start=1):
+        page_id = entry["page_id"]
+        if page_id in cross_completed:
+            continue
+
+        existing_md = wiki_storage.read_page(owner, repo, repo_type, language, page_id)
+        if not existing_md:
+            logger.warning(f"[{job.job_id}] cross-module page {page_id} missing; skipping")
+            cross_completed.append(page_id)
+            continue
+
+        page_path = wiki_storage._resolve_multi_page_path(storage_dir, page_id)
+        page_sources = page_sources_index.get(page_id, [])
+        page_diff = diff_for_files(
+            repo_path, since=since_sha, files=page_sources,
+            max_chars=DIFF_MAX_CHARS_PER_PAGE,
+        )
+
+        await store.update_progress(job.job_id, JobProgress(
+            steps_total=5, steps_done=4,
+            current_step=f"updating cross-module {page_id} ({idx}/{cross_total})",
+            pages_total=total + cross_total,
+            pages_completed=len(pages_completed) + len(cross_completed),
+            pages_done=list(pages_completed) + cross_completed,
+        ))
+
+        new_md = await _update_page_in_place(
+            job=job, page_id=page_id, page_path=str(page_path),
+            existing_md=existing_md, page_sources=page_sources,
+            page_diff=page_diff, commits=commits, repo_path=repo_path,
+            wiki_root=storage_dir, since_sha=since_sha, head=head,
+        )
+        wiki_storage.save_page(owner, repo, repo_type, language, page_id, new_md)
+        cross_completed.append(page_id)
+        await store.update_resume_context(job.job_id, {
+            "phase": "cross_module",
+            "selected": selected,
+            "pages_completed": pages_completed,
+            "cross_selected": cross_selected,
+            "cross_completed": cross_completed,
             "since": since_sha,
             "head": head,
         })
 
     # ----- Done. Record new baseline. -----
+    all_completed = len(pages_completed) + len(cross_completed)
     _record_stale_run(repo_type, owner, repo, language, head)
     await store.update_progress(job.job_id, JobProgress(
-        steps_total=4, steps_done=4,
-        current_step=f"updated {len(pages_completed)} pages",
-        pages_total=total, pages_completed=len(pages_completed),
-        pages_done=list(pages_completed),
+        steps_total=5, steps_done=5,
+        current_step=f"updated {all_completed} pages",
+        pages_total=total + cross_total,
+        pages_completed=all_completed,
+        pages_done=list(pages_completed) + cross_completed,
     ))
     logger.info(json.dumps({
         "event": "stale_update_complete",
@@ -501,6 +680,8 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         "candidates": len(candidate_pages),
         "selected": len(selected),
         "completed": len(pages_completed),
+        "cross_selected": cross_total,
+        "cross_completed": len(cross_completed),
     }))
 
 

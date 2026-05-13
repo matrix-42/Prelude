@@ -14,7 +14,7 @@ export interface FullRegenModalProps {
 
 
 /**
- * Confirmation modal for the "Force rebuild" button.
+ * Confirmation modal for the "Force full rebuild" button.
  * Triggers GENERATE_WIKI with force_rebuild=true — purges all wiki
  * artifacts and regenerates from scratch. The user must opt in.
  */

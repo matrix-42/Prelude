@@ -121,23 +121,25 @@ class JobProgress:
     pages_total: int = 0
     pages_completed: int = 0
     pages_done: list[str] = field(default_factory=list)
+    summary: str | None = None
 
     @property
     def pct(self) -> float:
         return self.steps_done / self.steps_total if self.steps_total else 0.0
 
     def to_json(self) -> str:
-        return json.dumps(
-            {
-                "steps_total": self.steps_total,
-                "steps_done": self.steps_done,
-                "current_step": self.current_step,
-                "step_log": [vars(s) for s in self.step_log],
-                "pages_total": self.pages_total,
-                "pages_completed": self.pages_completed,
-                "pages_done": self.pages_done,
-            }
-        )
+        d = {
+            "steps_total": self.steps_total,
+            "steps_done": self.steps_done,
+            "current_step": self.current_step,
+            "step_log": [vars(s) for s in self.step_log],
+            "pages_total": self.pages_total,
+            "pages_completed": self.pages_completed,
+            "pages_done": self.pages_done,
+        }
+        if self.summary is not None:
+            d["summary"] = self.summary
+        return json.dumps(d)
 
     @classmethod
     def from_json(cls, raw: str | None) -> "JobProgress":
@@ -152,6 +154,7 @@ class JobProgress:
             pages_total=d.get("pages_total", 0),
             pages_completed=d.get("pages_completed", 0),
             pages_done=list(d.get("pages_done", [])),
+            summary=d.get("summary"),
         )
 
 

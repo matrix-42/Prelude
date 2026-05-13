@@ -76,6 +76,23 @@ def is_git_repo(repo_path: str) -> bool:
     return out == "true"
 
 
+def pull(repo_path: str) -> bool:
+    """Attempt `git pull --ff-only` in repo_path. Returns True on success.
+
+    Best-effort: no remote, dirty tree, diverged branch, or network failure
+    all return False without raising.
+    """
+    import subprocess
+    try:
+        result = subprocess.run(
+            ["git", "pull", "--ff-only"],
+            cwd=repo_path, capture_output=True, text=True, timeout=30,
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
 def changed_files_since(
     repo_path: str, since: str, *, include_added: bool = True,
 ) -> list[str]:

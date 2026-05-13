@@ -20,15 +20,33 @@ Files changed (relative to repo root):
 
 # Mechanically computed candidate pages
 
-These wiki pages reference at least one file that changed. Use this as a starting point — you can confirm, drop, or add pages.
+These wiki pages reference at least one file that changed. Use this as a starting point — candidates are a hint, not a constraint.
 
 {candidate_block}
 
 # Your task
 
-Decide which pages need refreshing based on whether the actual code changes are *semantically meaningful* for what each page documents. A formatting-only change to `auth.py` does not require updating the auth page. A new endpoint added to a controller probably DOES require updating the API page.
+**Step 1 — Explore freely.**
+You have `Read`, `Grep`, and `Glob` tools. The wiki pages live at `{wiki_root}`.
+Read any page you want. Grep for symbols, function names, or concepts that appear
+in the changed files. Traverse the index at `{wiki_root}/modules/*/pages/` to see
+what each page covers.
 
-You may add pages NOT in the candidate list if your investigation reveals cross-cutting impact (e.g., a new module needs a mention in the architecture overview).
+**Step 2 — Decide what needs updating.**
+The mechanically computed candidate list above is a starting point — pages whose
+source files changed. It is not a constraint. You may:
+- Confirm a candidate (add it to `to_update`)
+- Drop a candidate (the diff is cosmetic; add it to `skipped_candidates`)
+- Add a page that is NOT a candidate if your investigation shows it is affected
+  (e.g., an architecture overview page that now mentions a module you changed)
+
+Do NOT update pages for purely cosmetic diffs (formatting, comment rewords, renames
+that don't change documented behaviour). The reader should only notice a page changed
+if the change is meaningful.
+
+**Step 3 — Output JSON.**
+Priority 1 = most urgent (the change is large or central). Priority 5 = nice-to-have.
+The orchestrator caps the run at the top {max_pages} pages by priority.
 
 Output a single JSON object, no surrounding prose, no code fences:
 
@@ -45,8 +63,6 @@ Output a single JSON object, no surrounding prose, no code fences:
   "summary": "<one human-readable sentence summarizing the update intent>"
 }}
 ```
-
-Priority 1 = most urgent (the change is large or central). Priority 5 = nice-to-have. The orchestrator will cap the run at the top N pages by priority.
 
 Page IDs follow the wiki's existing convention — read the manifest at `{manifest_path}` if you need to verify exact IDs. For multi-module wikis, IDs are namespaced as `<module>__<page>` or `__repo__<page>` for top-level synthesis pages.
 
