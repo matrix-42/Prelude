@@ -245,9 +245,9 @@ export default function Home() {
       return;
     }
 
-    // If valid, open the configuration modal
+    // Navigate directly — GenerationModal on the repo page handles all settings.
     setError(null);
-    setIsConfigModalOpen(true);
+    handleGenerateWiki();
   };
 
   const validateAuthCode = async () => {

@@ -12,6 +12,7 @@ out from under WikiJob in a later slice). Instead we:
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 
 import pytest
@@ -26,7 +27,11 @@ from api.job_model import (
 from api.job_store import JobStore
 from api.jobs import JOB_HANDLERS
 import api.jobs.generate_wiki as gw_mod
-from api.jobs.generate_wiki import _wiki_job_to_progress, handle_generate_wiki
+from api.jobs.generate_wiki import (
+    _purge_repo_artifacts,
+    _wiki_job_to_progress,
+    handle_generate_wiki,
+)
 
 
 pytestmark = pytest.mark.api
@@ -200,3 +205,100 @@ async def test_handle_propagates_rate_limit_from_pipeline(store, monkeypatch):
     fresh = await store.get_job(job.job_id)
     with pytest.raises(RateLimitError):
         await handle_generate_wiki(fresh, store)
+
+
+# ---------------------------------------------------------------------------
+# _purge_repo_artifacts
+# ---------------------------------------------------------------------------
+
+def test_purge_repo_artifacts_deletes_and_recreates(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRELUDE_ROOT", str(tmp_path))
+    import api.wiki_storage as ws
+    monkeypatch.setattr(ws, "_PRELUDE_ROOT", None, raising=False)
+
+    storage_dir = ws.get_storage_dir("alice", "myrepo", "local", "en")
+    os.makedirs(storage_dir)
+    sentinel = os.path.join(storage_dir, "page.md")
+    open(sentinel, "w").close()
+    assert os.path.isfile(sentinel)
+
+    _purge_repo_artifacts("local", "alice", "myrepo", "en")
+
+    assert os.path.isdir(storage_dir), "dir should be recreated"
+    assert not os.path.isfile(sentinel), "old files should be gone"
+
+
+def test_purge_repo_artifacts_idempotent_when_missing(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRELUDE_ROOT", str(tmp_path))
+    import api.wiki_storage as ws
+    monkeypatch.setattr(ws, "_PRELUDE_ROOT", None, raising=False)
+
+    # Directory does not exist — should not raise
+    _purge_repo_artifacts("local", "alice", "norepo", "en")
+
+    storage_dir = ws.get_storage_dir("alice", "norepo", "local", "en")
+    assert os.path.isdir(storage_dir), "dir should be created even if it was missing"
+
+
+# ---------------------------------------------------------------------------
+# force_rebuild param
+# ---------------------------------------------------------------------------
+
+async def test_force_rebuild_calls_purge_before_pipeline(store, monkeypatch, tmp_path):
+    """force_rebuild=True must purge artifacts before the pipeline runs."""
+    monkeypatch.setenv("PRELUDE_ROOT", str(tmp_path))
+    import api.wiki_storage as ws
+    monkeypatch.setattr(ws, "_PRELUDE_ROOT", None, raising=False)
+
+    params = {**PARAMS, "force_rebuild": True}
+    job = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=params,
+    )
+    await store.transition(job.job_id, JobStatus.RUNNING)
+
+    purge_calls: list[tuple] = []
+
+    def fake_purge(repo_type, owner, repo, language):
+        purge_calls.append((repo_type, owner, repo, language))
+
+    monkeypatch.setattr(gw_mod, "_purge_repo_artifacts", fake_purge)
+
+    from api import wiki_generator as wg
+
+    async def fake_pipeline(legacy_id, request):
+        wg._jobs[legacy_id].status = wg.JobStatus.COMPLETED
+
+    monkeypatch.setattr(wg, "run_wiki_generation", fake_pipeline)
+
+    fresh = await store.get_job(job.job_id)
+    await handle_generate_wiki(fresh, store)
+
+    assert len(purge_calls) == 1
+    assert purge_calls[0] == ("local", "alice", "myrepo", "en")
+
+
+async def test_no_force_rebuild_skips_purge(store, monkeypatch):
+    """Without force_rebuild, purge must not be called."""
+    job = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS,
+    )
+    await store.transition(job.job_id, JobStatus.RUNNING)
+
+    purge_calls: list = []
+    monkeypatch.setattr(gw_mod, "_purge_repo_artifacts", lambda *a: purge_calls.append(a))
+
+    from api import wiki_generator as wg
+
+    async def fake_pipeline(legacy_id, request):
+        wg._jobs[legacy_id].status = wg.JobStatus.COMPLETED
+
+    monkeypatch.setattr(wg, "run_wiki_generation", fake_pipeline)
+
+    fresh = await store.get_job(job.job_id)
+    await handle_generate_wiki(fresh, store)
+
+    assert purge_calls == []

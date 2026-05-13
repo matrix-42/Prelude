@@ -454,9 +454,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             max_chars=DIFF_MAX_CHARS_PER_PAGE,
         )
 
-        page_path = wiki_storage._resolve_multi_page_path(storage_dir, page_id) \
-            if wiki_storage.is_multi_module_storage(storage_dir) \
-            else wiki_storage.get_page_path(owner, repo, repo_type, language, page_id)
+        page_path = wiki_storage._resolve_multi_page_path(storage_dir, page_id)
 
         await store.update_progress(job.job_id, JobProgress(
             steps_total=4, steps_done=2,

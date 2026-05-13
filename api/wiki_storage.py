@@ -54,9 +54,20 @@ def clear_storage_dir_override(key: str) -> None:
     _STORAGE_DIR_OVERRIDES.pop(key, None)
 
 
+def make_wiki_key(repo_type: str, owner: str, repo: str, language: str) -> str:
+    """Single canonical encoder for the {type}__{owner}__{repo}__{language} key."""
+    return f"{repo_type}__{owner}__{repo}__{language}"
+
+
+def make_module_key(parent_repo_type: str, owner: str, parent_repo: str,
+                    module_name: str, language: str) -> str:
+    """Key for a module sub-wiki. Modules are always generated as local repos."""
+    return make_wiki_key("local", owner, f"{parent_repo}_{module_name}", language)
+
+
 def get_storage_dir(owner: str, repo: str, repo_type: str, language: str) -> str:
     """Return the directory path for a wiki's storage."""
-    key = f"{repo_type}__{owner}__{repo}__{language}"
+    key = make_wiki_key(repo_type, owner, repo, language)
     override = _STORAGE_DIR_OVERRIDES.get(key)
     if override is not None:
         return override
@@ -94,35 +105,12 @@ def ensure_storage_dir(owner: str, repo: str, repo_type: str, language: str) -> 
 # ---------------------------------------------------------------------------
 
 def is_multi_module_storage(storage_dir: str) -> bool:
-    """Detect wiki type from generation.yaml content, not file presence.
-
-    Backward-compat rules (priority order):
-      1. generation.yaml present + type == "multi_module" → True
-      2. generation.yaml present + type == "single_module" → False
-      3. generation.yaml present + no type field → True  (legacy multi-module wiki)
-      4. no generation.yaml → False  (legacy single-module wiki)
-    """
-    gen_path = os.path.join(storage_dir, "generation.yaml")
-    if not os.path.isfile(gen_path):
-        return False
-    try:
-        import yaml as _yaml
-        with open(gen_path, encoding="utf-8") as f:
-            gen = _yaml.safe_load(f) or {}
-        t = gen.get("type")
-        if t == "single_module":
-            return False
-        return True  # "multi_module" or absent (legacy)
-    except Exception:
-        return True  # treat unreadable generation.yaml as multi-module (safe default)
+    """All wikis use the multi-module storage layout."""
+    return True
 
 
 def load_wiki_state(storage_dir: str) -> dict:
-    """Return stale_update_state dict for any wiki type.
-
-    Reads from generation.yaml if present; falls back to manifest.json
-    for legacy single-module wikis. Returns {} if no state recorded.
-    """
+    """Return stale_update_state dict from generation.yaml. Returns {} if absent."""
     gen_path = os.path.join(storage_dir, "generation.yaml")
     if os.path.isfile(gen_path):
         try:
@@ -132,56 +120,67 @@ def load_wiki_state(storage_dir: str) -> dict:
             return gen.get("stale_update_state") or {}
         except Exception as e:
             logger.warning(f"load_wiki_state: failed to read generation.yaml: {e}")
-            return {}
-    manifest_path = os.path.join(storage_dir, "manifest.json")
-    if os.path.isfile(manifest_path):
-        try:
-            with open(manifest_path, encoding="utf-8") as f:
-                m = json.load(f)
-            return m.get("stale_update_state") or {}
-        except Exception as e:
-            logger.warning(f"load_wiki_state: failed to read manifest.json: {e}")
     return {}
 
 
-def save_wiki_state(storage_dir: str, state: dict) -> None:
-    """Write stale_update_state into generation.yaml (both wiki types).
+def update_generation_yaml_safe(
+    storage_dir: str,
+    updates: dict,
+    defaults: Optional[dict] = None,
+) -> None:
+    """Locked, atomic merge-write of fields into generation.yaml.
 
-    Creates generation.yaml with type=single_module for old single-module
-    wikis that don't have one yet (lazy migration). Uses atomic write.
+    Acquires an exclusive flock on a per-directory lock file, then does
+    read-modify-write using a uniquely-named temp file + os.replace().
+    Safe across threads (same process) and processes (flock).
+
+    updates:  always overwrite the named keys with the given values.
+    defaults: only set these keys when they are absent in the current file
+              (setdefault semantics — does not overwrite existing real data).
     """
+    import fcntl
+    import tempfile
     import yaml as _yaml
+
+    os.makedirs(storage_dir, exist_ok=True)
     gen_path = os.path.join(storage_dir, "generation.yaml")
-    if os.path.isfile(gen_path):
+    lock_path = os.path.join(storage_dir, "generation.yaml.lock")
+
+    with open(lock_path, "a") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
         try:
-            with open(gen_path, encoding="utf-8") as f:
-                gen = _yaml.safe_load(f) or {}
-        except Exception as e:
-            logger.error(f"save_wiki_state: failed to read generation.yaml: {e}")
-            return
-    else:
-        git = {}
-        manifest_path = os.path.join(storage_dir, "manifest.json")
-        if os.path.isfile(manifest_path):
+            gen: dict = {}
+            if os.path.isfile(gen_path):
+                try:
+                    with open(gen_path, encoding="utf-8") as f:
+                        gen = _yaml.safe_load(f) or {}
+                except Exception as exc:
+                    logger.warning(f"update_generation_yaml_safe: bad read {gen_path}: {exc}")
+            if defaults:
+                for k, v in defaults.items():
+                    gen.setdefault(k, v)
+            gen.update(updates)
+            fd, tmp_path = tempfile.mkstemp(dir=storage_dir, suffix=".yaml.tmp")
             try:
-                with open(manifest_path, encoding="utf-8") as f:
-                    m = json.load(f)
-                git = m.get("git") or {}
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    _yaml.safe_dump(gen, f, sort_keys=False, default_flow_style=False)
+                os.replace(tmp_path, gen_path)
             except Exception:
-                pass
-        gen = {"type": "single_module", "git": git}
-    gen["stale_update_state"] = state
-    tmp_path = gen_path + ".tmp"
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+                raise
+        finally:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+
+def save_wiki_state(storage_dir: str, state: dict) -> None:
+    """Write stale_update_state into generation.yaml. Uses atomic write."""
     try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            _yaml.safe_dump(gen, f, sort_keys=False, default_flow_style=False)
-        os.replace(tmp_path, gen_path)
+        update_generation_yaml_safe(storage_dir, {"stale_update_state": state})
     except Exception as e:
         logger.error(f"save_wiki_state: failed to write generation.yaml: {e}")
-        try:
-            os.unlink(tmp_path)
-        except Exception:
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -274,6 +273,7 @@ def save_manifest(
     model: Optional[str] = None,
     git: Optional[Dict[str, Any]] = None,
     guidance_used: Optional[str] = None,
+    file_filters: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Write the manifest.json with structure metadata only (no page content)."""
     ensure_storage_dir(owner, repo, repo_type, language)
@@ -295,10 +295,75 @@ def save_manifest(
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z",
         "git": git,
         "guidance_used": guidance_used,
+        "file_filters": file_filters,
     }
     with open(manifest_path, 'w', encoding='utf-8') as f:
         json.dump(manifest, f, indent=2)
     logger.debug(f"Saved manifest: {manifest_path}")
+
+
+def patch_manifest_file_filters(
+    owner: str, repo: str, repo_type: str, language: str,
+    file_filters: Dict[str, Any],
+) -> None:
+    """Merge file_filters into an existing manifest.json without overwriting other fields.
+
+    Used for multi-module wikis where the parent manifest is written by the
+    orchestrator (via generation.yaml) but does not carry file_filters.
+    """
+    manifest_path = get_manifest_path(owner, repo, repo_type, language)
+    manifest: Dict[str, Any] = {}
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, encoding="utf-8") as _f:
+                manifest = json.load(_f)
+        except Exception:
+            pass
+    manifest["file_filters"] = file_filters
+    ensure_storage_dir(owner, repo, repo_type, language)
+    with open(manifest_path, "w", encoding="utf-8") as _f:
+        json.dump(manifest, _f, indent=2)
+    logger.debug(f"Patched file_filters into manifest: {manifest_path}")
+
+
+def save_file_filters(
+    owner: str, repo: str, repo_type: str, language: str,
+    file_filters: Dict[str, Any],
+) -> None:
+    """Persist file_filters to generation.yaml immediately (pre-completion).
+
+    Written as soon as the user clicks Generate so the values survive a page
+    refresh during a long-running job.  generation.yaml is the single
+    authoritative store for generation config; manifest.json is output
+    metadata and is only updated at job completion.
+
+    Creates the wiki directory and a minimal generation.yaml if neither exists.
+    """
+    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    update_generation_yaml_safe(storage_dir, {"file_filters": file_filters})
+    logger.debug(f"Saved file_filters to {os.path.join(storage_dir, 'generation.yaml')}")
+
+
+def load_file_filters(
+    owner: str, repo: str, repo_type: str, language: str,
+) -> Optional[Dict[str, Any]]:
+    """Read file_filters from generation.yaml."""
+    try:
+        import yaml as _yaml
+    except ImportError:
+        return None
+
+    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+    if os.path.isfile(gen_path):
+        try:
+            with open(gen_path, encoding="utf-8") as _f:
+                gen = _yaml.safe_load(_f) or {}
+            return gen.get("file_filters")
+        except Exception:
+            pass
+
+    return None
 
 
 def save_page(
@@ -314,63 +379,73 @@ def save_page(
 
 
 def read_manifest(owner: str, repo: str, repo_type: str, language: str) -> Optional[Dict[str, Any]]:
-    """Return a manifest suitable for /api/wiki/lookup/list.
+    """Return a manifest suitable for /api/wiki/lookup/list and wiki_status.
 
-    For single-module repos returns manifest.json verbatim.
-    For multi-module repos synthesises a manifest that enumerates every
-    page ID (including module index pages) so sync.sh can pull them all.
-    Page IDs follow the namespace convention:
+    Synthesises a manifest enumerating every page ID (including module index
+    pages) so sync.sh can pull them all. Page IDs follow the convention:
       __repo__<stem>  →  repo-level pages/  directory
       <module>__<stem>  →  modules/<module>/pages/  directory
+
+    For each module, prefers the authoritative page list from the module's
+    manifest.json (which carries filePaths, importance, relatedPages metadata).
+    Falls back to a file-scan when no manifest.json exists yet.
     """
     storage_dir = get_storage_dir(owner, repo, repo_type, language)
-    if is_multi_module_storage(storage_dir):
-        # Multi-module: build a synthetic manifest
-        gen_path = os.path.join(storage_dir, "generation.yaml")
-        try:
-            import yaml as _yaml
-            with open(gen_path, encoding="utf-8") as f:
-                gen = _yaml.safe_load(f) or {}
-        except Exception as e:
-            logger.error(f"Failed to read generation.yaml: {e}")
-            return None
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+    try:
+        import yaml as _yaml
+        with open(gen_path, encoding="utf-8") as f:
+            gen = _yaml.safe_load(f) or {}
+    except Exception as e:
+        logger.error(f"Failed to read generation.yaml: {e}")
+        return None
 
-        pages = []
-        # Repo-level pages
-        repo_pages_dir = os.path.join(storage_dir, "pages")
-        if os.path.isdir(repo_pages_dir):
-            for fn in sorted(os.listdir(repo_pages_dir)):
-                if fn.endswith(".md"):
-                    stem = fn[:-3]
-                    pages.append({"id": f"__repo__{stem}", "title": stem.replace("-", " ").title()})
+    pages = []
+    # Repo-level pages (cross-module; absent for single synthetic-root wikis)
+    repo_pages_dir = os.path.join(storage_dir, "pages")
+    if os.path.isdir(repo_pages_dir):
+        for fn in sorted(os.listdir(repo_pages_dir)):
+            if fn.endswith(".md"):
+                stem = fn[:-3]
+                pages.append({"id": f"__repo__{stem}", "title": stem.replace("-", " ").title()})
 
-        # Module pages
-        modules_dir = os.path.join(storage_dir, "modules")
-        if os.path.isdir(modules_dir):
-            for mod in sorted(os.listdir(modules_dir)):
-                mod_pages_dir = os.path.join(modules_dir, mod, "pages")
-                if not os.path.isdir(mod_pages_dir):
+    # Module pages — read manifest.json for metadata, fall back to file scan
+    modules_dir = os.path.join(storage_dir, "modules")
+    if os.path.isdir(modules_dir):
+        for mod in sorted(os.listdir(modules_dir)):
+            mod_manifest_path = os.path.join(modules_dir, mod, "manifest.json")
+            mod_pages_dir = os.path.join(modules_dir, mod, "pages")
+
+            if os.path.isfile(mod_manifest_path):
+                try:
+                    with open(mod_manifest_path, encoding="utf-8") as _f:
+                        mod_manifest = json.load(_f)
+                    for p in mod_manifest.get("wiki_structure", {}).get("pages", []):
+                        pid = p.get("id")
+                        if not pid:
+                            continue
+                        entry: Dict[str, Any] = {"id": f"{mod}__{pid}"}
+                        entry["title"] = p.get("title", pid.replace("-", " ").title())
+                        for key in ("filePaths", "importance", "relatedPages"):
+                            if key in p:
+                                entry[key] = p[key]
+                        pages.append(entry)
                     continue
+                except Exception as e:
+                    logger.warning(f"read_manifest: failed to read {mod_manifest_path}: {e}")
+
+            # Fallback: scan pages directory
+            if os.path.isdir(mod_pages_dir):
                 for fn in sorted(os.listdir(mod_pages_dir)):
                     if fn.endswith(".md"):
                         stem = fn[:-3]
                         pages.append({"id": f"{mod}__{stem}", "title": f"{mod}/{stem}"})
 
-        repo_name = gen.get("init", {}).get("repo", owner)
-        return {
-            "wiki_structure": {"id": repo_name, "title": repo_name, "pages": pages},
-            "multi_module": True,
-        }
-
-    manifest_path = get_manifest_path(owner, repo, repo_type, language)
-    if not os.path.exists(manifest_path):
-        return None
-    try:
-        with open(manifest_path, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except Exception as e:
-        logger.error(f"Failed to read manifest {manifest_path}: {e}")
-        return None
+    repo_name = gen.get("init", {}).get("repo", owner)
+    return {
+        "wiki_structure": {"id": repo_name, "title": repo_name, "pages": pages},
+        "multi_module": True,
+    }
 
 
 def _resolve_multi_page_path(storage_dir: str, page_id: str) -> Optional[str]:
@@ -392,16 +467,9 @@ def _resolve_multi_page_path(storage_dir: str, page_id: str) -> Optional[str]:
 
 
 def read_page(owner: str, repo: str, repo_type: str, language: str, page_id: str) -> Optional[str]:
-    """Read a single page's markdown content. Returns None if not found.
-
-    Handles both single-module (flat pages/) and multi-module (namespaced IDs).
-    """
+    """Read a single page's markdown content. Returns None if not found."""
     storage_dir = get_storage_dir(owner, repo, repo_type, language)
-
-    if is_multi_module_storage(storage_dir):
-        path = _resolve_multi_page_path(storage_dir, page_id)
-    else:
-        path = get_page_path(owner, repo, repo_type, language, page_id)
+    path = _resolve_multi_page_path(storage_dir, page_id)
 
     if path is None or not os.path.exists(path):
         return None
@@ -430,20 +498,9 @@ def read_page_sources(
 ) -> Dict[str, List[str]]:
     """Map `page_id → [source_file, ...]` for every page recorded on disk.
 
-    The data lives in `manifest.json`'s `wiki_structure.pages[].filePaths`
-    — already populated by the legacy pipeline at the point where the
-    LLM is told which source files inform each page. This function does
-    NOT introduce a separate index file; it reads what's already there.
-
-    - Single-module repo: reads `manifest.json` directly.
-    - Multi-module repo (has `generation.yaml`): walks
-      `modules/<mod>/manifest.json` for each module and namespaces the
-      page id as `<mod>__<page_id>`. Repo-level pages (under
-      `<storage>/pages/`) are namespaced with the `__repo__` prefix to
-      match `_resolve_multi_page_path`'s convention.
-
-    Source paths are returned verbatim from the manifest. By
-    convention they are relative to the repo root.
+    Reads per-module manifest.json files (namespaced as `<mod>__<page_id>`)
+    and the optional repo-level manifest.json (namespaced as `__repo__<page_id>`).
+    Source paths are returned verbatim from the manifest.
     """
     storage_dir = get_storage_dir(owner, repo, repo_type, language)
     out: Dict[str, List[str]] = {}
@@ -455,42 +512,26 @@ def read_page_sources(
                 continue
             out[f"{prefix}{page_id}"] = list(p.get("filePaths") or [])
 
-    if is_multi_module_storage(storage_dir):
-        # Multi-module: per-module manifests, plus the optional
-        # repo-level manifest.
-        modules_dir = os.path.join(storage_dir, "modules")
-        if os.path.isdir(modules_dir):
-            for mod in sorted(os.listdir(modules_dir)):
-                mod_manifest = os.path.join(modules_dir, mod, "manifest.json")
-                if not os.path.isfile(mod_manifest):
-                    continue
-                try:
-                    with open(mod_manifest, "r", encoding="utf-8") as f:
-                        _consume(json.load(f), prefix=f"{mod}__")
-                except Exception as e:
-                    logger.warning(
-                        f"read_page_sources: failed to read {mod_manifest}: {e}"
-                    )
-        repo_manifest_path = get_manifest_path(owner, repo, repo_type, language)
-        if os.path.isfile(repo_manifest_path):
+    modules_dir = os.path.join(storage_dir, "modules")
+    if os.path.isdir(modules_dir):
+        for mod in sorted(os.listdir(modules_dir)):
+            mod_manifest = os.path.join(modules_dir, mod, "manifest.json")
+            if not os.path.isfile(mod_manifest):
+                continue
             try:
-                with open(repo_manifest_path, "r", encoding="utf-8") as f:
-                    _consume(json.load(f), prefix="__repo__")
+                with open(mod_manifest, "r", encoding="utf-8") as f:
+                    _consume(json.load(f), prefix=f"{mod}__")
             except Exception as e:
-                logger.warning(
-                    f"read_page_sources: failed to read {repo_manifest_path}: {e}"
-                )
-        return out
+                logger.warning(f"read_page_sources: failed to read {mod_manifest}: {e}")
 
-    # Single-module: one manifest.
-    manifest_path = get_manifest_path(owner, repo, repo_type, language)
-    if not os.path.isfile(manifest_path):
-        return out
-    try:
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            _consume(json.load(f), prefix="")
-    except Exception as e:
-        logger.warning(f"read_page_sources: failed to read {manifest_path}: {e}")
+    repo_manifest_path = get_manifest_path(owner, repo, repo_type, language)
+    if os.path.isfile(repo_manifest_path):
+        try:
+            with open(repo_manifest_path, "r", encoding="utf-8") as f:
+                _consume(json.load(f), prefix="__repo__")
+        except Exception as e:
+            logger.warning(f"read_page_sources: failed to read {repo_manifest_path}: {e}")
+
     return out
 
 
@@ -646,10 +687,26 @@ def read_full_wiki_multi(owner: str, repo: str, repo_type: str, language: str) -
     if not all_pages:
         return None
 
+    # Single synthetic-root wiki: hoist module sub-sections to root level so
+    # nav matches the old single-module experience (no extra module wrapper).
+    # Small/medium wikis may not emit manifest sections; if flat_roots is empty
+    # we keep the module section as the single root — acceptable for those tiers.
+    if len(root_sections) == 1 and "__repo__" not in root_sections:
+        only_mod_id = root_sections[0]
+        only_mod_sec = next((s for s in sections if s["id"] == only_mod_id), None)
+        flat_roots = (only_mod_sec.get("subsections") or []) if only_mod_sec else []
+        if flat_roots:
+            root_sections = flat_roots
+
+    n_mods = len([r for r in root_sections if r != "__repo__"])
+    description = (
+        f"Multi-module repository — {n_mods} modules" if n_mods > 1 else repo_name
+    )
+
     wiki_structure = {
         "id": repo_name,
         "title": repo_name,
-        "description": f"Multi-module repository — {len(root_sections) - (1 if '__repo__' in root_sections else 0)} modules",
+        "description": description,
         "pages": all_pages,
         "sections": sections,
         "rootSections": root_sections,
@@ -664,49 +721,13 @@ def read_full_wiki_multi(owner: str, repo: str, repo_type: str, language: str) -
         "git": gen.get("git"),
         "guidance_used": None,
         "multi_module": True,
+        "file_filters": load_file_filters(owner, repo, repo_type, language),
     }
 
 
 def read_full_wiki(owner: str, repo: str, repo_type: str, language: str) -> Optional[Dict[str, Any]]:
-    """
-    Assemble the full wiki (manifest + all page content) into the legacy
-    WikiCacheData shape, for backward compat with existing API consumers.
-    """
-    storage_dir = get_storage_dir(owner, repo, repo_type, language)
-    if is_multi_module_storage(storage_dir):
-        return read_full_wiki_multi(owner, repo, repo_type, language)
-
-    manifest = read_manifest(owner, repo, repo_type, language)
-    if not manifest:
-        return None
-
-    structure = manifest["wiki_structure"]
-    generated_pages: Dict[str, Dict[str, Any]] = {}
-
-    for page in structure.get("pages", []):
-        page_id = page["id"]
-        content = read_page(owner, repo, repo_type, language, page_id)
-        if content:
-            # Re-attach content to the structure copy
-            page["content"] = content
-            generated_pages[page_id] = {
-                "id": page_id,
-                "title": page.get("title", ""),
-                "content": content,
-                "filePaths": page.get("filePaths", []),
-                "importance": page.get("importance", "medium"),
-                "relatedPages": page.get("relatedPages", []),
-            }
-
-    return {
-        "wiki_structure": structure,
-        "generated_pages": generated_pages,
-        "repo": manifest.get("repo"),
-        "provider": manifest.get("provider"),
-        "model": manifest.get("model"),
-        "git": manifest.get("git"),
-        "guidance_used": manifest.get("guidance_used"),
-    }
+    """Assemble the full wiki into the WikiCacheData shape."""
+    return read_full_wiki_multi(owner, repo, repo_type, language)
 
 
 def delete_wiki(owner: str, repo: str, repo_type: str, language: str) -> bool:
@@ -832,15 +853,19 @@ def list_all_wikis() -> List[Dict[str, str]]:
         if not (has_manifest or has_generation):
             continue
         # Parse the directory name: {repo_type}__{owner}__{repo}__{language}
-        parts = entry.split("__")
+        parts = entry.split("__", 3)
         if len(parts) >= 4:
+            lang = parts[3]
+            # Skip archive/backup directories (e.g. "en.archive-20260417-032851")
+            if "." in lang:
+                continue
             wikis.append({
                 "key": entry,
                 "repo_type": parts[0],
                 "owner": parts[1],
                 "repo": parts[2],
-                "language": parts[3],
-                "multi_module": is_multi_module_storage(full),
+                "language": lang,
+                "multi_module": True,
             })
     return wikis
 

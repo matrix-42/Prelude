@@ -8,6 +8,8 @@ interface ProcessedProject {
   repo_type: string;
   submittedAt: number;
   language: string;
+  repo_url?: string;
+  local_path?: string;
 }
 
 export function useProcessedProjects() {

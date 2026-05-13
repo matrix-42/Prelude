@@ -17,6 +17,8 @@ interface ProcessedProject {
   title?: string;
   description?: string;
   git?: GitInfo | null;
+  repo_url?: string;
+  local_path?: string;
 }
 
 interface ProcessedProjectsProps {
@@ -209,7 +211,7 @@ export default function ProcessedProjects({
                   <FaTimes className="h-4 w-4" />
                 </button>
                 <Link
-                  href={`/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}`}
+                  href={`/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}${project.repo_url ? `&repo_url=${encodeURIComponent(project.repo_url)}` : ''}${project.local_path ? `&local_path=${encodeURIComponent(project.local_path)}` : ''}`}
                   className="block"
                 >
                   <h3 className="text-lg font-semibold text-[var(--link-color)] hover:underline mb-2 line-clamp-2">
@@ -240,7 +242,7 @@ export default function ProcessedProjects({
                   <FaTimes className="h-4 w-4" />
                 </button>
                 <Link
-                  href={`/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}`}
+                  href={`/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}${project.repo_url ? `&repo_url=${encodeURIComponent(project.repo_url)}` : ''}${project.local_path ? `&local_path=${encodeURIComponent(project.local_path)}` : ''}`}
                   className="flex items-center justify-between"
                 >
                   <div className="flex-1 min-w-0">

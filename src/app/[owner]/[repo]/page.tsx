@@ -2,11 +2,9 @@
 'use client';
 
 import Markdown from '@/components/Markdown';
-import ModelSelectionModal from '@/components/ModelSelectionModal';
 import ThemeToggle from '@/components/theme-toggle';
 import GitBanner from '@/components/GitBanner';
 import WikiTreeView from '@/components/WikiTreeView';
-import GuidanceModal from '@/components/GuidanceModal';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { RepoInfo } from '@/types/repoinfo';
 import getRepoUrl from '@/utils/getRepoUrl';
@@ -14,8 +12,8 @@ import { extractUrlDomain, extractUrlPath } from '@/utils/urlDecoder';
 import Link from 'next/link';
 import { useParams, useSearchParams } from 'next/navigation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FaBitbucket, FaBookOpen, FaComments, FaDownload, FaExclamationTriangle, FaFileExport, FaFolder, FaGithub, FaGitlab, FaHome, FaSync, FaTimes, FaTrashAlt } from 'react-icons/fa';
-import { FullRegenModal } from '@/components/jobs/FullRegenModal';
+import { FaBitbucket, FaBookOpen, FaComments, FaDownload, FaExclamationTriangle, FaFileExport, FaFolder, FaGithub, FaGitlab, FaHome, FaSync, FaTimes } from 'react-icons/fa';
+import { GenerationModal } from '@/components/jobs/GenerationModal';
 import { IdempotencyConflictModal } from '@/components/jobs/IdempotencyConflictModal';
 import { AutoUpdateCard } from '@/components/jobs/AutoUpdateCard';
 // Define the WikiSection and WikiStructure types directly in this file
@@ -95,6 +93,7 @@ const wikiStyles = `
 const getCacheKey = (owner: string, repo: string, repoType: string, language: string): string => {
   return `prelude_cache_${repoType}_${owner}_${repo}_${language}`;
 };
+
 
 // Resolve a relative .md href to a page ID in generatedPages.
 // Handles: ./page-1.md, ./arch.md (same-module), ./modules/webservice/pages/page-1.md (cross-module)
@@ -273,16 +272,13 @@ export default function RepoWikiPage() {
   const [currentToken, setCurrentToken] = useState(token); // Track current effective token
   const [effectiveRepoInfo, setEffectiveRepoInfo] = useState(repoInfo); // Track effective repo info with cached data
   const [embeddingError, setEmbeddingError] = useState(false);
+  const [wikiExistsOnDisk, setWikiExistsOnDisk] = useState(false);
 
-  const [showModelOptions, setShowModelOptions] = useState(false); // Controls whether to show model options
-  const excludedDirs = searchParams.get('excluded_dirs') || '';
-  const excludedFiles = searchParams.get('excluded_files') || '';
-  const [modelExcludedDirs, setModelExcludedDirs] = useState(excludedDirs);
-  const [modelExcludedFiles, setModelExcludedFiles] = useState(excludedFiles);
-  const includedDirs = searchParams.get('included_dirs') || '';
-  const includedFiles = searchParams.get('included_files') || '';
-  const [modelIncludedDirs, setModelIncludedDirs] = useState(includedDirs);
-  const [modelIncludedFiles, setModelIncludedFiles] = useState(includedFiles);
+  // Seed from URL params only; server-side values loaded async in loadData.
+  const [modelExcludedDirs, setModelExcludedDirs] = useState(searchParams.get('excluded_dirs') ?? '');
+  const [modelExcludedFiles, setModelExcludedFiles] = useState(searchParams.get('excluded_files') ?? '');
+  const [modelIncludedDirs, setModelIncludedDirs] = useState(searchParams.get('included_dirs') ?? '');
+  const [modelIncludedFiles, setModelIncludedFiles] = useState(searchParams.get('included_files') ?? '');
 
 
   // Create a flag to ensure the effect only runs once
@@ -315,21 +311,12 @@ export default function RepoWikiPage() {
   });
   const [guidanceFileText, setGuidanceFileText] = useState<string>('');  // last-loaded from server
   const [guidancePath, setGuidancePath] = useState<string>('');
-  const [showGuidance, setShowGuidance] = useState<boolean>(false);
   const [guidanceBusy, setGuidanceBusy] = useState<boolean>(false);
-  const [guidanceSaveOnRun] = useState<boolean>(false);
 
   // Git info captured at context-generation time (branch/commit/dirty/generated_at)
   const [gitInfo, setGitInfo] = useState<import('@/components/GitBanner').GitInfo | null>(null);
   // Guidance frozen in the manifest at generation time (what was actually used)
   const [guidanceUsed, setGuidanceUsed] = useState<string | null>(null);
-  // Regenerate flow (used for spinner on the editor button)
-  const [regenerating, setRegenerating] = useState<boolean>(false);
-  // FULL_REGEN flow — explicit "delete everything and rebuild" path
-  // distinct from the existing Regenerate Context button (which routes
-  // through ModelSelectionModal and the legacy /api/wiki/generate
-  // resume-from-disk path).
-  const [showFullRegenModal, setShowFullRegenModal] = useState(false);
   // Idempotency conflict on POST /api/wiki/generate — populated when the
   // backend returns 409 because an active job for this (repo, params)
   // already exists with different params.
@@ -339,11 +326,72 @@ export default function RepoWikiPage() {
     attempted_params: Record<string, unknown>;
   } | null>(null);
 
+  // Attach the polling loop to an already-known job ID (used both by
+  // startBackendGeneration and by the active-job-check in loadData).
+  const startJobPolling = useCallback((jobId: string) => {
+    setCurrentJobId(jobId);
+    setIsLoading(true);
+    setLoadingMessage('Connecting to generation job...');
+
+    if (pollingRef.current) clearInterval(pollingRef.current);
+    pollingRef.current = setInterval(async () => {
+      try {
+        const statusRes = await fetch(`/api/wiki/status/${jobId}`);
+        if (!statusRes.ok) return;
+        const status = await statusRes.json();
+
+        setLoadingMessage(status.current_step || `Generating: ${status.pages_completed}/${status.pages_total} pages`);
+
+        if (status.wiki_structure && status.wiki_structure.pages) {
+          const structure: WikiStructure = {
+            ...status.wiki_structure,
+            sections: status.wiki_structure.sections || [],
+            rootSections: status.wiki_structure.rootSections || [],
+          };
+          setWikiStructure(structure);
+          if (!currentPageId && structure.pages.length > 0) {
+            setCurrentPageId(structure.pages[0].id);
+          }
+        }
+
+        if (status.completed_pages && Object.keys(status.completed_pages).length > 0) {
+          setGeneratedPages(prev => ({ ...prev, ...status.completed_pages }));
+        }
+
+        if (status.status === 'completed') {
+          if (pollingRef.current) clearInterval(pollingRef.current);
+          setIsLoading(false);
+          setLoadingMessage(undefined);
+        } else if (status.status === 'failed') {
+          if (pollingRef.current) clearInterval(pollingRef.current);
+          setIsLoading(false);
+          setError(status.error || 'Context generation failed');
+          setLoadingMessage(undefined);
+        } else if (status.status === 'cancelled') {
+          if (pollingRef.current) clearInterval(pollingRef.current);
+          setIsLoading(false);
+          setLoadingMessage(undefined);
+        }
+      } catch (pollError) {
+        console.error('Polling error:', pollError);
+      }
+    }, 2000);
+  }, [currentPageId]);
+
   // Backend-driven context generation
-  const startBackendGeneration = useCallback(async () => {
+  const startBackendGeneration = useCallback(async (
+    forceRebuild?: boolean,
+    filterOverrides?: { excludedDirs: string; excludedFiles: string; includedDirs: string; includedFiles: string },
+  ) => {
     setIsLoading(true);
     setError(null);
     setLoadingMessage('Starting context generation...');
+
+    // Use explicit overrides when provided (avoids stale-state race from modal)
+    const effExcludedDirs  = filterOverrides ? filterOverrides.excludedDirs  : modelExcludedDirs;
+    const effExcludedFiles = filterOverrides ? filterOverrides.excludedFiles : modelExcludedFiles;
+    const effIncludedDirs  = filterOverrides ? filterOverrides.includedDirs  : modelIncludedDirs;
+    const effIncludedFiles = filterOverrides ? filterOverrides.includedFiles : modelIncludedFiles;
 
     try {
       const repoUrl = getRepoUrl(effectiveRepoInfo);
@@ -361,15 +409,19 @@ export default function RepoWikiPage() {
         requestBody.repo_url = repoUrl;
       }
       if (currentToken) requestBody.token = currentToken;
-      if (modelExcludedDirs) requestBody.excluded_dirs = modelExcludedDirs;
-      if (modelExcludedFiles) requestBody.excluded_files = modelExcludedFiles;
-      if (modelIncludedDirs) requestBody.included_dirs = modelIncludedDirs;
-      if (modelIncludedFiles) requestBody.included_files = modelIncludedFiles;
+      if (effExcludedDirs)  requestBody.excluded_dirs  = effExcludedDirs;
+      if (effExcludedFiles) requestBody.excluded_files = effExcludedFiles;
+      if (effIncludedDirs)  requestBody.included_dirs  = effIncludedDirs;
+      if (effIncludedFiles) requestBody.included_files = effIncludedFiles;
+      if (forceRebuild) requestBody.force_rebuild = true;
+
+      // Filters are persisted by /api/wiki/generate before the job starts.
+      // No separate fire-and-forget filter POST needed.
+
       // Only send custom_guidance when it differs from the on-disk file.
       // Otherwise leave it out so the backend reads the file itself.
       if (guidanceText.trim() && guidanceText !== guidanceFileText) {
         requestBody.custom_guidance = guidanceText;
-        if (guidanceSaveOnRun) requestBody.custom_guidance_save = true;
       }
 
       const response = await fetch('/api/wiki/generate', {
@@ -401,57 +453,8 @@ export default function RepoWikiPage() {
       }
 
       const { job_id } = await response.json();
-      setCurrentJobId(job_id);
       console.log('Started backend generation job:', job_id);
-
-      // Start polling
-      pollingRef.current = setInterval(async () => {
-        try {
-          const statusRes = await fetch(`/api/wiki/status/${job_id}`);
-          if (!statusRes.ok) return;
-          const status = await statusRes.json();
-
-          // Update loading message
-          setLoadingMessage(status.current_step || `Generating: ${status.pages_completed}/${status.pages_total} pages`);
-
-          // Update wiki structure when available
-          if (status.wiki_structure && status.wiki_structure.pages) {
-            const structure: WikiStructure = {
-              ...status.wiki_structure,
-              sections: status.wiki_structure.sections || [],
-              rootSections: status.wiki_structure.rootSections || [],
-            };
-            setWikiStructure(structure);
-            if (!currentPageId && structure.pages.length > 0) {
-              setCurrentPageId(structure.pages[0].id);
-            }
-          }
-
-          // Update completed pages
-          if (status.completed_pages && Object.keys(status.completed_pages).length > 0) {
-            setGeneratedPages(prev => ({ ...prev, ...status.completed_pages }));
-          }
-
-          // Check terminal states
-          if (status.status === 'completed') {
-            if (pollingRef.current) clearInterval(pollingRef.current);
-            setIsLoading(false);
-            setLoadingMessage(undefined);
-            console.log('Backend generation completed');
-          } else if (status.status === 'failed') {
-            if (pollingRef.current) clearInterval(pollingRef.current);
-            setIsLoading(false);
-            setError(status.error || 'Context generation failed');
-            setLoadingMessage(undefined);
-          } else if (status.status === 'cancelled') {
-            if (pollingRef.current) clearInterval(pollingRef.current);
-            setIsLoading(false);
-            setLoadingMessage(undefined);
-          }
-        } catch (pollError) {
-          console.error('Polling error:', pollError);
-        }
-      }, 2000);
+      startJobPolling(job_id);
 
     } catch (err) {
       console.error('Failed to start backend generation:', err);
@@ -459,8 +462,8 @@ export default function RepoWikiPage() {
       setIsLoading(false);
     }
   }, [effectiveRepoInfo, language, currentToken,
-      modelExcludedDirs, modelExcludedFiles, modelIncludedDirs, modelIncludedFiles, currentPageId,
-      guidanceText, guidanceFileText, guidanceSaveOnRun]);
+      modelExcludedDirs, modelExcludedFiles, modelIncludedDirs, modelIncludedFiles,
+      guidanceText, guidanceFileText, startJobPolling]);
 
   // Cleanup polling on unmount
   useEffect(() => {
@@ -618,99 +621,35 @@ export default function RepoWikiPage() {
 
   // No longer needed as we use the modal directly
 
-  const confirmRefresh = useCallback(async (newToken?: string) => {
-    setShowModelOptions(false);
-    setLoadingMessage(messages.loading?.clearingCache || 'Clearing server cache...');
-    setIsLoading(true); // Show loading indicator immediately
-
-    try {
-      const params = new URLSearchParams({
-        owner: effectiveRepoInfo.owner,
-        repo: effectiveRepoInfo.repo,
-        repo_type: effectiveRepoInfo.type,
-        language: language,
-        provider: 'claude-code-subscription',
-        model: 'sonnet',
-        authorization_code: authCode,
-      });
-
-      // Add file filters configuration
-      if (modelExcludedDirs) {
-        params.append('excluded_dirs', modelExcludedDirs);
-      }
-      if (modelExcludedFiles) {
-        params.append('excluded_files', modelExcludedFiles);
-      }
-
-      if(authRequired && !authCode) {
-        setIsLoading(false);
-        console.error("Authorization code is required");
-        setError('Authorization code is required');
-        return;
-      }
-
-      const response = await fetch(`/api/wiki_cache?${params.toString()}`, {
-        method: 'DELETE',
-        headers: {
-          'Accept': 'application/json',
-        }
-      });
-
-      if (response.ok) {
-        console.log('Server-side context cache cleared successfully.');
-        // Optionally, show a success message for cache clearing if desired
-        // setLoadingMessage('Cache cleared. Refreshing context...');
-      } else {
-        const errorText = await response.text();
-        console.warn(`Failed to clear server-side context cache (status: ${response.status}): ${errorText}. Proceeding with refresh anyway.`);
-        // Optionally, inform the user about the cache clear failure but that refresh will still attempt
-        // setError(\`Cache clear failed: ${errorText}. Trying to refresh...\`);
-        if(response.status == 401) {
-          setIsLoading(false);
-          setLoadingMessage(undefined);
-          setError('Failed to validate the authorization code');
-          console.error('Failed to validate the authorization code')
-          return;
-        }
-      }
-    } catch (err) {
-      console.warn('Error calling DELETE /api/wiki_cache:', err);
-      setIsLoading(false);
-      setEmbeddingError(false); // Reset embedding error state
-      // Optionally, inform the user about the cache clear error
-      // setError(\`Error clearing cache: ${err instanceof Error ? err.message : String(err)}. Trying to refresh...\`);
-      throw err;
-    }
-
-    // Update token if provided
-    if (newToken) {
-      // Update current token state
-      setCurrentToken(newToken);
-      // Update the URL parameters to include the new token
+  const confirmRefresh = useCallback(async (
+    token?: string,
+    filterOverrides?: { excludedDirs: string; excludedFiles: string; includedDirs: string; includedFiles: string },
+  ) => {
+    if (token) {
+      setCurrentToken(token);
       const currentUrl = new URL(window.location.href);
-      currentUrl.searchParams.set('token', newToken);
+      currentUrl.searchParams.set('token', token);
       window.history.replaceState({}, '', currentUrl.toString());
     }
 
-    // Proceed with the rest of the refresh logic
-    console.log('Refreshing context. Server cache will be overwritten upon new generation if not cleared.');
-
-    // Clear the localStorage cache (if any remnants or if it was used before this change)
     const localStorageCacheKey = getCacheKey(effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, language);
     localStorage.removeItem(localStorageCacheKey);
-
-    // Allow the main data loading useEffect to run again
-    effectRan.current = false;
-
-    // Reset all state
     setWikiStructure(undefined);
     setCurrentPageId(undefined);
     setGeneratedPages({});
     setError(null);
     setEmbeddingError(false);
-    setIsLoading(true);
-    setLoadingMessage(messages.loading?.initializing || 'Initializing context generation...');
-  }, [effectiveRepoInfo, language, messages.loading, modelExcludedDirs, modelExcludedFiles, authCode, authRequired]);
+
+    await startBackendGeneration(false, filterOverrides);
+  }, [effectiveRepoInfo, language, startBackendGeneration]);
+
+  // All preconditions required before auto-starting generation.
+  // Add new conditions here — they automatically apply to every call site.
+  const canAutoGenerate = (repoInfo: typeof effectiveRepoInfo, token: string): boolean => {
+    if (repoInfo.type !== 'local' && !token) return false;
+    if (repoInfo.type === 'local' && !repoInfo.localPath) return false;
+    return true;
+  };
 
   // Start context generation when component mounts
   useEffect(() => {
@@ -863,6 +802,14 @@ export default function RepoWikiPage() {
                 cachedStructure.rootSections = rootSections;
               }
 
+              // Restore last-used file filters so the modal pre-populates correctly
+              if (cachedData.file_filters) {
+                setModelExcludedDirs(cachedData.file_filters.excluded_dirs ?? '');
+                setModelExcludedFiles(cachedData.file_filters.excluded_files ?? '');
+                setModelIncludedDirs(cachedData.file_filters.included_dirs ?? '');
+                setModelIncludedFiles(cachedData.file_filters.included_files ?? '');
+              }
+
               setWikiStructure(cachedStructure);
               setGeneratedPages(cachedData.generated_pages);
               setCurrentPageId(cachedStructure.pages.length > 0 ? cachedStructure.pages[0].id : undefined);
@@ -870,6 +817,22 @@ export default function RepoWikiPage() {
               setEmbeddingError(false);
               setLoadingMessage(undefined);
               return; // Exit if cache is successfully loaded
+            } else if (cachedData) {
+              // Wiki directory exists but has no completed pages (incomplete/corrupted generation).
+              // Don't auto-trigger a new job — open the modal so the user can choose to regenerate.
+              console.log('Wiki exists on disk but has no completed pages. Opening regeneration modal.');
+              // Restore filters if present
+              if (cachedData.file_filters) {
+                setModelExcludedDirs(cachedData.file_filters.excluded_dirs ?? '');
+                setModelExcludedFiles(cachedData.file_filters.excluded_files ?? '');
+                setModelIncludedDirs(cachedData.file_filters.included_dirs ?? '');
+                setModelIncludedFiles(cachedData.file_filters.included_files ?? '');
+              }
+              setWikiExistsOnDisk(true);
+              setIsLoading(false);
+              setLoadingMessage(undefined);
+              setIsGenerationModalOpen(true);
+              return;
             } else {
               console.log('No valid context data in server cache or cache is empty.');
             }
@@ -882,8 +845,35 @@ export default function RepoWikiPage() {
           // Proceed to fetch structure if cache loading fails
         }
 
-        // If we reached here, either there was no cache, it was invalid, or an error occurred
-        // Kick off backend-driven context generation
+        // No completed wiki. Before starting a new job, check whether one
+        // is already active (PENDING / RUNNING / RATE_LIMITED). Attach to it
+        // instead of creating a duplicate (avoids spurious 409 conflicts).
+        const repoKey = `${effectiveRepoInfo.type}__${effectiveRepoInfo.owner}__${effectiveRepoInfo.repo}__${language}`;
+        try {
+          const activeRes = await fetch(`/api/jobs?repo_key=${encodeURIComponent(repoKey)}&limit=5`);
+          if (activeRes.ok) {
+            const jobs: Array<{ job_id: string; status: string; job_type: string }> = await activeRes.json();
+            const active = jobs.find(
+              j => j.job_type === 'GENERATE_WIKI' &&
+                   ['PENDING', 'RUNNING', 'RATE_LIMITED'].includes(j.status),
+            );
+            if (active) {
+              console.log('Attaching to active generation job:', active.job_id);
+              startJobPolling(active.job_id);
+              return;
+            }
+          }
+        } catch (e) {
+          console.warn('Active-job check failed, will start new generation', e);
+        }
+
+        if (!canAutoGenerate(effectiveRepoInfo, currentToken)) {
+          setIsLoading(false);
+          setLoadingMessage(undefined);
+          setIsGenerationModalOpen(true);
+          return;
+        }
+
         console.log('Starting backend context generation');
         startBackendGeneration();
       };
@@ -895,7 +885,7 @@ export default function RepoWikiPage() {
     }
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveRepoInfo, effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, language, messages.loading?.fetchingCache, startBackendGeneration]);
+  }, [effectiveRepoInfo, effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, language, messages.loading?.fetchingCache, startBackendGeneration, startJobPolling]);
 
   // Load stored guidance for this repo identity (any repo type).
   useEffect(() => {
@@ -937,44 +927,6 @@ export default function RepoWikiPage() {
     }
   }, [effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, guidanceText]);
 
-  const regenerateWithGuidance = useCallback(async () => {
-    setGuidanceBusy(true);
-    setRegenerating(true);
-    try {
-      const res = await fetch('/api/wiki/guidance/regenerate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          owner: effectiveRepoInfo.owner,
-          repo: effectiveRepoInfo.repo,
-          repo_type: effectiveRepoInfo.type,
-          language,
-          local_path: effectiveRepoInfo.localPath,
-          text: guidanceText,
-          provider: 'claude-code-subscription',
-          model: 'sonnet',
-        }),
-      });
-      if (!res.ok) throw new Error(`regenerate failed: ${res.status}`);
-      const body = await res.json();
-      setCurrentJobId(body.job_id);
-      // The on-disk guidance is now what we just sent
-      setGuidanceFileText(guidanceText);
-      setShowGuidance(false);
-      // Reset view so the viewer shows the in-progress state
-      setCurrentPageId(undefined);
-      setWikiStructure(undefined);
-      setGeneratedPages({});
-      setIsLoading(true);
-      setLoadingMessage('Regenerating context with new guidance…');
-    } catch (e) {
-      console.error(e);
-      alert(`Regenerate failed: ${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      setGuidanceBusy(false);
-      setRegenerating(false);
-    }
-  }, [effectiveRepoInfo, language, guidanceText]);
 
 
   const handlePageSelect = (pageId: string) => {
@@ -983,7 +935,7 @@ export default function RepoWikiPage() {
     }
   };
 
-  const [isModelSelectionModalOpen, setIsModelSelectionModalOpen] = useState(false);
+  const [isGenerationModalOpen, setIsGenerationModalOpen] = useState(false);
 
   return (
     <div className="h-screen paper-texture p-4 md:p-8 flex flex-col">
@@ -1129,37 +1081,20 @@ export default function RepoWikiPage() {
               {gitInfo && <GitBanner git={gitInfo} variant="full" className="mb-3" />}
 
 
-              {/* Refresh Wiki button */}
+              {/* Generate / Regenerate Context button */}
               <div className="mb-3">
                 <button
-                  onClick={() => setIsModelSelectionModalOpen(true)}
+                  data-testid="generation-modal-button"
+                  onClick={() => setIsGenerationModalOpen(true)}
                   disabled={isLoading}
                   className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 disabled:opacity-50 disabled:cursor-not-allowed border border-[var(--border-color)] transition-colors hover:cursor-pointer"
                 >
                   <FaSync className={`mr-2 ${isLoading ? 'animate-spin' : ''}`} />
-                  {messages.repoPage?.refreshWiki || 'Regenerate Context'}
+                  {Object.keys(generatedPages).length > 0
+                    ? (messages.repoPage?.refreshWiki || 'Regenerate Context')
+                    : 'Generate Context'}
                 </button>
               </div>
-
-              {/* Force-rebuild (FULL_REGEN) button. Distinct from the
-                  Regenerate Context button above — that one resumes from
-                  disk and skips already-completed pages. This one purges
-                  every artifact and rebuilds from zero. Hidden when no
-                  wiki has been generated yet. */}
-              {Object.keys(generatedPages).length > 0 && (
-                <div className="mb-3">
-                  <button
-                    onClick={() => setShowFullRegenModal(true)}
-                    disabled={isLoading}
-                    data-testid="force-rebuild-button"
-                    className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50 disabled:cursor-not-allowed border border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 transition-colors hover:cursor-pointer"
-                    title="Delete all generated pages and rebuild from scratch (FULL_REGEN)"
-                  >
-                    <FaTrashAlt className="mr-2" />
-                    Force rebuild
-                  </button>
-                </div>
-              )}
 
               {/* Auto-update card. Shown only after the wiki has been
                   generated (the schedule needs an existing wiki to
@@ -1171,18 +1106,6 @@ export default function RepoWikiPage() {
                   />
                 </div>
               )}
-
-              {/* User Guidance button */}
-              <div className="mb-5">
-                <button
-                  onClick={() => setShowGuidance(true)}
-                  disabled={isLoading || regenerating}
-                  className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 disabled:opacity-50 disabled:cursor-not-allowed border border-[var(--border-color)] transition-colors hover:cursor-pointer"
-                >
-                  <FaBookOpen className="mr-2" />
-                  {messages.repoPage?.userGuidance || 'User Guidance'}
-                </button>
-              </div>
 
 
               {/* Export buttons */}
@@ -1286,39 +1209,29 @@ export default function RepoWikiPage() {
         ) : null}
       </main>
 
-      <GuidanceModal
-        isOpen={showGuidance}
-        onClose={() => setShowGuidance(false)}
-        guidanceText={guidanceText}
-        setGuidanceText={setGuidanceText}
+      <GenerationModal
+        isOpen={isGenerationModalOpen}
+        onClose={() => setIsGenerationModalOpen(false)}
+        isRegen={Object.keys(generatedPages).length > 0 || wikiExistsOnDisk}
+        excludedDirs={modelExcludedDirs}    setExcludedDirs={setModelExcludedDirs}
+        excludedFiles={modelExcludedFiles}  setExcludedFiles={setModelExcludedFiles}
+        includedDirs={modelIncludedDirs}    setIncludedDirs={setModelIncludedDirs}
+        includedFiles={modelIncludedFiles}  setIncludedFiles={setModelIncludedFiles}
+        guidanceText={guidanceText}         setGuidanceText={setGuidanceText}
         guidanceFileText={guidanceFileText}
         guidanceUsed={guidanceUsed}
         guidancePath={guidancePath}
         guidanceBusy={guidanceBusy}
-        regenerating={regenerating}
-        onSave={saveGuidance}
-        onRegenerate={regenerateWithGuidance}
-      />
-
-      <ModelSelectionModal
-        isOpen={isModelSelectionModalOpen}
-        onClose={() => setIsModelSelectionModalOpen(false)}
-        showFileFilters={true}
-        excludedDirs={modelExcludedDirs}
-        setExcludedDirs={setModelExcludedDirs}
-        excludedFiles={modelExcludedFiles}
-        setExcludedFiles={setModelExcludedFiles}
-        includedDirs={modelIncludedDirs}
-        setIncludedDirs={setModelIncludedDirs}
-        includedFiles={modelIncludedFiles}
-        setIncludedFiles={setModelIncludedFiles}
-        onApply={confirmRefresh}
-        showTokenInput={effectiveRepoInfo.type !== 'local' && !currentToken} // Show token input if not local and no current token
+        onSaveGuidance={saveGuidance}
+        showTokenInput={effectiveRepoInfo.type !== 'local' && !currentToken}
         repositoryType={effectiveRepoInfo.type as 'github' | 'gitlab' | 'bitbucket'}
         authRequired={authRequired}
-        authCode={authCode}
-        setAuthCode={setAuthCode}
+        authCode={authCode}                 setAuthCode={setAuthCode}
         isAuthLoading={isAuthLoading}
+        onGenerate={(token, filters) => {
+          setIsGenerationModalOpen(false);
+          confirmRefresh(token, filters);
+        }}
       />
 
       {/* 409 idempotency-conflict modal — opened when POST
@@ -1335,22 +1248,6 @@ export default function RepoWikiPage() {
         }}
       />
 
-      {/* FULL_REGEN destructive-rebuild modal. */}
-      <FullRegenModal
-        open={showFullRegenModal}
-        onClose={() => setShowFullRegenModal(false)}
-        repoKey={`${effectiveRepoInfo.type}__${effectiveRepoInfo.owner}__${effectiveRepoInfo.repo}__${language}`}
-        onTriggered={() => {
-          setShowFullRegenModal(false);
-          // Reset the in-flight view state so the user sees the
-          // rebuild start fresh rather than "stuck" on the old wiki.
-          setCurrentPageId(undefined);
-          setWikiStructure(undefined);
-          setGeneratedPages({});
-          setIsLoading(true);
-          setLoadingMessage('Force rebuild started — old pages deleted; new generation running…');
-        }}
-      />
 
     </div>
   );

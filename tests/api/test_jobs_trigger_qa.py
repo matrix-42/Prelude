@@ -70,7 +70,6 @@ def _install(app, fn):
     from api import jobs as jobs_pkg
     jobs_pkg.JOB_HANDLERS[JobType.GENERATE_WIKI] = fn
     jobs_pkg.JOB_HANDLERS[JobType.STALE_UPDATE] = fn
-    jobs_pkg.JOB_HANDLERS[JobType.FULL_REGEN] = fn
 
 
 async def _wait_captured(captured: dict, timeout=3.0):

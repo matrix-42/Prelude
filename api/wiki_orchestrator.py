@@ -1,14 +1,15 @@
 """
 wiki_orchestrator.py — multi-module wiki generation.
 
-Called from wiki_generator.run_wiki_generation() when discover_modules()
-finds ≥ 2 qualifying sub-directories in the repo.
+Called from wiki_generator.run_wiki_generation() for every repo (outer call).
+Single-repo wikis produce one synthetic root module; for those, repo-level
+cross-module pages (architecture-overview.md, index.md) are skipped.
 
 Storage layout produced:
   ~/.prelude/wikicache/<repo_key>/
     pages/
-      index.md                  ← mechanical atlas (all modules inlined)
-      architecture-overview.md  ← LLM landing page
+      index.md                  ← mechanical atlas (multi-module only)
+      architecture-overview.md  ← LLM landing page (multi-module only)
     modules/
       <name>/
         manifest.json
@@ -176,9 +177,8 @@ async def _generate_module(
 
     module_name = module["name"]
     module_path = str(Path(repo_path) / module["path"])
-    flat_key = (
-        f"{request.repo_type}__{request.owner}__{request.repo}_{module_name}"
-        f"__{request.language}"
+    flat_key = wiki_storage.make_module_key(
+        request.repo_type, request.owner, request.repo, module_name, request.language
     )
     nested = wiki_root / "modules" / module_name
     nested.mkdir(parents=True, exist_ok=True)
@@ -331,20 +331,21 @@ async def run_multi_module_wiki(
         request.owner, request.repo, request.repo_type, request.language
     ))
 
-    # Ensure generation.yaml exists at the wiki root. list_all_wikis()
-    # uses this file as the marker that a directory is a multi-module
-    # wiki — without it, completed wikis don't appear on the home page.
-    gen_path = wiki_root / "generation.yaml"
-    if not gen_path.is_file():
-        wm.write_generation_yaml(
-            gen_path,
-            wm._default_generation_plan(
-                owner=request.owner, repo=request.repo,
-                repo_type=request.repo_type,
-                repo_path=Path(repo_path), language=request.language,
-                branch=(git_info or {}).get("branch") if git_info else None,
-            ),
-        )
+    # Seed generation.yaml with discovery plan defaults if not already present.
+    from api import wiki_storage as _ws
+    _default = wm._default_generation_plan(
+        owner=request.owner, repo=request.repo,
+        repo_type=request.repo_type,
+        repo_path=Path(repo_path), language=request.language,
+        branch=(git_info or {}).get("branch") if git_info else None,
+    )
+    _ws.update_generation_yaml_safe(
+        str(wiki_root),
+        updates={},
+        defaults=_default,
+    )
+
+    is_single_root = len(modules) == 1 and bool(modules[0].get("synthetic_root"))
 
     logger.info(
         f"[{job_id}] Multi-module: {len(to_generate)} modules, "
@@ -378,30 +379,28 @@ async def run_multi_module_wiki(
                 f"[{job_id}] Module {m['display_name']} failed: {r['error']}"
             )
 
-    # Repo-level mechanical index
-    job.current_step = "Writing repo index"
-    _write_repo_index(wiki_root, results, request.repo)
+    # Repo-level cross-module pages — skipped for single synthetic-root wikis
+    if not is_single_root:
+        job.current_step = "Writing repo index"
+        _write_repo_index(wiki_root, results, request.repo)
 
-    # Landing page
-    job.current_step = "Generating landing page"
-    await _generate_landing(request, wiki_root, results)
+        job.current_step = "Generating landing page"
+        await _generate_landing(request, wiki_root, results)
 
-    # Persist git info into generation.yaml so the home page can show it
+    # Persist git info into generation.yaml so the home page can show it.
+    # stale_update_state is owned by the stale-update job; only seed defaults
+    # here if absent (do not clobber real data from a concurrent stale update).
     if git_info:
-        from api import wiki_modules as _wm
-        import yaml as _yaml
-        gen_path = wiki_root / "generation.yaml"
-        if gen_path.is_file():
-            with gen_path.open(encoding="utf-8") as _f:
-                _plan = _yaml.safe_load(_f) or {}
-            _plan["git"] = git_info
-            if "stale_update_state" not in _plan:
-                _plan["stale_update_state"] = {
-                    "last_run_commit": None,
-                    "pending_pages": [],
-                    "last_run_at": None,
-                }
-            _wm.write_generation_yaml(gen_path, _plan)
+        from api import wiki_storage as _ws
+        _ws.update_generation_yaml_safe(
+            str(wiki_root),
+            updates={"git": git_info},
+            defaults={"stale_update_state": {
+                "last_run_commit": None,
+                "pending_pages": [],
+                "last_run_at": None,
+            }},
+        )
 
     # Summary log
     ok = sum(1 for r in results if r["status"] == "completed")

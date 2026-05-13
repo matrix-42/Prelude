@@ -41,7 +41,6 @@ async def lifespan(_app: "FastAPI"):
     from api.job_scheduler import JobScheduler
     import api.jobs.generate_wiki  # noqa: F401  side-effect: register handler
     import api.jobs.stale_update    # noqa: F401  side-effect: register handler
-    import api.jobs.full_regen      # noqa: F401  side-effect: register handler
 
     # Test-only stub override. Loaded ONLY when PRELUDE_TEST_HANDLER is
     # non-empty. Replaces the GENERATE_WIKI handler with a canned stub
@@ -125,6 +124,8 @@ class ProcessedProjectEntry(BaseModel):
     title: Optional[str] = None  # wiki_structure.title from manifest
     description: Optional[str] = None  # wiki_structure.description
     git: Optional[Dict[str, Any]] = None  # Git metadata captured at generation time
+    repo_url: Optional[str] = None   # remote URL for github/gitlab/bitbucket repos
+    local_path: Optional[str] = None  # absolute path for local repos
 
 class RepoInfo(BaseModel):
     owner: str
@@ -169,6 +170,7 @@ class WikiCacheData(BaseModel):
     git: Optional[Dict[str, Any]] = None  # Git metadata captured at generation time
     guidance_used: Optional[str] = None  # Frozen snapshot of guidance used at generation
     multi_module: Optional[bool] = False
+    file_filters: Optional[Dict[str, Optional[str]]] = None  # excluded/included dirs/files from last generation
 
 class WikiCacheRequest(BaseModel):
     """
@@ -505,6 +507,9 @@ async def wiki_generate(request: WikiGenerateRequest):
     exists. Returns 409 with the existing job's id+params if a
     different-params active job exists for the same repo. Otherwise
     creates a new job.
+
+    Also persists file_filters to generation.yaml atomically before the job
+    starts, so the values are durable even if the job fails mid-run.
     """
     # Ensure the handler is registered (side-effect import).
     import api.jobs.generate_wiki  # noqa: F401
@@ -532,6 +537,20 @@ async def wiki_generate(request: WikiGenerateRequest):
                 "existing_params": exc.existing_params,
             },
         )
+
+    # Persist filters only after the job is accepted, so stored filters always
+    # match the job that actually owns this run (not a 409-rejected request).
+    await asyncio.to_thread(
+        wiki_storage.save_file_filters,
+        request.owner, request.repo, request.repo_type, request.language,
+        {
+            "excluded_dirs": request.excluded_dirs or "",
+            "excluded_files": request.excluded_files or "",
+            "included_dirs": request.included_dirs or "",
+            "included_files": request.included_files or "",
+        },
+    )
+
     return {"job_id": job.job_id, "status": job.status.value.lower()}
 
 
@@ -748,7 +767,6 @@ async def trigger_job(job_type: str, body: _TriggerBody):
     # Side-effect-import any handler the trigger may dispatch + the registry.
     import api.jobs.generate_wiki  # noqa: F401
     import api.jobs.stale_update   # noqa: F401
-    import api.jobs.full_regen     # noqa: F401
     from api.jobs import JOB_HANDLERS
 
     try:
@@ -786,9 +804,8 @@ async def trigger_job(job_type: str, body: _TriggerBody):
     # owner/repo/repo_type/language to do anything useful. Those are
     # fully derivable from repo_key — derive them once and inject if
     # the body+schedule didn't supply them, so a UI button that POSTs
-    # only `{repo_key}` (AutoUpdateCard's Run now, FullRegenModal's
-    # confirm) gets a runnable params dict instead of a Pydantic
-    # validation error 5 layers deep in the handler.
+    # only `{repo_key}` (AutoUpdateCard's Run now) gets a runnable
+    # params dict instead of a Pydantic validation error 5 layers deep.
     derived: dict = {}
     try:
         rt, ow, rp, lg = parse_repo_key(body.repo_key)
@@ -1198,17 +1215,18 @@ async def wiki_guidance_regenerate(body: GuidanceRegenerateRequest):
 
 from fastapi.responses import PlainTextResponse
 from api import wiki_storage as _ws
+from api.job_model import parse_repo_key as _parse_repo_key
 
 
 def _parse_wiki_key(key: str) -> tuple:
-    """Parse a wiki key into (repo_type, owner, repo, language)."""
-    parts = key.split("__")
-    if len(parts) != 4:
+    """Parse a wiki key — delegates to the canonical parse_repo_key."""
+    try:
+        return _parse_repo_key(key)
+    except ValueError:
         raise HTTPException(
             status_code=400,
             detail=f"Invalid wiki key. Expected 'repo_type__owner__repo__language', got: {key}",
         )
-    return tuple(parts)
 
 
 @app.get("/api/wiki/lookup/list")
@@ -1302,24 +1320,37 @@ async def read_wiki_cache(owner: str, repo: str, repo_type: str, language: str) 
 
 
 async def save_wiki_cache(data: WikiCacheRequest) -> bool:
-    """Save wiki cache using file-based storage (manifest.json + per-page .md files)."""
+    """Save wiki cache using multi-module storage layout."""
+    import json as _json
     try:
-        wiki_storage.save_manifest(
-            data.repo.owner, data.repo.repo, data.repo.type, data.language,
-            wiki_structure=data.wiki_structure.model_dump(),
-            repo_info=data.repo.model_dump(),
-            provider=data.provider,
-            model=data.model,
+        owner = data.repo.owner
+        repo = data.repo.repo
+        repo_type = data.repo.type
+        lang = data.language
+
+        storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, lang)
+        wiki_storage.update_generation_yaml_safe(
+            storage_dir,
+            updates={"init": {"owner": owner, "repo": repo,
+                               "repo_type": repo_type, "language": lang}},
         )
+
+        # Use repo name as the module name (single synthetic-root convention)
+        mod_dir = os.path.join(storage_dir, "modules", repo)
+        os.makedirs(os.path.join(mod_dir, "pages"), exist_ok=True)
+
+        struct = data.wiki_structure.model_dump()
+        with open(os.path.join(mod_dir, "manifest.json"), "w", encoding="utf-8") as _f:
+            _json.dump({"wiki_structure": struct}, _f)
+
         for page_id, page in data.generated_pages.items():
             content = page.content if hasattr(page, 'content') else page.get('content', '')
             if content:
-                wiki_storage.save_page(
-                    data.repo.owner, data.repo.repo, data.repo.type, data.language,
-                    page_id=page_id,
-                    content=content,
-                )
-        logger.info(f"Saved wiki: {data.repo.owner}/{data.repo.repo} ({len(data.generated_pages)} pages)")
+                page_path = os.path.join(mod_dir, "pages", f"{page_id}.md")
+                with open(page_path, "w", encoding="utf-8") as _f:
+                    _f.write(content)
+
+        logger.info(f"Saved wiki: {owner}/{repo} ({len(data.generated_pages)} pages)")
         return True
     except Exception as e:
         logger.error(f"Failed to save wiki: {e}", exc_info=True)
@@ -1369,6 +1400,43 @@ async def store_wiki_cache(request_data: WikiCacheRequest):
         return {"message": "Wiki cache saved successfully"}
     else:
         raise HTTPException(status_code=500, detail="Failed to save wiki cache")
+
+
+class WikiFiltersRequest(BaseModel):
+    owner: str
+    repo: str
+    repo_type: str
+    language: str
+    excluded_dirs: Optional[str] = None
+    excluded_files: Optional[str] = None
+    included_dirs: Optional[str] = None
+    included_files: Optional[str] = None
+
+
+@app.post("/api/wiki/filters")
+async def save_wiki_filters(request: WikiFiltersRequest):
+    """Persist file filters to generation.yaml immediately on Generate click.
+
+    Called before job creation so filters survive a page refresh during a
+    long-running generation.  generation.yaml is the authoritative store;
+    manifest.json is output metadata updated only at job completion.
+    """
+    try:
+        await asyncio.to_thread(
+            wiki_storage.save_file_filters,
+            request.owner, request.repo, request.repo_type, request.language,
+            {
+                "excluded_dirs": request.excluded_dirs or "",
+                "excluded_files": request.excluded_files or "",
+                "included_dirs": request.included_dirs or "",
+                "included_files": request.included_files or "",
+            },
+        )
+        return {"ok": True}
+    except Exception as e:
+        logger.error(f"save_wiki_filters failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.delete("/api/wiki_cache")
 async def delete_wiki_cache(
@@ -1464,60 +1532,38 @@ async def get_processed_projects():
 
         for wiki in wikis:
             try:
-                if wiki.get("multi_module"):
-                    # Multi-module wiki: use generation.yaml for metadata
-                    import yaml
-                    gen_path = os.path.join(
-                        wiki_storage.get_storage_dir(
-                            wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
-                        ),
-                        "generation.yaml"
-                    )
+                import yaml as _yaml
+                storage_dir = wiki_storage.get_storage_dir(
+                    wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
+                )
+                gen_path = os.path.join(storage_dir, "generation.yaml")
+                gen: dict = {}
+                ts_src = gen_path  # prefer generation.yaml mtime
+                if os.path.isfile(gen_path):
                     stats = await asyncio.to_thread(os.stat, gen_path)
-                    gen = {}
                     with open(gen_path, encoding="utf-8") as f:
-                        gen = yaml.safe_load(f) or {}
-                    init = gen.get("init", {})
-                    repo_name = init.get("repo", wiki["repo"])
-                    repo_name = repo_name[:1].upper() + repo_name[1:] if repo_name else repo_name
-                    project_entries.append(
-                        ProcessedProjectEntry(
-                            id=wiki["key"],
-                            owner=wiki["owner"],
-                            repo=wiki["repo"],
-                            name=f"{wiki['owner']}/{wiki['repo']}",
-                            repo_type=wiki["repo_type"],
-                            submittedAt=int(stats.st_mtime * 1000),
-                            language=wiki["language"],
-                            title=repo_name,
-                            description=f"Multi-module repo — {len(gen.get('record', {}).get('modules', []))} modules",
-                            git=gen.get("git"),
-                        )
-                    )
+                        gen = _yaml.safe_load(f) or {}
                 else:
-                    manifest_path = wiki_storage.get_manifest_path(
-                        wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
+                    # Fallback timestamp: first file found in storage dir
+                    stats = await asyncio.to_thread(os.stat, storage_dir)
+                init = gen.get("init", {})
+                repo_name = init.get("repo", wiki["repo"])
+                repo_name = repo_name[:1].upper() + repo_name[1:] if repo_name else repo_name
+                project_entries.append(
+                    ProcessedProjectEntry(
+                        id=wiki["key"],
+                        owner=wiki["owner"],
+                        repo=wiki["repo"],
+                        name=f"{wiki['owner']}/{wiki['repo']}",
+                        repo_type=wiki["repo_type"],
+                        submittedAt=int(stats.st_mtime * 1000),
+                        language=wiki["language"],
+                        title=repo_name,
+                        description=gen.get("description") or wiki["repo"],
+                        git=gen.get("git"),
+                        local_path=init.get("repo_path"),
                     )
-                    stats = await asyncio.to_thread(os.stat, manifest_path)
-                    manifest = await asyncio.to_thread(
-                        wiki_storage.read_manifest,
-                        wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
-                    ) or {}
-                    ws = manifest.get("wiki_structure") or {}
-                    project_entries.append(
-                        ProcessedProjectEntry(
-                            id=wiki["key"],
-                            owner=wiki["owner"],
-                            repo=wiki["repo"],
-                            name=f"{wiki['owner']}/{wiki['repo']}",
-                            repo_type=wiki["repo_type"],
-                            submittedAt=int(stats.st_mtime * 1000),
-                            language=wiki["language"],
-                            title=ws.get("title"),
-                            description=ws.get("description"),
-                            git=manifest.get("git"),
-                        )
-                    )
+                )
             except Exception as e:
                 logger.error(f"Error reading wiki {wiki['key']}: {e}")
                 continue

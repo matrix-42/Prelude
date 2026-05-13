@@ -29,11 +29,12 @@ export function QuotaBanner() {
       <span className="flex-1">
         {unavailable.length === 1 ? (
           <>
-            <strong>{unavailable[0].provider}</strong> quota resumes{' '}
+            <strong>{unavailable[0].provider}</strong> is rate-limited —{' '}
+            pending jobs will retry{' '}
             {unavailable[0].reset_at
               ? <RateLimitCountdown retryAt={unavailable[0].reset_at} prefix="in " />
               : 'soon'}
-            {' '}— pending jobs will resume automatically.
+            {' '}(actual reset time unknown).
           </>
         ) : (
           <>
@@ -43,11 +44,11 @@ export function QuotaBanner() {
                 {i > 0 ? ', ' : ''}
                 {q.provider}
                 {q.reset_at && (
-                  <> (<RateLimitCountdown retryAt={q.reset_at} prefix="in " />)</>
+                  <> (retry <RateLimitCountdown retryAt={q.reset_at} prefix="in " />)</>
                 )}
               </span>
             ))}
-            . Pending jobs will resume automatically.
+            {' '}— pending jobs will retry automatically.
           </>
         )}
       </span>

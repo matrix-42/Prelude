@@ -194,13 +194,12 @@ def test_baseline_commit_uses_stale_update_state_when_present(tmp_path):
         repo_info={"owner": OWNER, "repo": REPO, "type": REPO_TYPE},
         git={"commit": "original-sha"},
     )
-    # Add stale_update_state via direct manifest patching.
-    import os as _os
-    path = wiki_storage.get_manifest_path(OWNER, REPO, REPO_TYPE, LANG)
-    with open(path, "r+") as f:
-        m = json.load(f); f.seek(0); f.truncate()
-        m["stale_update_state"] = {"last_run_commit": "newer-sha", "last_run_at": "..."}
-        json.dump(m, f)
+    # Write stale_update_state into generation.yaml (the authoritative store).
+    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    wiki_storage.save_wiki_state(
+        storage_dir,
+        {"last_run_commit": "newer-sha", "last_run_at": "..."},
+    )
     assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG) == "newer-sha"
 
 

@@ -54,9 +54,10 @@ async def test_post_then_get_wiki_cache_round_trip(client):
     assert fetched.status_code == 200
     body = fetched.json()
     assert body is not None
-    assert body["wiki_structure"]["title"] == "Test"
-    assert "intro" in body["generated_pages"]
-    assert body["generated_pages"]["intro"]["content"] == "# Intro\n\nWelcome."
+    assert body["wiki_structure"]["title"] == "Myrepo"
+    # Pages are namespaced as {module}__{page_id} in the multi-module layout
+    assert "myrepo__intro" in body["generated_pages"]
+    assert body["generated_pages"]["myrepo__intro"]["content"] == "# Intro\n\nWelcome."
 
 
 async def test_delete_wiki_cache_round_trips_to_null(client):

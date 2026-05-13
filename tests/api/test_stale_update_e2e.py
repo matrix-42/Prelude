@@ -148,7 +148,7 @@ async def test_real_stale_update_flow(repo, store, monkeypatch):
 
     # Sanity: source-file index sees the two pages.
     sources = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG)
-    assert sources == {"auth": ["src/auth.py"], "db": ["src/db.py"]}
+    assert sources == {"__repo__auth": ["src/auth.py"], "__repo__db": ["src/db.py"]}
 
     # ───── Step 3: modify src/auth.py only and commit. ─────
     new_sha = _commit(
