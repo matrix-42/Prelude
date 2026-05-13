@@ -199,6 +199,8 @@ async def _generate_module(
         "page_count": _page_count_hint(module),
         "__legacy_job_id": legacy_id,
     }
+    if request.custom_guidance:
+        params["custom_guidance"] = request.custom_guidance
 
     t0 = time.time()
     status = "completed"
@@ -337,7 +339,7 @@ async def run_multi_module_wiki(
         owner=request.owner, repo=request.repo,
         repo_type=request.repo_type,
         repo_path=Path(repo_path), language=request.language,
-        branch=(git_info or {}).get("branch") if git_info else None,
+        branch=(git_info or {}).get("branch") or getattr(request, "branch", None),
     )
     _ws.update_generation_yaml_safe(
         str(wiki_root),

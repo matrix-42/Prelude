@@ -261,22 +261,12 @@ async def test_real_stale_update_flow(repo, store, monkeypatch):
 
 
 async def test_phase_c_cross_module_page_updated(repo, store, monkeypatch):
-    """End-to-end: a cross-module synthesis page is updated by Phase C when
-    `__repo__*.md` sentinel files exist in pages/.
+    """End-to-end: a cross-module synthesis page is updated by Phase C.
 
-    Storage note — two distinct path conventions in wiki_storage:
-    - `_select_cross_module_pages` detects Phase C candidates by scanning
-      `pages/` for filenames matching `__repo__*.md`.
-    - `read_page("__repo__architecture")` resolves via `_resolve_multi_page_path`
-      to `pages/architecture.md` (strips the `__repo__` prefix).
-    - `save_page("__repo__architecture", new_md)` writes to `pages/repo__architecture.md`
-      (`_safe_filename` strips the leading `__`).
-
-    So the test must provide:
-      pages/__repo__architecture.md  — triggers Phase C detection
-      pages/architecture.md          — content read by `read_page`
-
-    And the post-update assertion checks `pages/repo__architecture.md`.
+    Phase C detection uses the source-file index: if any __repo__ prefixed page
+    IDs appear in the source index (from the repo-level manifest.json),
+    Phase C runs. read_page("__repo__architecture") resolves to pages/architecture.md
+    via _resolve_multi_page_path. The handler writes updated content to the same path.
     """
     # ───── Step 1: repo with one source file ─────
     initial_sha = _commit(
@@ -307,22 +297,21 @@ async def test_phase_c_cross_module_page_updated(repo, store, monkeypatch):
     )
     wiki_storage.save_page(OWNER, REPO, REPO_TYPE, LANG, "auth", auth_md)
 
-    # ───── Step 3: seed cross-module synthesis page with two files ─────
+    # ───── Step 3: seed cross-module synthesis page ─────
     storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
     pages_dir = Path(storage_dir) / "pages"
     pages_dir.mkdir(parents=True, exist_ok=True)
+
+    # Simulate a real multi-module wiki (Phase C skips wikis without modules/).
+    modules_dir = Path(storage_dir) / "modules" / REPO
+    modules_dir.mkdir(parents=True, exist_ok=True)
 
     arch_md_initial = (
         "# Architecture\n\n"
         "## Auth Layer\n\n"
         "Authentication is handled by a basic login function.\n"
     )
-    # Sentinel: triggers `has_synthesis` check in `_select_cross_module_pages`.
-    (pages_dir / "__repo__architecture.md").write_text(
-        arch_md_initial, encoding="utf-8"
-    )
-    # Content file: read by `read_page("__repo__architecture")` via
-    # `_resolve_multi_page_path` → `pages/architecture.md`.
+    # Content file: read_page("__repo__architecture") resolves to pages/architecture.md.
     (pages_dir / "architecture.md").write_text(arch_md_initial, encoding="utf-8")
 
     # ───── Step 4: make a real code change ─────
@@ -410,9 +399,8 @@ async def test_phase_c_cross_module_page_updated(repo, store, monkeypatch):
     )
 
     # c) Cross-module synthesis page was updated.
-    # `save_page("__repo__architecture", ...)` writes to pages/repo__architecture.md
-    # because `_safe_filename("__repo__architecture")` strips leading underscores.
-    updated_arch_path = pages_dir / "repo__architecture.md"
+    # Handler writes to _resolve_multi_page_path("__repo__architecture") = pages/architecture.md.
+    updated_arch_path = pages_dir / "architecture.md"
     assert updated_arch_path.exists(), (
         f"expected {updated_arch_path} to be written after cross-module update; "
         f"pages dir contains: {sorted(p.name for p in pages_dir.iterdir())}"

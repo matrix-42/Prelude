@@ -93,6 +93,7 @@ class WikiGenerateRequest(BaseModel):
     repo_url: Optional[str] = None
     local_path: Optional[str] = None
     token: Optional[str] = None
+    branch: Optional[str] = None  # clone this branch; None = remote default
     provider: str = "claude-code-subscription"
     model: Optional[str] = None
     language: str = "en"
@@ -109,6 +110,7 @@ class WikiGenerateRequest(BaseModel):
     included_files: Optional[str] = None
     custom_guidance: Optional[str] = None  # UI override for .prelude/guidance.md
     custom_guidance_save: bool = False  # if True, persist custom_guidance to the file
+    force_rebuild: bool = False  # wipe all artifacts before generating (set by UI "Regenerate")
 
 
 class WikiJob(BaseModel):
@@ -324,15 +326,10 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
         # Capture git metadata for display on the generated context.
         # Soft mode: a dirty working tree does not block; it just gets flagged.
         from api.git_info import capture_git_info
-        job.git_info = capture_git_info(request.local_path) if request.repo_type == "local" else None
-        if job.git_info:
-            g = job.git_info
-            logger.info(
-                f"[{job_id}] Git: {g.get('branch') or '(detached)'} @ {g.get('commit_short') or '?'} "
-                f"{'(dirty)' if g.get('dirty') else '(clean)'}"
-            )
-        else:
-            logger.info(f"[{job_id}] Git: no git repo detected at local_path")
+        # For local repos use local_path; for cloned repos (github/gitlab/…)
+        # use the clone directory (save_repo_dir, set just below if needed).
+        _git_capture_path = request.local_path if request.repo_type == "local" else None
+        job.git_info = capture_git_info(_git_capture_path) if _git_capture_path else None
 
         # Parse excluded_dirs (newline-separated) so it can exclude directories
         # from Phase 1 file-tree + code analysis, not just Phase 2 RAG.
@@ -355,10 +352,14 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                 owner=request.owner,
                 repo=request.repo,
                 access_token=request.token,
+                branch=request.branch or None,
             )
             save_repo_dir = str(cloned)
             repo_path = save_repo_dir
             logger.info(f"[{job_id}] Using cloned repo at {repo_path}")
+            # Capture git info from the clone now that the path is known.
+            if not job.git_info:
+                job.git_info = capture_git_info(repo_path)
         file_tree, readme = fetch_local_repo_structure(repo_path, excluded_dirs=ph1_excluded_dirs)
 
         # All repos route through the multi-module orchestrator. Inner calls

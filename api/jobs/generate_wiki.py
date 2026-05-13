@@ -237,16 +237,13 @@ async def handle_generate_wiki(job: PreludeJob, store) -> None:
     (including RateLimitError raised by wiki_llm) propagate up to the
     executor, which transitions to RATE_LIMITED / FAILED appropriately.
 
-    If job params contain force_rebuild=True, purges all wiki artifacts
-    before starting so the generation runs from an empty directory.
+    Artifact purging (force_rebuild) is handled at the API endpoint level
+    before this handler is invoked, so job params never contain force_rebuild
+    and resume/retry runs never accidentally re-purge partial progress.
     """
     from api import wiki_generator as wg
 
     params = job.params_dict()
-
-    if params.get("force_rebuild"):
-        repo_type, owner, repo, language = parse_repo_key(job.repo_key)
-        _purge_repo_artifacts(repo_type, owner, repo, language)
 
     # Bridge: reuse the PreludeJob's id as the legacy job_id so the legacy
     # /wiki/status endpoint and the legacy `_jobs` dict can be looked up

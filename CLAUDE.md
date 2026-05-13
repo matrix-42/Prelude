@@ -16,17 +16,21 @@ Ports come from `.env` / `.env.local`:
 If restarting the backend manually, source the env first:
 ```bash
 source scripts/_load_env.sh
-PYTHONPATH=. api/.venv/bin/python -m uvicorn api.api:app --host 0.0.0.0 --port $PORT
+api/.venv/bin/python -m api.main --port $PORT
 ```
 
 **Do NOT use `--port 8000`** — that is the wrong port and will make the frontend unable to reach the backend (it will show an empty home page with no repos).
 
 ## Running with a specific OAuth token
 
-To use a company/alternate Claude Code subscription for wiki generation (instead of the local CLI's personal account):
+Store the token in `.env.local` as `CLAUDE_CODE_OAUTH_TOKEN=<token>` — `start.sh` loads `.env.local`
+automatically and passes the token to the backend process.  `start.sh` prints whether the token is
+set on each launch.
 
+To run manually with the token:
 ```bash
-CLAUDE_CODE_OAUTH_TOKEN="<token>" PYTHONPATH=. api/.venv/bin/python -m uvicorn api.api:app --host 0.0.0.0 --port $PORT
+source scripts/_load_env.sh
+api/.venv/bin/python -m api.main --port $PORT
 ```
 
 The wiki generation subprocess automatically strips `CLAUDECODE` and `CLAUDE_CODE_SESSION_ID` from its environment so it does not share the parent Claude Code session's rate-limit pool.

@@ -95,13 +95,30 @@ def _baseline_commit(repo_type, owner, repo, language) -> str | None:
         try:
             with open(gen_path, encoding="utf-8") as f:
                 gen = _yaml.safe_load(f) or {}
-            commit = (gen.get("git") or {}).get("commit")
+            git_info = gen.get("git") or {}
+            commit = git_info.get("commit_sha") or git_info.get("commit")
             if commit:
                 return commit
         except Exception:
             pass
     m = _read_manifest_raw(repo_type, owner, repo, language)
-    return (m.get("git") or {}).get("commit") or None
+    git_m = m.get("git") or {}
+    sha = git_m.get("commit_sha") or git_m.get("commit")
+    if sha:
+        return sha
+    # Last resort: read HEAD from the repo path stored in generation.yaml.
+    # Handles github repos where git info wasn't captured during generation.
+    try:
+        import yaml as _yaml
+        gen_path = os.path.join(storage_dir, "generation.yaml")
+        with open(gen_path, encoding="utf-8") as f:
+            gen = _yaml.safe_load(f) or {}
+        repo_path = (gen.get("init") or {}).get("repo_path")
+        if repo_path:
+            return head_sha(repo_path)
+    except Exception:
+        pass
+    return None
 
 
 def _record_stale_run(repo_type, owner, repo, language, head: str) -> None:
@@ -264,16 +281,20 @@ async def _select_cross_module_pages(
 ) -> list[dict]:
     """Call the cross-module selector. Returns [{page_id, priority, reason}].
 
-    Returns [] immediately when no cross-module pages directory exists.
+    Returns [] immediately when the wiki is not multi-module or has no
+    synthesis pages in pages/.
     """
+    # Phase C only applies to real multi-module wikis.
+    # Single-module (synthetic-root) and legacy flat wikis lack a modules/ dir.
+    modules_dir = os.path.join(storage_dir, "modules")
+    if not os.path.isdir(modules_dir) or not os.listdir(modules_dir):
+        return []
+
     repo_pages_dir = os.path.join(storage_dir, "pages")
     if not os.path.isdir(repo_pages_dir):
         return []
-    # Only run Phase C when actual synthesis pages (prefixed __repo__) exist.
-    has_synthesis = any(
-        f.startswith("__repo__") and f.endswith(".md")
-        for f in os.listdir(repo_pages_dir)
-    )
+    # Check for cross-module synthesis pages (any .md in pages/).
+    has_synthesis = any(f.endswith(".md") for f in os.listdir(repo_pages_dir))
     if not has_synthesis:
         return []
 
@@ -570,11 +591,10 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             page_diff=page_diff, commits=commits, repo_path=repo_path,
             wiki_root=storage_dir, since_sha=since_sha, head=head,
         )
-        # Skip the stub-floor check — in-place updates are intentionally
-        # smaller than full-page generations.
-        wiki_storage.save_page(
-            owner, repo, repo_type, language, page_id, new_md,
-        )
+        # Write directly to the resolved path so read_page/save_page stay in sync.
+        os.makedirs(os.path.dirname(str(page_path)), exist_ok=True)
+        with open(str(page_path), "w", encoding="utf-8") as _f:
+            _f.write(new_md)
         pages_completed.append(page_id)
         await store.update_resume_context(job.job_id, {
             "phase": "updating",
@@ -648,7 +668,9 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             page_diff=page_diff, commits=commits, repo_path=repo_path,
             wiki_root=storage_dir, since_sha=since_sha, head=head,
         )
-        wiki_storage.save_page(owner, repo, repo_type, language, page_id, new_md)
+        os.makedirs(os.path.dirname(str(page_path)), exist_ok=True)
+        with open(str(page_path), "w", encoding="utf-8") as _f:
+            _f.write(new_md)
         cross_completed.append(page_id)
         await store.update_resume_context(job.job_id, {
             "phase": "cross_module",

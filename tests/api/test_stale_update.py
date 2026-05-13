@@ -592,7 +592,8 @@ async def test_pull_failure_does_not_block_run(repo, store, monkeypatch):
 # ---------------------------------------------------------------------------
 
 async def test_phase_c_skipped_when_no_repo_pages_dir(repo, store, monkeypatch):
-    """When there are no __repo__*.md files, Phase C must not fire an extra LLM call.
+    """Phase C is skipped when there is no modules/ dir (single-module / legacy wikis).
+    _seed_wiki creates a legacy flat layout without modules/, so Phase C should not fire.
     The flow is: 1 selector call + 1 updater call = exactly 2 LLM calls."""
     base = _commit(repo, {"src/auth.py": "old\n"}, "init")
     _seed_wiki(
@@ -623,21 +624,17 @@ async def test_phase_c_skipped_when_no_repo_pages_dir(repo, store, monkeypatch):
 
 
 async def test_phase_c_selector_called_when_repo_pages_exist(repo, store, monkeypatch):
-    """When __repo__*.md synthesis pages exist in pages/, Phase C fires and
-    the cross-module selector + updater are called — 4 LLM calls total.
+    """When __repo__ synthesis pages are registered in the source-file index,
+    Phase C fires and the cross-module selector + updater are called — 4 LLM
+    calls total.
 
-    Storage note:
-    - `_select_cross_module_pages` detects synthesis pages by looking for
-      filenames matching `__repo__*.md` in `pages/`.
-    - `read_page("__repo__arch")` resolves via `_resolve_multi_page_path` to
-      `pages/arch.md` (strips the `__repo__` prefix).
-    - `save_page("__repo__arch", new_md)` writes to `pages/repo__arch.md`
-      (via `_safe_filename` which strips leading underscores).
+    Detection uses the source-file index (repo-level manifest.json with
+    __repo__ prefix), NOT filename scanning. This avoids false positives from
+    bare-ID pages (like "auth") that also land in pages/.
 
-    So we need BOTH files:
-    - `pages/__repo__arch.md`  — triggers Phase C detection
-    - `pages/arch.md`           — provides content for `read_page`
-    And we assert the updated content ends up in `pages/repo__arch.md`.
+    read_page("__repo__arch") resolves via _resolve_multi_page_path to
+    pages/arch.md (strips the __repo__ prefix). The handler writes the updated
+    content back to the same path.
     """
     import os
     from pathlib import Path
@@ -654,11 +651,12 @@ async def test_phase_c_selector_called_when_repo_pages_exist(repo, store, monkey
     pages_dir = Path(storage_dir) / "pages"
     pages_dir.mkdir(parents=True, exist_ok=True)
 
-    # File for `_select_cross_module_pages` detection (`__repo__*.md`).
-    sentinel_path = pages_dir / "__repo__arch.md"
-    sentinel_path.write_text("# Arch (sentinel)\n", encoding="utf-8")
+    # Simulate a real multi-module wiki by creating a modules/ directory.
+    # Phase C skips wikis that lack a modules/ dir (single-module / legacy).
+    modules_dir = Path(storage_dir) / "modules" / REPO
+    modules_dir.mkdir(parents=True, exist_ok=True)
 
-    # File for `read_page("__repo__arch")` → `pages/arch.md`.
+    # Content file: read_page("__repo__arch") → pages/arch.md.
     content_path = pages_dir / "arch.md"
     content_path.write_text("# Arch\n\n## Overview\n\nold arch.\n", encoding="utf-8")
 
@@ -694,11 +692,10 @@ async def test_phase_c_selector_called_when_repo_pages_exist(repo, store, monkey
     # 4 LLM calls: selector + updater(auth) + cross-module-selector + cross-updater(__repo__arch)
     assert len(calls) == 4
 
-    # `save_page("__repo__arch", ...)` goes through `_safe_filename` which strips
-    # leading underscores: "__repo__arch" → "repo__arch", so the file is repo__arch.md.
-    updated_path = pages_dir / "repo__arch.md"
+    # Handler writes directly to _resolve_multi_page_path("__repo__arch") = pages/arch.md.
+    updated_path = pages_dir / "arch.md"
     assert updated_path.exists(), (
-        f"expected {updated_path} to be written by save_page; "
+        f"expected {updated_path} to be written; "
         f"pages dir contains: {list(pages_dir.iterdir())}"
     )
     arch_content = updated_path.read_text(encoding="utf-8")

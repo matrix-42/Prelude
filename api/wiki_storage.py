@@ -94,6 +94,18 @@ def _safe_filename(name: str) -> str:
     return re.sub(r'[^a-zA-Z0-9._-]', '_', name).lower().strip('_')
 
 
+def _extract_h1(file_path: str) -> Optional[str]:
+    """Return the first H1 heading from a markdown file, or None."""
+    try:
+        with open(file_path, encoding="utf-8", errors="replace") as _f:
+            for line in _f:
+                if line.startswith("# "):
+                    return line[2:].strip()
+    except OSError:
+        pass
+    return None
+
+
 def ensure_storage_dir(owner: str, repo: str, repo_type: str, language: str) -> None:
     """Create the storage directory and pages/ subdirectory if missing."""
     pages_dir = get_pages_dir(owner, repo, repo_type, language)
@@ -424,8 +436,16 @@ def read_manifest(owner: str, repo: str, repo_type: str, language: str) -> Optio
                         pid = p.get("id")
                         if not pid:
                             continue
-                        entry: Dict[str, Any] = {"id": f"{mod}__{pid}"}
-                        entry["title"] = p.get("title", pid.replace("-", " ").title())
+                        # Strip __repo__ prefix the legacy single-repo manifest
+                        # sometimes embeds in page IDs (e.g. "__repo__page-1").
+                        bare_pid = pid[len("__repo__"):] if pid.startswith("__repo__") else pid
+                        entry: Dict[str, Any] = {"id": f"{mod}__{bare_pid}"}
+                        # Prefer the H1 extracted from the actual page file; the
+                        # manifest title is often a generic "Page N" fallback when
+                        # the LLM structure call omits <title> elements.
+                        page_file = os.path.join(mod_pages_dir, f"{bare_pid}.md")
+                        title = _extract_h1(page_file) or p.get("title") or bare_pid.replace("-", " ").title()
+                        entry["title"] = title
                         for key in ("filePaths", "importance", "relatedPages"):
                             if key in p:
                                 entry[key] = p[key]
@@ -439,7 +459,9 @@ def read_manifest(owner: str, repo: str, repo_type: str, language: str) -> Optio
                 for fn in sorted(os.listdir(mod_pages_dir)):
                     if fn.endswith(".md"):
                         stem = fn[:-3]
-                        pages.append({"id": f"{mod}__{stem}", "title": f"{mod}/{stem}"})
+                        fp = os.path.join(mod_pages_dir, fn)
+                        title = _extract_h1(fp) or stem.replace("-", " ").title()
+                        pages.append({"id": f"{mod}__{stem}", "title": title})
 
     repo_name = gen.get("init", {}).get("repo", owner)
     return {
@@ -608,6 +630,7 @@ def read_full_wiki_multi(owner: str, repo: str, repo_type: str, language: str) -
         root_sections.append("__repo__")
 
     # --- Module sections ---
+    guidance_used: Optional[str] = None
     record_modules = {m["name"]: m for m in gen.get("record", {}).get("modules", [])}
     if os.path.isdir(modules_dir):
         for mod_dir in sorted(os.listdir(modules_dir)):
@@ -624,9 +647,16 @@ def read_full_wiki_multi(owner: str, repo: str, repo_type: str, language: str) -
             if os.path.isfile(manifest_path):
                 import json as _json
                 mod_manifest = _json.load(open(manifest_path, encoding="utf-8"))
+                if guidance_used is None and mod_manifest.get("guidance_used") is not None:
+                    guidance_used = mod_manifest["guidance_used"]
 
             ws_pages = (mod_manifest.get("wiki_structure") or {}).get("pages", [])
-            page_meta: Dict[str, Dict[str, Any]] = {p["id"]: p for p in ws_pages}
+            # Legacy manifests store page IDs with a "__repo__" prefix; strip it
+            # so the lookup by bare stem (e.g. "page-1") works correctly.
+            page_meta: Dict[str, Dict[str, Any]] = {
+                (p["id"][len("__repo__"):] if p["id"].startswith("__repo__") else p["id"]): p
+                for p in ws_pages
+            }
 
             # index.md is a mechanical index for skill/tool use — exclude from UI
             md_files = [f for f in os.listdir(mod_pages_dir) if f.endswith(".md") and f != "index.md"]
@@ -645,7 +675,10 @@ def read_full_wiki_multi(owner: str, repo: str, repo_type: str, language: str) -
                 stem = fname[:-3]
                 pid = f"{mod_dir}__{stem}"
                 meta = page_meta.get(stem, {})
-                title = meta.get("title") or " ".join(w.capitalize() for w in stem.replace("-", " ").split())
+                # H1 from the page file is authoritative; the manifest title is
+                # often a generic "Page N" when the LLM structure call omits <title>.
+                fp = os.path.join(mod_pages_dir, fname)
+                title = _extract_h1(fp) or meta.get("title") or " ".join(w.capitalize() for w in stem.replace("-", " ").split())
                 importance = meta.get("importance") or "medium"
                 content = open(os.path.join(mod_pages_dir, fname), encoding="utf-8").read()
                 entry = {"id": pid, "title": title, "content": content, "filePaths": [], "importance": importance, "relatedPages": []}
@@ -719,7 +752,7 @@ def read_full_wiki_multi(owner: str, repo: str, repo_type: str, language: str) -
         "provider": None,
         "model": None,
         "git": gen.get("git"),
-        "guidance_used": None,
+        "guidance_used": guidance_used,
         "multi_module": True,
         "file_filters": load_file_filters(owner, repo, repo_type, language),
     }

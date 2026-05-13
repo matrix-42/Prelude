@@ -19,11 +19,18 @@ if [ -z "${PORT:-}" ] || [ -z "${FRONT_PORT:-}" ]; then
     exit 1
 fi
 
+if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+    echo "[backend] CLAUDE_CODE_OAUTH_TOKEN: set"
+else
+    echo "[backend] CLAUDE_CODE_OAUTH_TOKEN: not set (add to .env.local for dedicated quota)"
+fi
+
 if lsof -ti :"$PORT" >/dev/null 2>&1; then
     echo "[backend] already running on $PORT — skip"
 else
     echo "[backend] launching on $PORT"
-    nohup "$ROOT/api/.venv/bin/python" -m api.main --port "$PORT" \
+    nohup env CLAUDE_CODE_OAUTH_TOKEN="${CLAUDE_CODE_OAUTH_TOKEN:-}" \
+        "$ROOT/api/.venv/bin/python" -m api.main --port "$PORT" \
         > /tmp/prelude-backend.log 2>&1 &
     echo "[backend] pid $!"
 fi

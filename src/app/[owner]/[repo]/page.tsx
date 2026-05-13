@@ -224,6 +224,7 @@ export default function RepoWikiPage() {
 
   // Extract tokens from search params
   const token = searchParams.get('token') || '';
+  const branch = searchParams.get('branch') || undefined;
   const localPath = searchParams.get('local_path') ? decodeURIComponent(searchParams.get('local_path') || '') : undefined;
   const repoUrl = searchParams.get('repo_url') ? decodeURIComponent(searchParams.get('repo_url') || '') : undefined;
   const language = searchParams.get('language') || 'en';
@@ -275,6 +276,7 @@ export default function RepoWikiPage() {
   const [wikiExistsOnDisk, setWikiExistsOnDisk] = useState(false);
 
   // Seed from URL params only; server-side values loaded async in loadData.
+  const [branchOverride, setBranchOverride] = useState(branch ?? '');
   const [modelExcludedDirs, setModelExcludedDirs] = useState(searchParams.get('excluded_dirs') ?? '');
   const [modelExcludedFiles, setModelExcludedFiles] = useState(searchParams.get('excluded_files') ?? '');
   const [modelIncludedDirs, setModelIncludedDirs] = useState(searchParams.get('included_dirs') ?? '');
@@ -294,6 +296,10 @@ export default function RepoWikiPage() {
 
   const [currentJobId, setCurrentJobId] = useState<string | null>(null);
   const pollingRef = useRef<NodeJS.Timeout | null>(null);
+  // Kept in sync so the polling completion handler can fetch the fresh cache
+  // without capturing stale closure values (startJobPolling only re-creates on
+  // currentPageId change, but effectiveRepoInfo / language can change too).
+  const cacheParamsRef = useRef<Record<string, string>>({});
 
   // Repo-specific guidance (content of <repo>/.prelude/guidance.md)
   // If the home page stashed pending guidance, pick it up on mount.
@@ -325,6 +331,15 @@ export default function RepoWikiPage() {
     existing_params: Record<string, unknown>;
     attempted_params: Record<string, unknown>;
   } | null>(null);
+
+  // Keep ref current so the polling completion handler reads fresh values
+  // even though startJobPolling only recreates on currentPageId change.
+  cacheParamsRef.current = {
+    owner: effectiveRepoInfo.owner,
+    repo: effectiveRepoInfo.repo,
+    repo_type: effectiveRepoInfo.type,
+    language,
+  };
 
   // Attach the polling loop to an already-known job ID (used both by
   // startBackendGeneration and by the active-job-check in loadData).
@@ -360,6 +375,34 @@ export default function RepoWikiPage() {
 
         if (status.status === 'completed') {
           if (pollingRef.current) clearInterval(pollingRef.current);
+          // Always reload the full wiki from cache on completion. The status
+          // endpoint only carries incremental progress; if the job finished
+          // before the first poll the UI state is empty. The cache fetch
+          // also supplies fresh guidance_used so the badge can transition to
+          // "In effect".
+          try {
+            const cacheParams = new URLSearchParams(cacheParamsRef.current);
+            const cacheRes = await fetch(`/api/wiki_cache?${cacheParams}`);
+            if (cacheRes.ok) {
+              const cachedData = await cacheRes.json();
+              if (cachedData) {
+                if (cachedData.wiki_structure) {
+                  const structure: WikiStructure = {
+                    ...cachedData.wiki_structure,
+                    sections: cachedData.wiki_structure.sections || [],
+                    rootSections: cachedData.wiki_structure.rootSections || [],
+                  };
+                  setWikiStructure(structure);
+                  if (structure.pages.length > 0) setCurrentPageId(structure.pages[0].id);
+                }
+                if (cachedData.generated_pages) setGeneratedPages(cachedData.generated_pages);
+                if (cachedData.git) setGitInfo(cachedData.git);
+                if (typeof cachedData.guidance_used !== 'undefined') setGuidanceUsed(cachedData.guidance_used ?? null);
+              }
+            }
+          } catch (e) {
+            console.error('Failed to reload wiki cache after job completion:', e);
+          }
           setIsLoading(false);
           setLoadingMessage(undefined);
         } else if (status.status === 'failed') {
@@ -408,6 +451,7 @@ export default function RepoWikiPage() {
       } else {
         requestBody.repo_url = repoUrl;
       }
+      if (branchOverride) requestBody.branch = branchOverride;
       if (currentToken) requestBody.token = currentToken;
       if (effExcludedDirs)  requestBody.excluded_dirs  = effExcludedDirs;
       if (effExcludedFiles) requestBody.excluded_files = effExcludedFiles;
@@ -640,7 +684,7 @@ export default function RepoWikiPage() {
     setError(null);
     setEmbeddingError(false);
 
-    await startBackendGeneration(false, filterOverrides);
+    await startBackendGeneration(true, filterOverrides);
   }, [effectiveRepoInfo, language, startBackendGeneration]);
 
   // All preconditions required before auto-starting generation.
@@ -1225,6 +1269,8 @@ export default function RepoWikiPage() {
         onSaveGuidance={saveGuidance}
         showTokenInput={effectiveRepoInfo.type !== 'local' && !currentToken}
         repositoryType={effectiveRepoInfo.type as 'github' | 'gitlab' | 'bitbucket'}
+        branch={branchOverride}
+        onBranchChange={setBranchOverride}
         authRequired={authRequired}
         authCode={authCode}                 setAuthCode={setAuthCode}
         isAuthLoading={isAuthLoading}

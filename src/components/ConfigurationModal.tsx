@@ -20,6 +20,10 @@ interface ConfigurationModalProps {
   selectedPlatform: 'github' | 'gitlab' | 'bitbucket';
   setSelectedPlatform: (value: 'github' | 'gitlab' | 'bitbucket') => void;
 
+  // Branch (optional — leave empty for remote default)
+  branch: string;
+  setBranch: (value: string) => void;
+
   // Access token
   accessToken: string;
   setAccessToken: (value: string) => void;
@@ -58,6 +62,8 @@ export default function ConfigurationModal({
   supportedLanguages,
   selectedPlatform,
   setSelectedPlatform,
+  branch,
+  setBranch,
   accessToken,
   setAccessToken,
   excludedDirs,
@@ -198,11 +204,30 @@ export default function ConfigurationModal({
                 value={guidance}
                 onChange={(e) => setGuidance(e.target.value)}
                 rows={6}
+                autoComplete="off"
                 placeholder="Structural hints, architectural facts, banned vocabulary — appended to every LLM prompt. Usually committed to <repo>/.prelude/guidance.md; anything you type here overrides the file for this run."
                 className="input-japanese block w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
               />
               <p className="mt-1 text-xs text-[var(--muted)]">
                 Leave empty to fall back to the repository&apos;s <code>.prelude/guidance.md</code> file (if present).
+              </p>
+            </div>
+
+            {/* Branch */}
+            <div className="mb-4">
+              <label htmlFor="branch" className="block text-sm font-medium text-[var(--foreground)] mb-2">
+                Branch <span className="text-[var(--muted)] font-normal">(optional)</span>
+              </label>
+              <input
+                id="branch"
+                type="text"
+                value={branch}
+                onChange={(e) => setBranch(e.target.value)}
+                placeholder="main"
+                className="input-japanese block w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
+              />
+              <p className="mt-1 text-xs text-[var(--muted)]">
+                Leave empty to use the repository&apos;s default branch.
               </p>
             </div>
 

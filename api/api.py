@@ -528,6 +528,13 @@ async def wiki_generate(request: WikiGenerateRequest):
         request.repo_type, request.owner, request.repo, request.language
     )
     params = request.model_dump(exclude_none=False)
+
+    # force_rebuild is a one-shot pre-job operation: purge artifacts now,
+    # then drop the flag before storing params so resume/retry never re-purges.
+    if params.pop("force_rebuild", False):
+        from api.jobs.generate_wiki import _purge_repo_artifacts
+        _purge_repo_artifacts(request.repo_type, request.owner, request.repo, request.language)
+
     try:
         job = await store.create_job(
             job_type=JobType.GENERATE_WIKI,
@@ -836,6 +843,11 @@ async def trigger_job(job_type: str, body: _TriggerBody):
             history_params = json.loads(history[0].params or "{}")
         except Exception:
             history_params = {}
+
+    # For local repos: if local_path still missing, recover from generation.yaml.
+    if not history_params.get("local_path"):
+        from api.job_scheduler import _enrich_scheduled_params
+        history_params = _enrich_scheduled_params(body.repo_key, history_params)
 
     # Precedence (highest → lowest): body > schedule > history > derived.
     merged_params = {
@@ -1484,6 +1496,20 @@ async def delete_wiki_cache(
             deleted = True
         except Exception as e:
             logger.warning(f"Failed to delete legacy cache: {e}")
+
+    # Delete any associated STALE_UPDATE schedule so the auto-update
+    # job does not fire for a wiki that no longer exists.
+    from api.job_model import make_repo_key, JobType
+    repo_key = make_repo_key(repo_type, owner, repo, language)
+    store = _get_store()
+    try:
+        schedules = await store.list_schedules()
+        for sched in schedules:
+            if sched.repo_key == repo_key and sched.job_type == JobType.STALE_UPDATE:
+                await store.delete_schedule(sched.id)
+                logger.info(f"Deleted STALE_UPDATE schedule {sched.id} for {repo_key}")
+    except Exception as e:
+        logger.warning(f"Failed to clean up schedule for {repo_key}: {e}")
 
     if deleted:
         return {"message": f"Wiki cache for {owner}/{repo} ({language}) deleted successfully"}
