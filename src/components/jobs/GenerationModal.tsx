@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { FaSave, FaTimes, FaUndo } from 'react-icons/fa';
 import Markdown from '@/components/Markdown';
 import TokenInput from '@/components/TokenInput';
@@ -88,6 +88,10 @@ interface GenerationModalProps {
   authRequired: boolean;
   authCode: string;        setAuthCode: (v: string) => void;
   isAuthLoading: boolean;
+  /** Auto-focus one of the modal's inputs when it opens. Set to
+   *  'branch' by the home page's "Onboard another branch" collision
+   *  fork so the user's cursor lands directly in the branch field. */
+  focusOnOpen?: 'branch';
   // Primary action — filter values passed explicitly to avoid React stale-state race
   onGenerate: (token?: string, filters?: {
     excludedDirs: string; excludedFiles: string;
@@ -110,8 +114,22 @@ export function GenerationModal({
   repositoryType = 'github',
   branch = '', onBranchChange,
   authRequired, authCode, setAuthCode, isAuthLoading,
+  focusOnOpen,
   onGenerate,
 }: GenerationModalProps) {
+  // Ref → branch input. When focusOnOpen='branch', we focus this
+  // element on the first frame after isOpen flips true.
+  const branchInputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (!isOpen) return;
+    if (focusOnOpen !== 'branch') return;
+    // Defer to the next tick so the input is mounted in the DOM.
+    const id = window.setTimeout(() => {
+      branchInputRef.current?.focus();
+      branchInputRef.current?.select();
+    }, 50);
+    return () => window.clearTimeout(id);
+  }, [isOpen, focusOnOpen]);
   const [tab, setTab] = useState<Tab>('edit');
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -403,6 +421,7 @@ export function GenerationModal({
               <label htmlFor="gen-branch" className="text-sm text-[var(--foreground)] whitespace-nowrap">Branch</label>
               <input
                 id="gen-branch"
+                ref={branchInputRef}
                 type="text"
                 value={branch}
                 onChange={(e) => onBranchChange?.(e.target.value)}

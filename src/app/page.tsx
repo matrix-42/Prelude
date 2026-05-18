@@ -129,16 +129,26 @@ export default function Home() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [selectedLanguage, setSelectedLanguage] = useState<string>(language);
   // Existing-wiki detection: when the user-typed URL resolves to an
-  // already-onboarded (repo, default-branch) pair, set a notice
-  // message + grey out the Generate button. To onboard the same repo
-  // on a different branch, the user opens the existing wiki and uses
-  // the regen modal's Branch input (branch-as-identity flow).
-  const [existingWikiNotice, setExistingWikiNotice] = useState<string | null>(null);
+  // already-onboarded (repo, default-branch) pair, surface a "fork"
+  // affordance with TWO actions: open the existing wiki, OR onboard
+  // another branch (navigates with `?intent=generate` so the regen
+  // modal opens with focus in the Branch field). Per codex review:
+  // collision is a FORK, not a rejection — we don't disable the
+  // main Generate button; we just stop auto-navigation and surface
+  // the two paths.
+  const [existingWiki, setExistingWiki] = useState<{
+    owner: string;
+    repo: string;
+    repoType: string;
+    branch: string;
+    repoUrl: string | null;
+    localPath: string | null;
+  } | null>(null);
   const existingProbeRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     // Debounce so we don't probe on every keystroke.
     if (existingProbeRef.current) clearTimeout(existingProbeRef.current);
-    setExistingWikiNotice(null);
+    setExistingWiki(null);
     const input = repositoryInput.trim();
     if (!input) return;
     const parsed = parseRepositoryInput(input);
@@ -174,11 +184,12 @@ export default function Home() {
         if (!cache.ok) return;
         const body = await cache.json();
         if (body && body.wiki_structure) {
-          setExistingWikiNotice(
-            `A wiki for ${parsed.owner}/${parsed.repo} on branch ` +
-            `“${defBranch}” already exists. Open it from the Projects ` +
-            "list and use the regen modal's Branch field to onboard a different branch.",
-          );
+          setExistingWiki({
+            owner: parsed.owner, repo: parsed.repo, repoType: apiType,
+            branch: defBranch,
+            repoUrl: parsed.localPath ? null : input,
+            localPath: parsed.localPath || null,
+          });
         }
       } catch { /* network — no notice */ }
     }, 400);
@@ -187,6 +198,26 @@ export default function Home() {
     };
     // Inputs that change the (repo, default-branch) identity probe.
   }, [repositoryInput, selectedPlatform, selectedLanguage, accessToken]);
+
+  /** Build the destination URL for either of the two collision-fork
+   *  actions. `mode='view'` opens the existing wiki; `mode='regen'`
+   *  opens the existing wiki AND auto-focuses the regen modal's
+   *  Branch field via `?intent=generate&focus=branch`. */
+  const collisionForkHref = (mode: 'view' | 'regen'): string => {
+    if (!existingWiki) return '/';
+    const p = new URLSearchParams({
+      type: existingWiki.repoType,
+      language: selectedLanguage,
+      branch: existingWiki.branch,
+    });
+    if (existingWiki.repoUrl) p.set('repo_url', encodeURIComponent(existingWiki.repoUrl));
+    if (existingWiki.localPath) p.set('local_path', encodeURIComponent(existingWiki.localPath));
+    if (mode === 'regen') {
+      p.set('intent', 'generate');
+      p.set('focus', 'branch');
+    }
+    return `/${existingWiki.owner}/${existingWiki.repo}?${p.toString()}`;
+  };
 
   // Authentication state
   const [authRequired, setAuthRequired] = useState<boolean>(false);
@@ -299,12 +330,12 @@ export default function Home() {
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
 
-    // Existing-wiki guard: if the typing-time detection effect already
-    // surfaced a notice, don't even attempt navigation. The disabled
-    // Generate button blocks pointer events, but pressing Enter on
-    // the URL input can still try to submit the form, so this is
-    // belt-and-suspenders.
-    if (existingWikiNotice) return;
+    // The collision fork affordance is rendered inline; we don't need
+    // to block submit here. The Generate button stays enabled — if
+    // the user wants to bypass the fork buttons and submit, that's
+    // valid (e.g., they cleared the URL and re-typed). The
+    // handleGenerateWiki body re-checks existence and surfaces the
+    // fork again if the new submit hits an existing wiki.
 
     // Parse repository input to validate
     const parsedRepo = parseRepositoryInput(repositoryInput);
@@ -447,14 +478,18 @@ export default function Home() {
       if (cache.ok) {
         const body = await cache.json();
         if (body && body.wiki_structure) {
-          setExistingWikiNotice(
-            `A wiki for ${owner}/${repo} on branch ` +
-            `“${canonicalBranch}” already exists. Open it from the ` +
-            "Projects list and use the regen modal's Branch field to " +
-            "onboard a different branch.",
-          );
+          // Hydrate the collision-fork affordance with the resolved
+          // canonical so the user has the two-action notice
+          // regardless of whether the debounced typing-time probe
+          // had fired (it bails on private/unreachable remotes).
+          setExistingWiki({
+            owner, repo, repoType: apiType,
+            branch: canonicalBranch,
+            repoUrl: localPath ? null : repositoryInput,
+            localPath: localPath || null,
+          });
           setIsSubmitting(false);
-          return;  // STOP — no navigation
+          return;  // STOP — surface the fork, no auto-navigation
         }
       }
     } catch { /* network — let the navigation proceed */ }
@@ -579,26 +614,47 @@ export default function Home() {
                     {error}
                   </div>
                 )}
-                {/* Existing-wiki notice — surfaces when the URL the
-                    user typed resolves to an already-onboarded
-                    (repo, default-branch) pair. The Generate button
-                    is greyed out below; to onboard the same repo on
-                    a DIFFERENT branch, open the existing wiki and
-                    use the regen modal's Branch input. */}
-                {existingWikiNotice && !error && (
-                  <div className="text-[var(--muted)] text-xs mt-1">
-                    {existingWikiNotice}
-                  </div>
-                )}
               </div>
               <button
                 type="submit"
                 className="btn-japanese px-6 py-2.5 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed"
-                disabled={isSubmitting || !!existingWikiNotice}
+                disabled={isSubmitting}
               >
                 {isSubmitting ? t('common.processing') : t('common.generateWiki')}
               </button>
             </div>
+            {/* Collision fork — when the typed URL resolves to a
+                (repo, canonical-branch) pair that's already onboarded,
+                surface BOTH paths the user might want: view the
+                existing wiki, OR onboard a different branch (which
+                opens the regen modal with the Branch field focused).
+                Branches are independent wikis, so this is a fork in
+                the flow, not a rejection (per codex review). */}
+            {existingWiki && !error && (
+              <div className="rounded-lg border border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/5 px-4 py-3 mt-1">
+                <div className="text-sm text-[var(--foreground)] mb-2">
+                  <span className="font-semibold">{existingWiki.owner}/{existingWiki.repo}</span>
+                  {' '}on branch <span className="font-mono">&ldquo;{existingWiki.branch}&rdquo;</span> is already onboarded.
+                  <span className="text-[var(--muted)]"> Branches are separate wikis.</span>
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <button
+                    type="button"
+                    onClick={() => router.push(collisionForkHref('view'))}
+                    className="btn-japanese-secondary px-3 py-1.5 text-sm rounded-md"
+                  >
+                    Open existing wiki
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => router.push(collisionForkHref('regen'))}
+                    className="btn-japanese px-3 py-1.5 text-sm rounded-md"
+                  >
+                    Onboard another branch
+                  </button>
+                </div>
+              </div>
+            )}
           </form>
 
           {/* Configuration Modal */}

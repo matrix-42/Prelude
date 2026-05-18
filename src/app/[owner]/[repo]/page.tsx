@@ -1634,6 +1634,12 @@ export default function RepoWikiPage() {
         isOpen={isGenerationModalOpen}
         onClose={() => setIsGenerationModalOpen(false)}
         isRegen={Object.keys(generatedPages).length > 0 || wikiExistsOnDisk}
+        // The home page's collision-fork "Onboard another branch"
+        // button navigates with `?intent=generate&focus=branch` so the
+        // modal opens here with the Branch field focused — the user's
+        // cursor lands directly where they need to type the new
+        // branch name. Cleared by the modal after first open.
+        focusOnOpen={searchParams.get('focus') === 'branch' ? 'branch' : undefined}
         excludedDirs={modelExcludedDirs}    setExcludedDirs={setModelExcludedDirs}
         excludedFiles={modelExcludedFiles}  setExcludedFiles={setModelExcludedFiles}
         includedDirs={modelIncludedDirs}    setIncludedDirs={setModelIncludedDirs}

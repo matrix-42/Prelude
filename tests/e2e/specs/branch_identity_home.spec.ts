@@ -98,7 +98,7 @@ async function installStubs(page: import('@playwright/test').Page, probe: Probe)
 }
 
 
-test('home page: existing wiki for default branch → notice + Generate disabled', async ({ page }) => {
+test('home page: existing wiki → collision-fork shows two action buttons', async ({ page }) => {
     await installStubs(page, {
         canonical: { branch: 'main', repo_key: 'github__octo__demo__b-deadbeefcafebabe__en' },
         wikiCacheExists: true,
@@ -106,25 +106,34 @@ test('home page: existing wiki for default branch → notice + Generate disabled
     await page.goto(stack.frontendURL);
 
     const input = page.locator('input[type="text"]').first();
-    const btn = page.getByRole('button', { name: /generate/i }).first();
-
-    // Initial state: button is enabled (no URL typed).
-    await expect(btn).toBeEnabled();
 
     // Type a URL that simulates an already-onboarded repo. The
     // existence probe runs after a 400ms debounce.
     await input.fill('https://github.com/octo/demo');
-    // Wait for the notice text — debounce + two backend calls.
-    const notice = page.locator('text=/already exists/i');
-    await expect(notice).toBeVisible({ timeout: 5000 });
-    // Notice mentions the canonical branch we stubbed.
-    await expect(notice).toContainText(/branch.*main/i);
-    // Generate button is disabled while the notice is up.
-    await expect(btn).toBeDisabled();
+
+    // Wait for the collision fork (notice + two action buttons).
+    const fork = page.locator('text=/already onboarded/i');
+    await expect(fork).toBeVisible({ timeout: 5000 });
+    await expect(fork).toContainText(/branches are separate wikis/i);
+
+    // Both actions present.
+    const viewBtn = page.getByRole('button', { name: /open existing wiki/i });
+    const onboardBtn = page.getByRole('button', { name: /onboard another branch/i });
+    await expect(viewBtn).toBeVisible();
+    await expect(onboardBtn).toBeVisible();
+
+    // "Onboard another branch" navigates to the repo page with
+    // intent=generate + focus=branch in the URL.
+    const [nav] = await Promise.all([
+        page.waitForURL(/\/octo\/demo\?.*focus=branch/, { timeout: 5000 }),
+        onboardBtn.click(),
+    ]);
+    expect(page.url()).toContain('intent=generate');
+    expect(page.url()).toContain('focus=branch');
 });
 
 
-test('home page: brand-new repo → no notice + Generate enabled', async ({ page }) => {
+test('home page: brand-new repo → no collision fork + Generate enabled', async ({ page }) => {
     await installStubs(page, {
         canonical: { branch: 'main', repo_key: 'github__octo__newone__b-deadbeefcafebabe__en' },
         wikiCacheExists: false,
@@ -132,30 +141,29 @@ test('home page: brand-new repo → no notice + Generate enabled', async ({ page
     await page.goto(stack.frontendURL);
 
     const input = page.locator('input[type="text"]').first();
-    const btn = page.getByRole('button', { name: /generate/i }).first();
+    const btn = page.getByRole('button', { name: /^generate/i }).first();
 
     await input.fill('https://github.com/octo/newone');
     // Wait long enough for the debounce + probe.
     await page.waitForTimeout(900);
-    // No "already exists" notice.
-    await expect(page.locator('text=/already exists/i')).toHaveCount(0);
-    // Button enabled.
+    // No collision fork.
+    await expect(page.locator('text=/already onboarded/i')).toHaveCount(0);
+    // Button enabled (never disabled by collision fork now).
     await expect(btn).toBeEnabled();
 });
 
 
-test('home page: clicking Generate when wiki exists must NOT navigate', async ({ page }) => {
-    // Real bug from May 2026: even with the debounced typing-time
-    // existence detection, clicking Generate (e.g. via Enter, or
-    // before the debounce settled) could navigate to the existing
-    // wiki. The hard guard inside handleGenerateWiki re-checks
-    // existence and refuses to navigate.
+test('home page: clicking Generate when wiki exists surfaces the fork (no auto-nav)', async ({ page }) => {
+    // Real bug: even with the debounced typing-time detection,
+    // clicking Generate (e.g. before debounce settled, or after the
+    // probe silently bailed on a private remote) used to navigate
+    // straight to the existing wiki. The hard guard inside
+    // handleGenerateWiki re-checks existence and surfaces the fork
+    // affordance instead.
     await installStubs(page, {
         canonical: { branch: 'main', repo_key: 'github__octo__demo__b-deadbeefcafebabe__en' },
         wikiCacheExists: true,
     });
-    // Stub /api/secrets/token so a stray PUT during the submit
-    // chain doesn't error and accidentally let navigation through.
     await page.route('**/api/secrets/token', async (route: Route) => {
         await route.fulfill({
             status: 200, contentType: 'application/json',
@@ -165,23 +173,14 @@ test('home page: clicking Generate when wiki exists must NOT navigate', async ({
     await page.goto(stack.frontendURL);
 
     const input = page.locator('input[type="text"]').first();
-    const btn = page.getByRole('button', { name: /generate/i }).first();
+    const btn = page.getByRole('button', { name: /^generate/i }).first();
     await input.fill('https://github.com/octo/demo');
 
-    // Wait for notice to appear (debounce + probe).
-    await expect(page.locator('text=/already exists/i')).toBeVisible({ timeout: 5000 });
-
     const urlBefore = page.url();
-    // Force-click the button even though it's disabled (Playwright
-    // can do this) — the hard guard in handleFormSubmit must still
-    // refuse to navigate.
-    await btn.click({ force: true }).catch(() => { /* disabled, ok */ });
-    // Also try pressing Enter on the input — same path through
-    // handleFormSubmit; same guard must refuse.
-    await input.press('Enter');
-
-    // Give any in-flight navigation a moment to occur (it should NOT).
-    await page.waitForTimeout(800);
+    await btn.click();
+    // Fork should appear (re-hydrated by the submit-time guard) and
+    // no navigation occurred.
+    await expect(page.locator('text=/already onboarded/i')).toBeVisible({ timeout: 5000 });
     expect(page.url()).toBe(urlBefore);
 });
 
