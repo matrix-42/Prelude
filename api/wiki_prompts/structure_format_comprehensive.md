@@ -10,42 +10,34 @@ Create a structured context with the following main sections:
 - Backend Systems (server-side components)
 - Deployment/Infrastructure
 
-Return your analysis as a single JSON object. The response MUST be ONLY
-the JSON object — no narration, no prose, no Markdown code fences. The
-first character of your response MUST be `{` and the last character
-MUST be `}`. Quote every string with double quotes. Escape internal
-double quotes with `\"`. No comments. No trailing commas.
+Return your analysis in the following XML format:
 
-Shape:
-
-{
-  "title": "<overall title for the context>",
-  "description": "<brief description of the repository>",
-  "sections": [
-    {
-      "id": "section-1",
-      "title": "<section title>",
-      "pages": ["page-1"],
-      "subsections": ["section-2"]
-    }
-  ],
-  "pages": [
-    {
-      "id": "page-1",
-      "title": "<page title>",
-      "description": "<brief description>",
-      "importance": "high",
-      "file_paths": ["<path/to/relevant/file>"],
-      "related_pages": ["page-2"],
-      "parent_section": "section-1",
-      "packages": ["<package-name>"]
-    }
-  ]
-}
-
-Rules:
-- `importance` is one of `"high"`, `"medium"`, `"low"`.
-- `file_paths`, `related_pages`, `packages`, `subsections` are arrays of strings (may be empty).
-- Each `page.parent_section` MUST reference a `section.id` listed above.
-- Section IDs are kebab-case strings like `"section-1"`, page IDs like `"page-1"`.
-- Output ONLY the JSON object — no surrounding text or fences.
+<wiki_structure>
+  <title>[Overall title for the context]</title>
+  <description>[Brief description of the repository]</description>
+  <sections>
+    <section id="section-1">
+      <title>[Section title]</title>
+      <pages>
+        <page_ref>page-1</page_ref>
+      </pages>
+      <subsections>
+        <section_ref>section-2</section_ref>
+      </subsections>
+    </section>
+  </sections>
+  <pages>
+    <page id="page-1">
+      <title>[Page title]</title>
+      <description>[Brief description]</description>
+      <importance>high|medium|low</importance>
+      <relevant_files>
+        <file_path>[Path to a relevant file]</file_path>
+      </relevant_files>
+      <related_pages>
+        <related>page-2</related>
+      </related_pages>
+      <parent_section>section-1</parent_section>
+    </page>
+  </pages>
+</wiki_structure>
