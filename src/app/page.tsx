@@ -491,6 +491,26 @@ export default function Home() {
                 {isSubmitting ? t('common.processing') : t('common.generateWiki')}
               </button>
             </div>
+            {/* Branch input — part of wiki identity. Each (repo, branch)
+                pair is a distinct wiki, so the user can onboard the
+                same repo on different branches and get separate
+                wikis. Leave blank for the repo's default branch. */}
+            <div className="flex flex-col sm:flex-row gap-2 items-center">
+              <label htmlFor="home-branch" className="text-sm text-[var(--muted)] whitespace-nowrap sm:w-28">
+                Branch
+              </label>
+              <input
+                id="home-branch"
+                type="text"
+                value={branch}
+                onChange={(e) => setBranch(e.target.value)}
+                placeholder="default (leave empty for the repo's HEAD)"
+                className="input-japanese flex-1 px-3 py-2 text-sm border-[var(--border-color)] rounded-lg bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
+              />
+              <span className="text-xs text-[var(--muted)] hidden sm:block">
+                Different branches → separate wikis.
+              </span>
+            </div>
           </form>
 
           {/* Configuration Modal */}

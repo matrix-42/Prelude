@@ -390,26 +390,37 @@ export function GenerationModal({
             )}
           </div>
 
-          {/* ── Branch / Token / Auth (non-local repos only) ── */}
+          {/* ── Branch (ALWAYS shown — branch is part of wiki identity) ── */}
+          {/* Phase 4: branch input is no longer hidden when no token is
+              needed. Each (repo, branch) pair is a distinct wiki, so
+              the user must always be able to choose a different branch
+              to onboard the same repo on a new branch. */}
+          <div className="px-5 py-4 border-b border-[var(--border-color)]">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)] mb-3">
+              Branch
+            </h4>
+            <div className="flex items-center gap-3">
+              <label htmlFor="gen-branch" className="text-sm text-[var(--foreground)] whitespace-nowrap">Branch</label>
+              <input
+                id="gen-branch"
+                type="text"
+                value={branch}
+                onChange={(e) => onBranchChange?.(e.target.value)}
+                placeholder="default"
+                className="input-japanese w-40 px-3 py-1.5 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
+              />
+              <span className="text-xs text-[var(--muted)]">
+                Leave empty for the repo&apos;s default branch. Different branches = separate wikis.
+              </span>
+            </div>
+          </div>
+
+          {/* ── Token / Auth (non-local repos only) ── */}
           {(showTokenInput || authRequired || isAuthLoading) && (
             <div className="px-5 py-4 border-b border-[var(--border-color)]">
               <h4 className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)] mb-3">
                 Access
               </h4>
-              {showTokenInput && (
-                <div className="flex items-center gap-3 mb-3">
-                  <label htmlFor="gen-branch" className="text-sm text-[var(--foreground)] whitespace-nowrap">Branch</label>
-                  <input
-                    id="gen-branch"
-                    type="text"
-                    value={branch}
-                    onChange={(e) => onBranchChange?.(e.target.value)}
-                    placeholder="default"
-                    className="input-japanese w-40 px-3 py-1.5 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
-                  />
-                  <span className="text-xs text-[var(--muted)]">Leave empty for remote default</span>
-                </div>
-              )}
               {showTokenInput && !localToken && (
                 <div className="mb-3 px-3 py-2 rounded-md bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs">
                   A personal access token is required for private repositories. Enter it below, or leave empty for public repos.
