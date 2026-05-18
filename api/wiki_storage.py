@@ -506,14 +506,20 @@ def save_file_filters(
 
 def load_file_filters(
     owner: str, repo: str, repo_type: str, language: str,
+    branch: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Read file_filters from generation.yaml."""
+    """Read file_filters from generation.yaml.
+
+    Phase 4 fix: branch-aware. Without `branch`, this would read from
+    the legacy 4-part storage dir and return None for branch-aware
+    wikis, leaving the regen modal's file-filter inputs blank.
+    """
     try:
         import yaml as _yaml
     except ImportError:
         return None
 
-    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
     gen_path = os.path.join(storage_dir, "generation.yaml")
     if os.path.isfile(gen_path):
         try:
@@ -922,7 +928,7 @@ def read_full_wiki_multi(
         "git": gen.get("git"),
         "guidance_used": guidance_used,
         "multi_module": True,
-        "file_filters": load_file_filters(owner, repo, repo_type, language),
+        "file_filters": load_file_filters(owner, repo, repo_type, language, branch),
     }
 
 

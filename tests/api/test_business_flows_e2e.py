@@ -685,6 +685,50 @@ async def test_f38_main_vs_master_distinct_keys(stack, tmp_path):
 # F16 — list-all wikis enumerates one entry per (repo, branch)
 # ===========================================================================
 
+async def test_file_filters_round_trip_branch_aware(stack, tmp_path):
+    """Regression: `load_file_filters` was branch-blind, returning None
+    for branch-aware wikis. The regen modal needs `file_filters` in the
+    /api/wiki_cache GET response to prefill the user's previous
+    excluded_dirs / included_files inputs.
+    """
+    from api import wiki_storage
+    client = stack["client"]
+    repo = _make_two_branch_repo(tmp_path)
+
+    # Generate + save distinct filters for each branch.
+    for branch, dirs in [("main", "vendor\nnode_modules"),
+                         ("release/7.6", "build\n.next")]:
+        r = await client.post("/api/wiki/generate", json={
+            "owner": "alice", "repo": "fixture-repo", "repo_type": "local",
+            "language": "en", "provider": "claude-code-subscription",
+            "local_path": str(repo), "branch": branch,
+            "excluded_dirs": dirs,
+            "excluded_files": "*.log",
+        })
+        assert r.status_code == 200, r.text
+        await _wait_status(client, r.json()["job_id"], {"completed"})
+
+    # /api/wiki_cache returns the right filters for each branch.
+    r_main = await client.get("/api/wiki_cache", params={
+        "owner": "alice", "repo": "fixture-repo", "repo_type": "local",
+        "language": "en", "branch": "main",
+    })
+    r_76 = await client.get("/api/wiki_cache", params={
+        "owner": "alice", "repo": "fixture-repo", "repo_type": "local",
+        "language": "en", "branch": "release/7.6",
+    })
+    assert r_main.status_code == 200 and r_76.status_code == 200
+    body_main = r_main.json()
+    body_76 = r_76.json()
+    assert body_main is not None and body_76 is not None
+    ff_main = body_main.get("file_filters") or {}
+    ff_76 = body_76.get("file_filters") or {}
+    assert ff_main.get("excluded_dirs") == "vendor\nnode_modules", ff_main
+    assert ff_76.get("excluded_dirs") == "build\n.next", ff_76
+    # Cross-leak guard: main's filters are NOT 7.6's.
+    assert ff_main.get("excluded_dirs") != ff_76.get("excluded_dirs")
+
+
 async def test_processed_projects_carries_branch_and_resolves_correct_dir(
     stack, tmp_path,
 ):

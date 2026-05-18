@@ -389,17 +389,16 @@ export default function RepoWikiPage() {
   // attach, AutoUpdateCard schedule queries) onto the NEW branch's
   // identity immediately.
   //
-  // codex round 4 finding #2: when `(effectiveRepoInfo, language,
-  // branch, branchOverride)` changes, CLEAR `effectiveRepoKey` to ''
-  // BEFORE the async resolve fires. Without this, downstream
-  // consumers would briefly use the previous branch's key during
-  // the resolve window (active-job attach, secret prefill,
-  // AutoUpdateCard schedule queries). All consumers are already
-  // gated on a non-empty `effectiveRepoKey`, so clearing to '' is
-  // fail-closed.
+  // Earlier we cleared `effectiveRepoKey` to '' on every dep change
+  // to avoid a transient stale-key window — but that hid the
+  // AutoUpdateCard during every transition (the card is gated on a
+  // non-empty key). The branch-change useEffect ALREADY resets the
+  // wiki content and reloads, so any briefly-stale key only affects
+  // the AutoUpdateCard's schedule query for ~one resolve round-trip;
+  // we keep the previous key during the gap so the card stays
+  // visible and update on success.
   useEffect(() => {
     let cancelled = false;
-    setEffectiveRepoKey('');  // fail-closed during the resolve window
     (async () => {
       try {
         const reqB = (branchOverride ?? branch ?? '').trim();
