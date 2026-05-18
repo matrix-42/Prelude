@@ -9,7 +9,7 @@ Job lifecycle:
 Pipeline phases (in run_wiki_generation):
   Phase 1: Code analysis (programmatic)         → wiki_analysis.analyze_codebase()
   Phase 2: Cross-module callgraph (programmatic) → wiki_analysis.analyze_callgraph()
-  Phase 3: Wiki structure planning (1 LLM)       → wiki_llm.call_llm() + wiki_analysis.parse_wiki_structure_xml()
+  Phase 3: Wiki structure planning (1 LLM)       → wiki_llm.call_llm() + wiki_analysis.parse_wiki_structure_json()
   Phase 4: Per-page generation (4 LLM per page)  → wiki_llm.deep_generate_page()
   Phase 5: Cross-reference synthesis (4 LLM)     → wiki_llm.generate_cross_references()
   Phase 6: Revision pass (2 LLM per page)        → wiki_llm._revise_all_pages()
@@ -52,7 +52,7 @@ from api.job_model import RateLimitError, RetryableError
 from api.wiki_analysis import (
     analyze_codebase,
     fetch_local_repo_structure,
-    parse_wiki_structure_xml,
+    parse_wiki_structure_json,
 )
 from api.wiki_llm import (
     call_llm,
@@ -626,16 +626,15 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             composed_prompt = append_guidance(structure_prompt, job.guidance)
             # Extra-strong reminder appended on retry — claude-code-subscription
             # occasionally thinks it's "continuing" a prior response and skips
-            # the opening <wiki_structure> tag entirely.
+            # the opening `{` of the JSON object entirely.
             retry_reminder = (
                 "\n\n---\n\n"
                 "IMPORTANT: This is a fresh, standalone response. There is no "
                 "prior truncated output to continue. Your response MUST begin "
-                "with the literal characters `<wiki_structure>` on the first "
-                "line (optionally preceded only by a ```xml fence). Do NOT "
-                "start with commentary, narration, or phrases like "
-                "'Continuing from...' or 'Here is the XML'. Output ONLY the "
-                "XML."
+                "with the literal character `{` on the first line and end with "
+                "`}`. Output ONLY the JSON object — no Markdown fences, no "
+                "narration, no phrases like 'Continuing from...' or 'Here is "
+                "the JSON'. Just the JSON object."
             )
 
             MAX_ATTEMPTS = 3
@@ -644,14 +643,14 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             for attempt in range(1, MAX_ATTEMPTS + 1):
                 prompt_this_try = composed_prompt + (retry_reminder if attempt > 1 else "")
                 # effort=max gives the CLI a larger per-message output budget
-                # (structure XML for 30+ pages can exceed the default cap).
-                xml_response = await call_llm(
+                # (structure JSON for 30+ pages can exceed the default cap).
+                json_response = await call_llm(
                     request.provider, request.model, prompt_this_try,
                     effort="max",
                 )
                 logger.info(
                     f"[{job_id}] Structure LLM response (attempt {attempt}/{MAX_ATTEMPTS}): "
-                    f"{len(xml_response)} chars"
+                    f"{len(json_response)} chars"
                 )
 
                 # Save raw response for debug — overwritten each attempt.
@@ -661,36 +660,38 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                                         getattr(job, "branch", None)), "debug"
                     )
                     os.makedirs(debug_dir, exist_ok=True)
-                    with open(os.path.join(debug_dir, "structure_response.xml"), "w", encoding="utf-8") as _f:
-                        _f.write(xml_response)
+                    with open(os.path.join(debug_dir, "structure_response.json"), "w", encoding="utf-8") as _f:
+                        _f.write(json_response)
                 except Exception as _e:
                     logger.debug(f"[{job_id}] Failed to save structure response: {_e}")
 
                 # Cheap up-front sanity check — if the response body doesn't
-                # contain an opening <wiki_structure> tag at all, the LLM
-                # truncated the front and retry is the right move.
-                stripped = xml_response.strip()
+                # have an opening `{` near the start (after optional ```json
+                # fence), the LLM truncated the front and retry is the right
+                # move.
+                stripped = json_response.strip()
                 if stripped.startswith("```"):
-                    stripped = re.sub(r'^```\w*\n?', '', stripped)
-                has_open_tag = stripped.lstrip().startswith("<wiki_structure>")
-                if not has_open_tag:
+                    stripped = re.sub(r'^```\w*\n?', '', stripped).strip()
+                if not stripped.startswith("{"):
                     logger.warning(
                         f"[{job_id}] Attempt {attempt}: response missing opening "
-                        f"<wiki_structure> tag (head={stripped[:120]!r}). Retrying."
+                        f"`{{` (head={stripped[:120]!r}). Retrying."
                     )
-                    last_error = ValueError("missing <wiki_structure> opening tag")
+                    last_error = ValueError("missing opening `{`")
                     continue
 
                 try:
-                    # Only the large tier produces <section> tags (via
+                    # Only the large tier produces sections (via
                     # structure_format_comprehensive.md). Small/medium use
                     # the concise format with pages only.
-                    wiki_structure = parse_wiki_structure_xml(xml_response, expect_sections=(request.tier == "large"))
+                    wiki_structure = parse_wiki_structure_json(
+                        json_response, expect_sections=(request.tier == "large"),
+                    )
                     break  # success
                 except Exception as e:
                     last_error = e
-                    head = xml_response[:500].replace("\n", " ")
-                    tail = xml_response[-500:].replace("\n", " ")
+                    head = json_response[:500].replace("\n", " ")
+                    tail = json_response[-500:].replace("\n", " ")
                     logger.error(f"[{job_id}] Attempt {attempt} parse failed: {e}")
                     logger.error(f"[{job_id}]   head: {head}")
                     logger.error(f"[{job_id}]   tail: {tail}")

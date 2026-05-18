@@ -311,6 +311,116 @@ def parse_wiki_structure_xml(xml_text: str, expect_sections: bool) -> Dict[str, 
 
 
 # ---------------------------------------------------------------------------
+# JSON parser for wiki structure (replaces XML; less prone to truncation
+# because the LLM is far more reliable with JSON syntax + Markdown code
+# fence stripping is trivial)
+# ---------------------------------------------------------------------------
+
+def parse_wiki_structure_json(
+    json_text: str, expect_sections: bool,
+) -> Dict[str, Any]:
+    """Parse the JSON wiki structure response into the same dict shape
+    `parse_wiki_structure_xml` returns. The LLM is asked to return ONLY
+    a JSON object (no fences, no narration); we still strip Markdown
+    code fences defensively and slice from the first `{` to the last
+    `}` so a stray prefix / suffix doesn't break us.
+
+    Raises ValueError on unrecoverable parse failure.
+    """
+    import json as _json
+
+    text = (json_text or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```\w*\n?", "", text)
+        text = re.sub(r"\n?```$", "", text)
+    # Slice to the JSON span — handles trailing prose / partial fences.
+    first = text.find("{")
+    last = text.rfind("}")
+    if first == -1 or last == -1 or last < first:
+        raise ValueError("no JSON object found in response")
+    payload = text[first : last + 1]
+
+    try:
+        data = _json.loads(payload)
+    except _json.JSONDecodeError as e:
+        raise ValueError(f"invalid JSON: {e}")
+
+    if not isinstance(data, dict):
+        raise ValueError(f"top-level JSON must be an object, got {type(data).__name__}")
+
+    title = str(data.get("title") or "Wiki")
+    description = str(data.get("description") or "")
+
+    pages_in = data.get("pages") or []
+    if not isinstance(pages_in, list):
+        raise ValueError("`pages` must be an array")
+
+    pages: List[Dict[str, Any]] = []
+    for i, p in enumerate(pages_in):
+        if not isinstance(p, dict):
+            continue
+        page_id = str(p.get("id") or f"page-{i + 1}")
+        page_title = str(p.get("title") or f"Page {i + 1}")
+        page_desc = str(p.get("description") or "")
+        importance = str(p.get("importance") or "medium")
+        # Accept both camelCase and snake_case for file_paths / related_pages
+        # since past XML used <file_path> and <related>. We accept either
+        # to give the LLM some forgiveness, but the prompt asks for
+        # snake_case `file_paths` + `related_pages`.
+        fp = p.get("file_paths") or p.get("filePaths") or []
+        rel = p.get("related_pages") or p.get("relatedPages") or []
+        pkgs = p.get("packages") or []
+        parent = p.get("parent_section") or p.get("parentId") or None
+
+        pages.append({
+            "id": page_id,
+            "title": page_title,
+            "description": page_desc,
+            "content": "",
+            "filePaths": [str(x) for x in fp if x],
+            "importance": importance,
+            "relatedPages": [str(x) for x in rel if x],
+            "packages": [str(x) for x in pkgs if x],
+            "parentId": str(parent) if parent else None,
+        })
+
+    sections: List[Dict[str, Any]] = []
+    root_sections: List[str] = []
+    if expect_sections:
+        sections_in = data.get("sections") or []
+        if not isinstance(sections_in, list):
+            raise ValueError("`sections` must be an array (or omitted)")
+        for i, s in enumerate(sections_in):
+            if not isinstance(s, dict):
+                continue
+            section_id = str(s.get("id") or f"section-{i + 1}")
+            section_title = str(s.get("title") or "")
+            page_refs = s.get("pages") or []
+            sub_refs = s.get("subsections") or []
+            sections.append({
+                "id": section_id,
+                "title": section_title,
+                "pages": [str(x) for x in page_refs if x],
+                "subsections": [str(x) for x in sub_refs if x],
+            })
+
+        all_sub_refs = set()
+        for s in sections:
+            for sr in (s.get("subsections") or []):
+                all_sub_refs.add(sr)
+        root_sections = [s["id"] for s in sections if s["id"] not in all_sub_refs]
+
+    return {
+        "id": f"{title.lower().replace(' ', '-')[:30]}",
+        "title": title,
+        "description": description,
+        "pages": pages,
+        "sections": sections if sections else None,
+        "rootSections": root_sections if root_sections else None,
+    }
+
+
+# ---------------------------------------------------------------------------
 # File reading helpers (used by deep page generation)
 # ---------------------------------------------------------------------------
 
