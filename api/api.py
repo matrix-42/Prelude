@@ -1052,6 +1052,25 @@ async def trigger_job(job_type: str, body: _TriggerBody):
         # Malformed repo_key — let the handler surface the error.
         pass
 
+    # Phase 4 (live demo finding): when the caller passed a 5-part
+    # branch-aware repo_key but no `branch` in body / schedule / history
+    # (e.g. AutoUpdateCard "Run now" with only `{repo_key}` after the
+    # schedule was created without `params.branch`), recover the
+    # human-readable branch from `generation.yaml` so the trigger
+    # doesn't fail with "no resolvable branch". The hashed segment in
+    # the 5-part key is one-way, but generation.yaml carries the raw
+    # name. Best-effort: if recovery fails, the existing branch-check
+    # below still surfaces a clear error.
+    from api.job_model import _try_split_5part as _ts5
+    if _ts5(body.repo_key) is not None:
+        try:
+            from api import wiki_storage as _ws_local
+            recovered = _ws_local.branch_for_key(body.repo_key)
+            if recovered:
+                derived["branch"] = recovered
+        except Exception:
+            pass
+
     # `local_path` (and any other site-specific fields like
     # `excluded_dirs`, `custom_guidance`) are not derivable. Pull
     # them from the most-recent job for this repo_key — that job's

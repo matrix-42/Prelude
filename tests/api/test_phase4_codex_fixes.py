@@ -345,6 +345,69 @@ async def test_e_stale_update_trigger_rejects_4part_repo_key(
     assert "5-part" in resp.text
 
 
+async def test_e_stale_update_trigger_recovers_branch_from_generation_yaml(
+    lifespan_client, tmp_path,
+):
+    """Live-demo regression: when the caller sends only `{repo_key}` for
+    a 5-part branch-aware key and there is no `branch` in body /
+    schedule params / history, the trigger MUST recover the branch from
+    `generation.yaml` on disk via `branch_for_key`. Otherwise
+    AutoUpdateCard's "Run now" 400s after the schedule was created
+    without `params.branch` (the live demo hit this).
+    """
+    from api.job_model import JobType, make_repo_key
+    from api import wiki_storage
+    # Force-register STALE_UPDATE handler (Python import cache between
+    # tests means the side-effect import is a no-op on the second test).
+    from api import jobs as jobs_pkg
+    import api.jobs.stale_update  # noqa: F401
+    from api.jobs.stale_update import handle_stale_update
+    jobs_pkg.JOB_HANDLERS[JobType.STALE_UPDATE] = handle_stale_update
+
+    client = lifespan_client["client"]
+    app = lifespan_client["app"]
+
+    captured: dict = {}
+    proceed = asyncio.Event()
+
+    async def stub(job, _store):
+        captured["repo_key"] = job.repo_key
+        captured["params"] = job.params_dict()
+        await proceed.wait()
+    jobs_pkg.JOB_HANDLERS[JobType.STALE_UPDATE] = stub
+
+    # Seed a 5-part storage dir whose generation.yaml carries the
+    # human-readable branch.
+    storage_dir = wiki_storage.get_storage_dir(
+        "alice", "fixture", "local", "en", "release/7.6",
+    )
+    Path(storage_dir).mkdir(parents=True, exist_ok=True)
+    wiki_storage.update_generation_yaml_safe(
+        storage_dir, updates={"init": {
+            "owner": "alice", "repo": "fixture", "repo_type": "local",
+            "language": "en", "branch": "release/7.6",
+        }},
+    )
+    key_5p = make_repo_key("local", "alice", "fixture", "en", "release/7.6")
+
+    # No body params, no schedule, no history — just the 5-part key.
+    resp = await client.post(
+        "/api/jobs/trigger/STALE_UPDATE",
+        json={"repo_key": key_5p},
+    )
+    assert resp.status_code == 200, resp.text
+
+    for _ in range(40):
+        if "params" in captured:
+            break
+        await asyncio.sleep(0.05)
+    assert captured["params"]["branch"] == "release/7.6", (
+        f"branch was not recovered from generation.yaml; "
+        f"got {captured['params'].get('branch')!r}"
+    )
+    proceed.set()
+
+
 async def test_e_stale_update_trigger_400_when_no_branch_resolvable(
     lifespan_client,
 ):
