@@ -242,22 +242,29 @@ async def test_no_history_no_schedule_only_repo_key_still_runs(lifespan_client):
     # If history-derivation requires a prior job, this might 4xx —
     # documenting the actual contract. If it 200s, params should at
     # least carry the repo_key-derived fields.
-    if resp.status_code == 200:
-        await _wait_captured(captured)
-        p = captured["params"]
-        # repo_key parses into these four — they must appear.
-        assert p["owner"] == OWNER
-        assert p["repo"] == REPO
-        assert p["repo_type"] == REPO_TYPE
-        assert p["language"] == LANG
+    #
+    # `proceed.set()` MUST run on every path: if a job was created its
+    # stub handler is blocked on `proceed.wait()`. Leaving it blocked
+    # leaks a RUNNING job into lifespan teardown; with a short shutdown
+    # grace that dangling task races the next test (RUNNING->RUNNING).
+    try:
+        if resp.status_code == 200:
+            await _wait_captured(captured)
+            p = captured["params"]
+            # repo_key parses into these four — they must appear.
+            assert p["owner"] == OWNER
+            assert p["repo"] == REPO
+            assert p["repo_type"] == REPO_TYPE
+            assert p["language"] == LANG
+        else:
+            # Some 4xx is also defensible (no-data-to-fall-back-to);
+            # the alternative is to reject up-front rather than crash later.
+            assert resp.status_code in (400, 422), (
+                f"unexpected status {resp.status_code} on first-trigger "
+                f"with no history; expected 200 or 400/422"
+            )
+    finally:
         proceed.set()
-    else:
-        # Some 4xx is also defensible (no-data-to-fall-back-to);
-        # the alternative is to reject up-front rather than crash later.
-        assert resp.status_code in (400, 422), (
-            f"unexpected status {resp.status_code} on first-trigger "
-            f"with no history; expected 200 or 400/422"
-        )
 
 
 # ---------------------------------------------------------------------------

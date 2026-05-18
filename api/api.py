@@ -50,7 +50,14 @@ async def lifespan(_app: "FastAPI"):
         from api.jobs import _test_stubs
         _test_stubs.install_from_env()
 
-    grace = int(os.environ.get("PRELUDE_SHUTDOWN_GRACE_SECONDS", "300"))
+    # Default 15s — NOT a "wait for the job to finish" budget. executor.shutdown()
+    # waits on the whole job task (a wiki job is hours: many modules × pages ×
+    # LLM rounds), so it can never drain inside any restart window. Resume is
+    # safe unconditionally via the rescue path (job_executor.py: cancel →
+    # PENDING(URGENT) + reconcile_on_startup always-rescue). 15s only needs to
+    # cover clean task unwind so the in-flight round-cache file closes properly.
+    # The env override exists for tests (which may want 0 or a large value).
+    grace = int(os.environ.get("PRELUDE_SHUTDOWN_GRACE_SECONDS", "15"))
 
     store = JobStore()
     await store.reconcile_on_startup()
@@ -765,6 +772,7 @@ class _TriggerBody(_JobsBaseModel):
     repo_key: str
     params: Optional[Dict[str, Any]] = None
     priority: Optional[str] = None  # "URGENT" | "HIGH" | "NORMAL"
+    force_rebuild: bool = False  # purge all wiki artifacts before triggering
 
 
 @app.post("/api/jobs/trigger/{job_type}")
@@ -858,6 +866,29 @@ async def trigger_job(job_type: str, body: _TriggerBody):
             "PRELUDE_DEFAULT_PROVIDER", "claude-code-subscription",
         )
 
+    # force_rebuild: cancel any active job, purge the cache, then create fresh.
+    # Also pop from merged_params in case it leaked in via body.params.
+    merged_params.pop("force_rebuild", None)
+    if body.force_rebuild:
+        for active_job in await store.get_active_jobs(jt, body.repo_key):
+            try:
+                await wiki_cancel(active_job.job_id)
+            except Exception:
+                pass
+            # Force DB transition immediately so create_job doesn't see it as active
+            try:
+                from api.job_model import now_aware as _now_aware
+                await store.transition(active_job.job_id, JobStatus.CANCELLED,
+                                       completed_at=_now_aware())
+            except Exception:
+                pass
+        from api.jobs.generate_wiki import _purge_repo_artifacts
+        try:
+            rt, ow, rp, lg = parse_repo_key(body.repo_key)
+            _purge_repo_artifacts(rt, ow, rp, lg)
+        except Exception:
+            pass  # malformed repo_key — let the handler surface the error
+
     priority_map = {
         "URGENT": Priority.URGENT,
         "HIGH":   Priority.HIGH,
@@ -899,6 +930,7 @@ async def resume_job(job_id: str):
             detail=f"Only RATE_LIMITED jobs can be resumed (status={job.status.value})",
         )
     try:
+        await store.set_provider_available(job.provider)
         await store.transition(
             job_id, JobStatus.PENDING, priority=Priority.URGENT,
         )

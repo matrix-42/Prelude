@@ -269,12 +269,23 @@ def has_revised_marker(
 
 def touch_revised_marker(
     owner: str, repo: str, repo_type: str, language: str, page_id: str,
+    reason: str = "revised",
 ) -> None:
+    """Mark a page as Phase-6-complete.
+
+    `reason` is written into the marker so callers can distinguish an
+    actually-revised page ("revised") from one where revision was
+    legitimately a no-op ("skipped:no-neighbors" — no callgraph neighbors,
+    e.g. TS/Angular modules the Java callgraph can't model). has_revised_marker
+    stays existence-only, so the resume-completeness check is unaffected; a
+    future TS-callgraph improvement can grep for "skipped:no-neighbors" to
+    reprocess exactly those pages without a force-rebuild.
+    """
     rounds_dir = get_rounds_dir(owner, repo, repo_type, language, page_id)
     os.makedirs(rounds_dir, exist_ok=True)
     path = os.path.join(rounds_dir, "revised.marker")
     with open(path, 'w', encoding='utf-8') as f:
-        f.write("")
+        f.write(reason)
 
 
 def save_manifest(

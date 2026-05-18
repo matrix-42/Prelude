@@ -23,6 +23,7 @@ All storage helpers live in api/wiki_storage.py
 
 import asyncio
 import contextvars
+import json
 import logging
 import os
 import re
@@ -482,7 +483,18 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
         # ---- Auto-resume: check storage for partial results ----
         resumed = False
         try:
-            manifest = wiki_storage.read_manifest(job.owner, job.repo, job.repo_type, job.language)
+            # Read manifest.json directly — NOT the synthesizing read_manifest()
+            # which scans pages on disk and returns the wrong page count on resume.
+            _manifest_path = wiki_storage.get_manifest_path(
+                job.owner, job.repo, job.repo_type, job.language
+            )
+            manifest: Optional[Dict[str, Any]] = None
+            if os.path.isfile(_manifest_path):
+                try:
+                    with open(_manifest_path, encoding="utf-8") as _mf:
+                        manifest = json.load(_mf)
+                except Exception as _me:
+                    logger.warning(f"[{job_id}] Failed to read manifest.json: {_me}")
             if manifest and manifest.get("wiki_structure"):
                 wiki_structure = manifest["wiki_structure"]
                 total_pages = len(wiki_structure.get("pages", []))

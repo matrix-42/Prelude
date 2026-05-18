@@ -269,6 +269,75 @@ async def test_poison_pill_routes_to_failed(store):
     assert final.error == "poison_pill"
 
 
+async def _accumulate_requeues(store, job_id, n):
+    """Drive n rate-limit requeues with NO progress in between, so
+    requeue_count climbs to n (each below the cap)."""
+    for _ in range(n):
+        await store.transition(job_id, JobStatus.RUNNING)
+        await store.transition(
+            job_id, JobStatus.RATE_LIMITED,
+            resume_context={}, retry_at=now_aware() + timedelta(hours=1),
+        )
+        await store.transition(job_id, JobStatus.PENDING)
+
+
+async def test_page_progress_resets_requeue_count(store):
+    """A new completed page proves the job is healthy, not a crash loop —
+    update_progress clears the accumulated poison-pill strikes."""
+    job = await _new_job(store)
+    await _accumulate_requeues(store, job.job_id, 3)
+    assert (await store.get_job(job.job_id)).requeue_count == 3
+
+    await store.update_progress(job.job_id, JobProgress(pages_completed=1))
+    assert (await store.get_job(job.job_id)).requeue_count == 0
+
+
+async def test_step_progress_resets_requeue_count(store):
+    """Phase progress (steps_done) also counts as forward progress — covers
+    the pre-first-page phases and non-paged job types."""
+    job = await _new_job(store)
+    await _accumulate_requeues(store, job.job_id, 3)
+    assert (await store.get_job(job.job_id)).requeue_count == 3
+
+    await store.update_progress(job.job_id, JobProgress(steps_done=1))
+    assert (await store.get_job(job.job_id)).requeue_count == 0
+
+
+async def test_no_forward_progress_does_not_reset_requeue_count(store):
+    """A stuck job (progress flat — same/zero pages and steps) must NOT
+    reset; its strikes are preserved so it still poison-pills at the cap."""
+    job = await _new_job(store)
+    await _accumulate_requeues(store, job.job_id, 3)
+    assert (await store.get_job(job.job_id)).requeue_count == 3
+
+    # Non-advancing snapshot (zeros) — must be a no-op for requeue_count.
+    await store.update_progress(job.job_id, JobProgress())
+    assert (await store.get_job(job.job_id)).requeue_count == 3
+
+
+async def test_no_progress_still_poison_pills(store):
+    """Protection intact: rapid requeues with no forward progress still
+    accumulate and FAIL at the cap."""
+    job = await _new_job(store)
+    for _ in range(POISON_PILL_CAP):
+        await store.transition(job.job_id, JobStatus.RUNNING)
+        await store.transition(
+            job.job_id, JobStatus.RATE_LIMITED,
+            resume_context={}, retry_at=now_aware() + timedelta(hours=1),
+        )
+        await store.transition(job.job_id, JobStatus.PENDING)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await store.transition(
+        job.job_id, JobStatus.RATE_LIMITED,
+        resume_context={}, retry_at=now_aware() + timedelta(hours=1),
+    )
+    with pytest.raises(PoisonPillError):
+        await store.transition(job.job_id, JobStatus.PENDING)
+    final = await store.get_job(job.job_id)
+    assert final.status == JobStatus.FAILED
+    assert final.error == "poison_pill"
+
+
 async def test_retry_max_routes_to_failed(store):
     job = await _new_job(store)
     for _ in range(RETRY_MAX):

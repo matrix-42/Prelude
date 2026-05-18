@@ -481,8 +481,44 @@ class JobStore:
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute("UPDATE jobs SET progress = ? WHERE job_id = ?",
-                             (raw, job_id))
+                # Poison-pill reset: a job that demonstrably moves forward
+                # (a new page completed, or a new pipeline phase reached) is
+                # healthy, not a crash-loop — clear its accumulated requeue
+                # strikes so external interruptions (nightly rate-limit reset,
+                # operator restarts) over a long job never falsely FAIL it.
+                # Compared against the *stored* snapshot, so a post-restart
+                # transient 0 (< stored) is a no-op, and a job stuck on the
+                # same page (== stored, not >) never resets and is still
+                # caught at POISON_PILL_CAP.
+                row = conn.execute(
+                    "SELECT progress, requeue_count FROM jobs WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                clear_requeue = False
+                if row is not None and (row["requeue_count"] or 0) > 0:
+                    prev_pages, prev_steps = 0, 0
+                    if row["progress"]:
+                        try:
+                            prev = JobProgress.from_json(row["progress"])
+                            prev_pages = prev.pages_completed or 0
+                            prev_steps = prev.steps_done or 0
+                        except Exception:
+                            pass
+                    if ((progress.pages_completed or 0) > prev_pages
+                            or (progress.steps_done or 0) > prev_steps):
+                        clear_requeue = True
+
+                if clear_requeue:
+                    conn.execute(
+                        "UPDATE jobs SET progress = ?, requeue_count = 0 "
+                        "WHERE job_id = ?",
+                        (raw, job_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE jobs SET progress = ? WHERE job_id = ?",
+                        (raw, job_id),
+                    )
                 conn.execute(
                     "INSERT INTO job_events (job_id, ts, kind, payload) "
                     "VALUES (?, ?, 'progress', ?)",

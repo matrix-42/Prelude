@@ -171,3 +171,77 @@ async def test_non_silent_unknown_failure_still_runtime_error(monkeypatch):
     assert "bad config" in str(exc_info.value)
     # MAX_RETRIES=2 in wiki_llm; both attempts ran.
     assert call_count["n"] == 2
+
+
+_API_500_JSON = (
+    '{"type":"result","subtype":"success","is_error":true,'
+    '"api_error_status":500,"duration_ms":5452,'
+    '"result":"API Error: 500 Internal server error. This is a '
+    'server-side issue, usually temporary."}'
+)
+
+
+async def test_5xx_exit1_classified_as_retryable(monkeypatch):
+    """Transient API 5xx on exit 1 → RetryableError (executor backs off and
+    auto-retries) instead of RuntimeError (terminal FAIL + manual retry).
+    Regression: f5d3de90 failed on a 500 after 34/107 pages, 2026-05-16."""
+    from api import wiki_llm
+    from api.job_model import RetryableError
+
+    async def _noop(*a, **k):
+        return None
+    monkeypatch.setattr(wiki_llm.asyncio, "sleep", _noop)
+
+    call_count = {"n": 0}
+
+    class _FakePopen:
+        def __init__(self, *a, **kw):
+            self.returncode = 1
+        def poll(self): return self.returncode
+        def terminate(self): pass
+        def kill(self): pass
+        def wait(self, timeout=None): return self.returncode
+        def communicate(self, input=None, timeout=None):
+            call_count["n"] += 1
+            return (_API_500_JSON, "")
+
+    monkeypatch.setattr("subprocess.Popen", _FakePopen)
+
+    with pytest.raises(RetryableError) as exc_info:
+        await wiki_llm.call_llm(
+            provider="claude-code-subscription",
+            model="sonnet",
+            prompt="anything",
+        )
+    assert "transient server error" in str(exc_info.value).lower()
+    assert call_count["n"] == 2  # both local attempts ran, then RetryableError
+
+
+async def test_5xx_envelope_exit0_classified_as_retryable(monkeypatch):
+    """Exit 0 but is_error=true with a 5xx in the JSON envelope must NOT be
+    written into the wiki as page content — classify as RetryableError."""
+    from api import wiki_llm
+    from api.job_model import RetryableError
+
+    async def _noop(*a, **k):
+        return None
+    monkeypatch.setattr(wiki_llm.asyncio, "sleep", _noop)
+
+    class _FakePopen:
+        def __init__(self, *a, **kw):
+            self.returncode = 0
+        def poll(self): return self.returncode
+        def terminate(self): pass
+        def kill(self): pass
+        def wait(self, timeout=None): return self.returncode
+        def communicate(self, input=None, timeout=None):
+            return (_API_500_JSON, "")
+
+    monkeypatch.setattr("subprocess.Popen", _FakePopen)
+
+    with pytest.raises(RetryableError):
+        await wiki_llm.call_llm(
+            provider="claude-code-subscription",
+            model="sonnet",
+            prompt="anything",
+        )

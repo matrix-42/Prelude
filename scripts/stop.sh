@@ -43,10 +43,12 @@ stop_port() {
     [[ -n "$pids" ]] && kill -9 $pids 2>/dev/null || true
 }
 
-# Backend's executor.shutdown() reserves up to ~5 minutes (300s) to drain
-# in-flight LLM handlers and write shutdown_clean=true. We wait 360s to
-# stay above that budget — otherwise SIGKILL fires mid-drain and the
-# next startup's reconcile_on_startup() treats RUNNING jobs as crashes
-# (FAILED, reason=crash_recovery), defeating graceful resume.
-stop_port "$PORT" backend TERM 360
+# Backend's executor.shutdown() default grace is 15s (api/api.py). It does
+# NOT wait for in-flight jobs to finish — a wiki job is hours and can never
+# drain in a restart window. On SIGTERM the in-flight job is cancelled and
+# rescued to PENDING(URGENT); reconcile_on_startup() always-rescues leftover
+# RUNNING rows even on a hard crash, so resume is safe regardless of drain
+# timing. A 20s budget comfortably covers the 15s grace + clean unwind; the
+# SIGKILL escalation below is just a backstop.
+stop_port "$PORT" backend TERM 20
 stop_port "$FRONT_PORT" frontend TERM 30

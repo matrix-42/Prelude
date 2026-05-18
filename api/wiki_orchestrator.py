@@ -155,12 +155,17 @@ def _collect_module_overviews(results: list[dict], wiki_root: Path,
 # ---- sub-module generation -------------------------------------------------
 
 
+_LIVE_PROGRESS_POLL_S = 5  # how often the parent's pages_completed is refreshed
+
+
 async def _generate_module(
     module: dict,
     request: "WikiGenerateRequest",
     repo_path: str,
     wiki_root: Path,
     parent_guidance: str | None = None,
+    parent_job: "WikiJob | None" = None,
+    base_pages: int = 0,
 ) -> dict:
     """Generate wiki for one module and return a result dict.
 
@@ -170,6 +175,13 @@ async def _generate_module(
     LLM lock for its full duration, so a queued sub-job would deadlock
     waiting for that lock. See docs/SCHEDULER.md §"Multi-module
     execution: no sub-jobs".
+
+    If parent_job is given, a background poller keeps
+    parent_job.pages_completed live as
+    base_pages + <this module's sub-job pages_completed> while the module
+    runs (the sub-job advances per page; without this the parent row stays
+    frozen until the whole module finishes — a bad progress UX and it
+    blinds the poison-pill reset that keys off forward progress).
     """
     import uuid as _uuid
     from api import wiki_storage, wiki_modules as wm
@@ -219,6 +231,20 @@ async def _generate_module(
     # module's tree happens to have ≥2 qualifying children.
     from api.wiki_generator import INSIDE_MULTI_MODULE
     from api.job_model import RateLimitError, RetryableError
+    async def _poll_live_progress() -> None:
+        # Mirror the in-flight sub-job's per-page count onto the parent so
+        # the DB (via _mirror_progress_loop, which polls this same parent
+        # object) shows live progress and the poison-pill reset can see it.
+        while True:
+            await asyncio.sleep(_LIVE_PROGRESS_POLL_S)
+            sj = _legacy_jobs.get(legacy_id)
+            if sj is not None:
+                parent_job.pages_completed = base_pages + (sj.pages_completed or 0)
+
+    poller = (
+        asyncio.create_task(_poll_live_progress())
+        if parent_job is not None else None
+    )
     _token = INSIDE_MULTI_MODULE.set(True)
     try:
         try:
@@ -242,6 +268,14 @@ async def _generate_module(
             status = "failed"
             error = str(exc)
     finally:
+        # Stop the poller BEFORE the caller rolls up completed_pages, so it
+        # can't overwrite the parent count with a stale base afterwards.
+        if poller is not None:
+            poller.cancel()
+            try:
+                await poller
+            except (asyncio.CancelledError, Exception):
+                pass
         INSIDE_MULTI_MODULE.reset(_token)
         wiki_storage.clear_storage_dir_override(flat_key)
 
@@ -378,7 +412,8 @@ async def run_multi_module_wiki(
         logger.info(f"[{job_id}] Starting module: {m['display_name']}")
 
         r = await _generate_module(m, request, repo_path, wiki_root,
-                                   parent_guidance=job.guidance or None)
+                                   parent_guidance=job.guidance or None,
+                                   parent_job=job, base_pages=completed_pages)
         results.append(r)
         completed_pages += r["pages_completed"]
         job.pages_completed = completed_pages
