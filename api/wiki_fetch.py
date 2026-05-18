@@ -45,9 +45,28 @@ def _clone_root() -> Path:
     return Path.home() / ".prelude" / "clones"
 
 
-def clone_dir_for(repo_type: str, owner: str, repo: str) -> Path:
-    """Deterministic on-disk location for a cloned repo."""
-    key = f"{repo_type}__{owner}__{repo}"
+def clone_dir_for(
+    repo_type: str, owner: str, repo: str,
+    branch: Optional[str] = None,
+) -> Path:
+    """Deterministic on-disk location for a cloned repo.
+
+    Phase 4 (branch-as-identity): when `branch` is provided, the clone
+    dir is keyed by the 5-part branch-aware repo_key so different
+    branches of the same repo get SEPARATE clones. Without this,
+    onboarding repo X on branch `main` and then on branch `7.6`
+    silently REUSES main's checkout — the wiki for "7.6" ends up
+    generated from main's tree, mislabeled. Bug observed May 2026
+    when the user onboarded fortinac/FortiNAC on 7.6 and got main's
+    content under a 7.6-keyed wikicache dir.
+    """
+    if branch:
+        from api.job_model import make_repo_key as _mk
+        # Use the 5-part repo_key as the clone dir name so it 1:1
+        # matches the wikicache dir for the same (repo, branch) pair.
+        key = _mk(repo_type, owner, repo, "en", branch)
+    else:
+        key = f"{repo_type}__{owner}__{repo}"
     return _clone_root() / key
 
 
@@ -94,7 +113,11 @@ def ensure_repo_local(
     if not repo_url:
         raise ValueError("repo_url is required for non-local repo_type")
 
-    dest = clone_dir_for(repo_type, owner, repo)
+    # Phase 4: per-branch clone dir so branch identity is preserved.
+    # Without `branch` in the key, two branches of the same repo would
+    # silently share a checkout — the second onboard would generate
+    # its wiki from the first branch's tree.
+    dest = clone_dir_for(repo_type, owner, repo, branch=branch)
 
     # Reuse existing checkout unless explicit refresh.
     if dest.exists() and any(dest.iterdir()):

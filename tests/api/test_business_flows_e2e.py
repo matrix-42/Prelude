@@ -766,6 +766,30 @@ async def test_migrate_legacy_repo_dirs_falls_back_to_main_when_no_source(
     assert (cache_root / new_key).is_dir()
 
 
+def test_clone_dir_is_per_branch():
+    """Phase 4 bug: `clone_dir_for` was keyed on (repo_type, owner,
+    repo) — branch-blind. Onboarding repo X on branch `main` then on
+    `7.6` reused main's clone, so the 7.6 wiki was generated from
+    main's tree, mislabeled under the 7.6 wikicache dir.
+
+    Fix: clone dir is now keyed by the 5-part repo_key including
+    branch_id, so each (repo, branch) gets its own checkout.
+    """
+    from api.wiki_fetch import clone_dir_for
+    main = clone_dir_for("github", "fortinac", "FortiNAC", branch="main")
+    rel76 = clone_dir_for("github", "fortinac", "FortiNAC", branch="7.6")
+    assert main != rel76, (
+        "branch-blind clone_dir_for would have collapsed both branches "
+        "onto the same checkout — the exact bug observed in production"
+    )
+    # The name includes the branch_id hash.
+    assert "b-" in str(main) and "b-" in str(rel76)
+    # No-branch call (legacy) returns the old shape — kept for
+    # migration / direct callers that don't yet know the branch.
+    legacy = clone_dir_for("github", "fortinac", "FortiNAC")
+    assert "b-" not in str(legacy)
+
+
 async def test_home_page_existence_detection_two_calls(stack, tmp_path):
     """Regression: the home page's existence-detection probe
     (`/api/branch/canonical` + `/api/wiki_cache?branch=<canonical>`)
