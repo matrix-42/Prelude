@@ -374,3 +374,35 @@ class TestReadFullWikiMultiNavFlattening:
         _write_gen_yaml(d, {"init": {"owner": OWNER, "repo": REPO}})
         data = wiki_storage.read_full_wiki_multi(OWNER, REPO, REPO_TYPE, LANG)
         assert data is None
+
+
+class TestRevisedMarkerReason:
+    """Distinguishable revised.marker: existence semantics unchanged (so the
+    resume-completeness check still works), but the file content records
+    WHY it's marked — so a future TS-callgraph improvement can reprocess
+    just the 'skipped:no-neighbors' pages without a force-rebuild."""
+
+    def _marker_path(self, page_id):
+        return wiki_storage.round_cache_path(
+            OWNER, REPO, REPO_TYPE, LANG, page_id, "revised.marker"
+        )
+
+    def test_default_reason_is_revised(self):
+        wiki_storage.touch_revised_marker(OWNER, REPO, REPO_TYPE, LANG, "page-1")
+        assert wiki_storage.has_revised_marker(
+            OWNER, REPO, REPO_TYPE, LANG, "page-1"
+        )
+        with open(self._marker_path("page-1"), encoding="utf-8") as f:
+            assert f.read() == "revised"
+
+    def test_skip_reason_is_distinguishable_but_still_marked(self):
+        wiki_storage.touch_revised_marker(
+            OWNER, REPO, REPO_TYPE, LANG, "page-2",
+            reason="skipped:no-neighbors",
+        )
+        # Existence check unchanged → resume-completeness still passes.
+        assert wiki_storage.has_revised_marker(
+            OWNER, REPO, REPO_TYPE, LANG, "page-2"
+        )
+        with open(self._marker_path("page-2"), encoding="utf-8") as f:
+            assert f.read() == "skipped:no-neighbors"

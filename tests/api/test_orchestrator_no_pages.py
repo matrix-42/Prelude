@@ -35,7 +35,8 @@ async def test_orchestrator_raises_when_all_modules_produce_zero_pages(
     )
 
     # Stub _generate_module to simulate every module failing.
-    async def fake_generate_module(module, request, repo_path, wiki_root):
+    async def fake_generate_module(module, request, repo_path, wiki_root,
+                                   **kwargs):
         return {
             "module": module,
             "status": "failed",
@@ -96,7 +97,8 @@ async def test_orchestrator_succeeds_when_at_least_one_module_produces_pages(
     )
 
     call_log: list[str] = []
-    async def fake_generate_module(module, request, repo_path, wiki_root):
+    async def fake_generate_module(module, request, repo_path, wiki_root,
+                                   **kwargs):
         call_log.append(module["name"])
         if module["name"] == "ok":
             return {"module": module, "status": "completed",

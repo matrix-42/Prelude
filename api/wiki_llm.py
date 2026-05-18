@@ -109,6 +109,24 @@ def _is_rate_limit(text: str, strict: bool = False) -> bool:
     return any(sig in lo for sig in signals)
 
 
+# Transient server-side failures the CLI surfaces (HTTP 5xx). These are
+# retryable — re-queue the job with backoff instead of failing it outright.
+# 429/529 are handled as rate-limit above and take precedence. Applied only
+# to CLI error/envelope text (never to generated page content), so the
+# prose phrases below can't false-positive on a wiki that documents servers.
+TRANSIENT_5XX_SIGNALS: tuple[str, ...] = (
+    "api error: 500", "api error: 502", "api error: 503", "api error: 504",
+    "internal server error", "bad gateway", "service unavailable",
+    "gateway timeout", "server-side issue",
+)
+
+
+def _is_transient_5xx(text: str) -> bool:
+    if not text:
+        return False
+    return any(sig in text.lower() for sig in TRANSIENT_5XX_SIGNALS)
+
+
 async def call_llm(
     provider: str,
     model: str,
@@ -139,7 +157,7 @@ async def call_llm(
         )
 
     import subprocess
-    from api.job_model import RateLimitError
+    from api.job_model import RateLimitError, RetryableError
 
     cli_model = model or "sonnet"
     CLI_TIMEOUT = 600
@@ -148,7 +166,7 @@ async def call_llm(
     cli_cmd = [
         "claude", "-p",
         "--model", cli_model,
-        "--output-format", "text",
+        "--output-format", "json",
         "--allowedTools", "Read", "Grep", "Glob",
     ]
     if effort:
@@ -239,12 +257,72 @@ async def call_llm(
                     )
                     await asyncio.sleep(5)
                     continue
+                # Transient server-side error (HTTP 5xx). Hand it to the
+                # executor as RetryableError so the whole job backs off and
+                # auto-retries (retry_count up to PRELUDE_RETRY_MAX) instead
+                # of failing terminally and needing a manual re-trigger.
+                if _is_transient_5xx(combined):
+                    raise RetryableError(
+                        f"Claude Code CLI transient server error (exit {rc}) "
+                        f"after {MAX_RETRIES} attempts: {error_msg}"
+                    )
                 raise RuntimeError(
                     f"Claude Code CLI failed after {MAX_RETRIES} attempts "
                     f"(exit {rc}): {error_msg}"
                 )
 
-            response_text = stdout
+            # JSON output format: extract the result text.
+            # claude -p --output-format json returns:
+            #   {"type":"result","subtype":"success","result":"<text>", ...}
+            import json as _json
+            try:
+                parsed = _json.loads(stdout)
+                if isinstance(parsed, dict) and "result" in parsed:
+                    # Standard non-streaming output format
+                    response_text = parsed["result"] or ""
+                elif isinstance(parsed, list):
+                    # Streaming messages array: find last assistant text block
+                    assistant_texts = []
+                    for msg in parsed:
+                        if msg.get("role") == "assistant":
+                            content = msg.get("content", "")
+                            if isinstance(content, str):
+                                assistant_texts.append(content)
+                            elif isinstance(content, list):
+                                for block in content:
+                                    if isinstance(block, dict) and block.get("type") == "text":
+                                        assistant_texts.append(block.get("text", ""))
+                    response_text = "\n".join(assistant_texts).strip()
+                else:
+                    response_text = stdout.strip()
+            except (_json.JSONDecodeError, KeyError, TypeError):
+                response_text = stdout
+
+            # Exit 0 can still carry an API error inside the JSON envelope
+            # (e.g. {"is_error":true,"api_error_status":500,"result":
+            # "API Error: 500 ..."}). Classify it instead of writing the
+            # error string into the wiki as page content. Envelope-only
+            # check (api_error_status int + the short result message), so
+            # legit page content can't false-positive.
+            try:
+                _env = _json.loads(stdout)
+            except Exception:
+                _env = None
+            if isinstance(_env, dict) and _env.get("is_error"):
+                _st = _env.get("api_error_status")
+                _emsg = str(_env.get("result") or "")[:200]
+                if _st in (500, 502, 503, 504) or _is_transient_5xx(_emsg):
+                    if attempt < MAX_RETRIES:
+                        logger.warning(
+                            f"Claude CLI API error {_st} (exit 0), retrying"
+                        )
+                        await asyncio.sleep(5)
+                        continue
+                    raise RetryableError(
+                        f"Claude Code CLI transient server error ({_st}) "
+                        f"after {MAX_RETRIES} attempts: {_emsg}"
+                    )
+
             if not response_text.strip():
                 if attempt < MAX_RETRIES:
                     logger.warning("Claude CLI returned empty response, retrying")
@@ -892,6 +970,7 @@ async def _revise_all_pages(
     # --- Pass 2: Revise each page with neighbors' facts ---
     revise_template = wiki_prompts.load("revise_page")
     revised_count = 0
+    skipped_no_neighbors = 0
 
     for pid, ps in completed_pages.items():
         if pid in ("architecture-overview", "api-reference", "business-flows", "INDEX"):
@@ -937,7 +1016,22 @@ async def _revise_all_pages(
                 neighbor_facts_parts.append(f"### From [{n_ps.title}](./{npid}.md):\n{facts}")
 
         if not neighbor_facts_parts:
-            logger.debug(f"[{job_id}] No neighbor facts for {ps.title}, skipping revision")
+            # No callgraph neighbors → nothing to cross-reference. The
+            # Phase-4 page is already final, so mark it done (distinct
+            # reason) instead of leaving it unmarked — otherwise the
+            # resume "fully complete" check never passes for this module
+            # and Phase 5 is re-run (regenerating synthesis pages with
+            # real LLM calls) on every resume. Not counted as "revised"
+            # so the log stays truthful.
+            logger.debug(
+                f"[{job_id}] No neighbor facts for {ps.title} — marking "
+                f"final (nothing to cross-reference)"
+            )
+            wiki_storage.touch_revised_marker(
+                job.owner, job.repo, job.repo_type, job.language, pid,
+                reason="skipped:no-neighbors",
+            )
+            skipped_no_neighbors += 1
             continue
 
         neighbor_facts = '\n\n'.join(neighbor_facts_parts)
@@ -978,4 +1072,8 @@ async def _revise_all_pages(
             logger.warning(f"[{job_id}] Failed to revise {ps.title}: {e}")
 
     _save_manifest(job)
-    logger.info(f"[{job_id}] Phase 6 complete: revised {revised_count}/{len(completed_pages)} pages")
+    logger.info(
+        f"[{job_id}] Phase 6 complete: revised {revised_count}/"
+        f"{len(completed_pages)} pages "
+        f"({skipped_no_neighbors} marked final — no callgraph neighbors)"
+    )

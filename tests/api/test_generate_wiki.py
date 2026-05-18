@@ -244,8 +244,14 @@ def test_purge_repo_artifacts_idempotent_when_missing(tmp_path, monkeypatch):
 # force_rebuild param
 # ---------------------------------------------------------------------------
 
-async def test_force_rebuild_calls_purge_before_pipeline(store, monkeypatch, tmp_path):
-    """force_rebuild=True must purge artifacts before the pipeline runs."""
+async def test_force_rebuild_in_params_does_not_purge_in_handler(store, monkeypatch, tmp_path):
+    """Contract: purge is a one-shot operation done at the API endpoint
+    BEFORE the job is created (api/api.py /api/wiki/generate + trigger);
+    the handler must NEVER purge — otherwise a resume/retry of a
+    force_rebuild job would re-wipe partial progress every attempt.
+    Even if `force_rebuild` leaks into job params, handle_generate_wiki
+    must not call _purge_repo_artifacts. (Replaces the obsolete
+    handler-purges assertion; see generate_wiki.py:240 docstring.)"""
     monkeypatch.setenv("PRELUDE_ROOT", str(tmp_path))
     import api.wiki_storage as ws
     monkeypatch.setattr(ws, "_PRELUDE_ROOT", None, raising=False)
@@ -275,8 +281,11 @@ async def test_force_rebuild_calls_purge_before_pipeline(store, monkeypatch, tmp
     fresh = await store.get_job(job.job_id)
     await handle_generate_wiki(fresh, store)
 
-    assert len(purge_calls) == 1
-    assert purge_calls[0] == ("local", "alice", "myrepo", "en")
+    assert purge_calls == [], (
+        "handle_generate_wiki must not purge — purge is the endpoint's "
+        "pre-job responsibility; handler purging re-wipes partial progress "
+        "on every resume/retry"
+    )
 
 
 async def test_no_force_rebuild_skips_purge(store, monkeypatch):
