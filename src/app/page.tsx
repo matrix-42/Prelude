@@ -128,6 +128,65 @@ export default function Home() {
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [selectedLanguage, setSelectedLanguage] = useState<string>(language);
+  // Existing-wiki detection: when the user-typed URL resolves to an
+  // already-onboarded (repo, default-branch) pair, set a notice
+  // message + grey out the Generate button. To onboard the same repo
+  // on a different branch, the user opens the existing wiki and uses
+  // the regen modal's Branch input (branch-as-identity flow).
+  const [existingWikiNotice, setExistingWikiNotice] = useState<string | null>(null);
+  const existingProbeRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    // Debounce so we don't probe on every keystroke.
+    if (existingProbeRef.current) clearTimeout(existingProbeRef.current);
+    setExistingWikiNotice(null);
+    const input = repositoryInput.trim();
+    if (!input) return;
+    const parsed = parseRepositoryInput(input);
+    if (!parsed) return;
+    existingProbeRef.current = setTimeout(async () => {
+      try {
+        // Step 1: resolve canonical branch + 5-part repo_key.
+        const apiType = (parsed.type === 'local' ? 'local' : selectedPlatform) || 'github';
+        const probe = await fetch('/api/branch/canonical', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            repo_type: apiType,
+            owner: parsed.owner,
+            repo: parsed.repo,
+            language: selectedLanguage,
+            branch: null,  // probe the DEFAULT only
+            repo_url: parsed.localPath ? null : input,
+            local_path: parsed.localPath || null,
+            token: accessToken || null,
+          }),
+        });
+        if (!probe.ok) return; // private repo / unreachable — no notice
+        const { branch: defBranch } = await probe.json();
+        if (!defBranch) return;
+        // Step 2: does a wiki exist for that (repo, default branch)?
+        const sp = new URLSearchParams({
+          owner: parsed.owner, repo: parsed.repo,
+          repo_type: apiType, language: selectedLanguage,
+          branch: defBranch,
+        });
+        const cache = await fetch(`/api/wiki_cache?${sp.toString()}`);
+        if (!cache.ok) return;
+        const body = await cache.json();
+        if (body && body.wiki_structure) {
+          setExistingWikiNotice(
+            `A wiki for ${parsed.owner}/${parsed.repo} on branch ` +
+            `“${defBranch}” already exists. Open it from the Projects ` +
+            "list and use the regen modal's Branch field to onboard a different branch.",
+          );
+        }
+      } catch { /* network — no notice */ }
+    }, 400);
+    return () => {
+      if (existingProbeRef.current) clearTimeout(existingProbeRef.current);
+    };
+    // Inputs that change the (repo, default-branch) identity probe.
+  }, [repositoryInput, selectedPlatform, selectedLanguage, accessToken]);
 
   // Authentication state
   const [authRequired, setAuthRequired] = useState<boolean>(false);
@@ -482,34 +541,25 @@ export default function Home() {
                     {error}
                   </div>
                 )}
+                {/* Existing-wiki notice — surfaces when the URL the
+                    user typed resolves to an already-onboarded
+                    (repo, default-branch) pair. The Generate button
+                    is greyed out below; to onboard the same repo on
+                    a DIFFERENT branch, open the existing wiki and
+                    use the regen modal's Branch input. */}
+                {existingWikiNotice && !error && (
+                  <div className="text-[var(--muted)] text-xs mt-1">
+                    {existingWikiNotice}
+                  </div>
+                )}
               </div>
               <button
                 type="submit"
                 className="btn-japanese px-6 py-2.5 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed"
-                disabled={isSubmitting}
+                disabled={isSubmitting || !!existingWikiNotice}
               >
                 {isSubmitting ? t('common.processing') : t('common.generateWiki')}
               </button>
-            </div>
-            {/* Branch input — part of wiki identity. Each (repo, branch)
-                pair is a distinct wiki, so the user can onboard the
-                same repo on different branches and get separate
-                wikis. Leave blank for the repo's default branch. */}
-            <div className="flex flex-col sm:flex-row gap-2 items-center">
-              <label htmlFor="home-branch" className="text-sm text-[var(--muted)] whitespace-nowrap sm:w-28">
-                Branch
-              </label>
-              <input
-                id="home-branch"
-                type="text"
-                value={branch}
-                onChange={(e) => setBranch(e.target.value)}
-                placeholder="default (leave empty for the repo's HEAD)"
-                className="input-japanese flex-1 px-3 py-2 text-sm border-[var(--border-color)] rounded-lg bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
-              />
-              <span className="text-xs text-[var(--muted)] hidden sm:block">
-                Different branches → separate wikis.
-              </span>
             </div>
           </form>
 

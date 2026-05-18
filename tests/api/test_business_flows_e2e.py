@@ -766,6 +766,62 @@ async def test_migrate_legacy_repo_dirs_falls_back_to_main_when_no_source(
     assert (cache_root / new_key).is_dir()
 
 
+async def test_home_page_existence_detection_two_calls(stack, tmp_path):
+    """Regression: the home page's existence-detection probe
+    (`/api/branch/canonical` + `/api/wiki_cache?branch=<canonical>`)
+    must return:
+      - "wiki exists" only when a wiki for (repo, canonical-default)
+        is on disk.
+      - "no wiki" for a never-onboarded repo, even when the URL
+        looks plausible.
+    Earlier the FE had no existence detection at all so the user
+    would land on the wrong wiki silently — this test pins the
+    contract for the two calls the home page chains.
+    """
+    client = stack["client"]
+    repo = _make_two_branch_repo(tmp_path)
+
+    # Step 1 (before onboarding): canonical resolves, but wiki_cache
+    # returns null — nothing to surface.
+    can = await client.post("/api/branch/canonical", json={
+        "repo_type": "local", "owner": "alice", "repo": "fixture-repo",
+        "language": "en", "branch": None, "local_path": str(repo),
+    })
+    assert can.status_code == 200, can.text
+    default_branch = can.json()["branch"]
+    assert default_branch == "main"
+    sp = {"owner": "alice", "repo": "fixture-repo", "repo_type": "local",
+          "language": "en", "branch": default_branch}
+    cache = await client.get("/api/wiki_cache", params=sp)
+    assert cache.status_code == 200
+    assert cache.json() is None  # FE shows no notice → button enabled
+
+    # Step 2: onboard the default branch.
+    g = await client.post("/api/wiki/generate", json={
+        "owner": "alice", "repo": "fixture-repo", "repo_type": "local",
+        "language": "en", "provider": "claude-code-subscription",
+        "local_path": str(repo), "branch": default_branch,
+    })
+    assert g.status_code == 200
+    await _wait_status(client, g.json()["job_id"], {"completed"})
+
+    # Step 3: same probe now returns the existing wiki — FE shows notice.
+    cache = await client.get("/api/wiki_cache", params=sp)
+    assert cache.status_code == 200
+    body = cache.json()
+    assert body is not None and body.get("wiki_structure") is not None
+
+    # Step 4: a probe for a DIFFERENT branch still returns null (the
+    # existence notice is per-(repo, branch), not per-repo).
+    sp76 = {**sp, "branch": "release/7.6"}
+    cache76 = await client.get("/api/wiki_cache", params=sp76)
+    assert cache76.status_code == 200
+    assert cache76.json() is None, (
+        "existence notice must be branch-aware — main wiki existing "
+        "should not block release/7.6 onboarding"
+    )
+
+
 async def test_file_filters_round_trip_branch_aware(stack, tmp_path):
     """Regression: `load_file_filters` was branch-blind, returning None
     for branch-aware wikis. The regen modal needs `file_filters` in the
