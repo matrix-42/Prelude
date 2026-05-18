@@ -147,6 +147,7 @@ async def test_wiki_generate_503_without_key(lifespan_client, monkeypatch):
     no job created, no plaintext written anywhere."""
     monkeypatch.delenv("PRELUDE_SECRET_KEY", raising=False)
     monkeypatch.delenv("PRELUDE_SECRET_KEY_FILE", raising=False)
+    monkeypatch.setenv("PRELUDE_TEST_DISABLE_SECRET_AUTOGEN", "1")
 
     client = lifespan_client["client"]
     body = {
@@ -212,6 +213,7 @@ async def test_trigger_strips_token_and_encrypts(
 async def test_trigger_503_without_key(lifespan_client, monkeypatch):
     monkeypatch.delenv("PRELUDE_SECRET_KEY", raising=False)
     monkeypatch.delenv("PRELUDE_SECRET_KEY_FILE", raising=False)
+    monkeypatch.setenv("PRELUDE_TEST_DISABLE_SECRET_AUTOGEN", "1")
 
     client = lifespan_client["client"]
     branched_repo_key = make_repo_key(REPO_TYPE, OWNER, REPO, LANG, "main")

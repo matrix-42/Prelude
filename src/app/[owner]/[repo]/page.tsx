@@ -1345,22 +1345,6 @@ export default function RepoWikiPage() {
 
   const [isGenerationModalOpen, setIsGenerationModalOpen] = useState(false);
 
-  // Eager modal open for the home-page collision-fork's "Onboard
-  // another branch" path. `?intent=generate` in the URL means the
-  // user explicitly wants the regen modal — open it immediately on
-  // mount, independent of whether the cache-load path runs to
-  // completion. The previous behavior gated the open on the cache
-  // result, which silently dropped the modal when anything in that
-  // path raced or bailed.
-  useEffect(() => {
-    if (searchParams.get('intent') === 'generate') {
-      setIsGenerationModalOpen(true);
-    }
-    // Only on first mount — subsequent searchParams changes should
-    // not toggle the modal.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   return (
     <div className="h-screen paper-texture p-4 md:p-8 flex flex-col">
       <style>{wikiStyles}</style>

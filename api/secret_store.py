@@ -62,6 +62,50 @@ def _load_key() -> Optional[bytes]:
     return None
 
 
+def ensure_dev_key_persisted() -> Optional[str]:
+    """Lifespan helper: if no PRELUDE_SECRET_KEY env or file is
+    configured, auto-generate a key at `~/.prelude/secret.key` and
+    point PRELUDE_SECRET_KEY_FILE at it. Returns the file path on
+    success, or None if no auto-gen was needed / possible.
+
+    Production dev users get encrypted token storage without setting
+    any env. Unit tests that specifically verify the "no key
+    configured → 503" path can opt out by setting
+    `PRELUDE_TEST_DISABLE_SECRET_AUTOGEN=1`.
+    """
+    if os.environ.get("PRELUDE_TEST_DISABLE_SECRET_AUTOGEN") == "1":
+        return None
+    if os.environ.get("PRELUDE_SECRET_KEY"):
+        return None
+    path = os.environ.get("PRELUDE_SECRET_KEY_FILE")
+    if path and os.path.isfile(path):
+        return None
+    # No env, no pre-mounted file → generate one under ~/.prelude.
+    try:
+        prelude_dir = os.path.join(os.path.expanduser("~"), ".prelude")
+        os.makedirs(prelude_dir, exist_ok=True)
+        dev_path = os.path.join(prelude_dir, "secret.key")
+        if not os.path.isfile(dev_path):
+            new_key = Fernet.generate_key()
+            fd = os.open(
+                dev_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+            with os.fdopen(fd, "wb") as f:
+                f.write(new_key)
+            logger.info(
+                f"secret_store: auto-generated dev key at {dev_path} "
+                "(set PRELUDE_SECRET_KEY in env for production)"
+            )
+        # Point the env at it so _load_key picks it up on subsequent calls.
+        os.environ["PRELUDE_SECRET_KEY_FILE"] = dev_path
+        return dev_path
+    except (OSError, FileExistsError) as e:
+        logger.warning(f"secret_store: could not auto-generate dev key: {e}")
+        return None
+
+
 def _get_fernet() -> Optional[Fernet]:
     key = _load_key()
     if not key:

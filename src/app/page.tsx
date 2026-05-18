@@ -199,11 +199,8 @@ export default function Home() {
     // Inputs that change the (repo, default-branch) identity probe.
   }, [repositoryInput, selectedPlatform, selectedLanguage, accessToken]);
 
-  /** Build the destination URL for either of the two collision-fork
-   *  actions. `mode='view'` opens the existing wiki; `mode='regen'`
-   *  opens the existing wiki AND auto-focuses the regen modal's
-   *  Branch field via `?intent=generate&focus=branch`. */
-  const collisionForkHref = (mode: 'view' | 'regen'): string => {
+  /** Build the URL to view the existing wiki (no modal, just open it). */
+  const collisionForkHref = (): string => {
     if (!existingWiki) return '/';
     const p = new URLSearchParams({
       type: existingWiki.repoType,
@@ -212,12 +209,14 @@ export default function Home() {
     });
     if (existingWiki.repoUrl) p.set('repo_url', encodeURIComponent(existingWiki.repoUrl));
     if (existingWiki.localPath) p.set('local_path', encodeURIComponent(existingWiki.localPath));
-    if (mode === 'regen') {
-      p.set('intent', 'generate');
-      p.set('focus', 'branch');
-    }
     return `/${existingWiki.owner}/${existingWiki.repo}?${p.toString()}`;
   };
+  // When the user clicks "Onboard another branch", reveal an inline
+  // branch input rather than navigating to the existing wiki's page.
+  // The new branch is a brand-new wiki, so it should look like fresh
+  // onboarding — never surface the existing-branch wiki content.
+  const [pivotBranch, setPivotBranch] = useState<string>('');
+  const [pivotMode, setPivotMode] = useState<boolean>(false);
 
   // Authentication state
   const [authRequired, setAuthRequired] = useState<boolean>(false);
@@ -375,7 +374,11 @@ export default function Home() {
     return true;
   };
 
-  const handleGenerateWiki = async () => {
+  const handleGenerateWiki = async (branchOverrideArg?: string) => {
+    // `branchOverrideArg` lets callers (e.g. the collision-fork's
+    // pivot-branch Continue button) pass a freshly-typed branch
+    // without waiting for React to flush a setBranch state update.
+    const explicitBranch = (branchOverrideArg ?? branch).trim();
 
     // Check authorization code
     const validation = await validateAuthCode();
@@ -431,7 +434,7 @@ export default function Home() {
           owner,
           repo,
           language: selectedLanguage,
-          branch: branch.trim() || null,
+          branch: explicitBranch || null,
           repo_url: localPath ? null : repositoryInput,
           local_path: localPath || null,
           token: accessToken || null,
@@ -547,13 +550,11 @@ export default function Home() {
 
     // Add language parameter
     params.append('language', selectedLanguage);
-    // Explicit "user clicked Generate from the home page" intent.
-    // The repo page treats this as "open the regen modal even if a
-    // cached wiki exists" so the user can review/edit filters,
-    // guidance, and branch before regenerating. Direct links from
-    // ProcessedProjects / saved URLs omit this flag and load
-    // straight into the wiki view.
-    params.append('intent', 'generate');
+    // No intent=generate flag — the home page's Generate flow always
+    // lands on either (a) a fresh-onboard page if no wiki exists for
+    // this (repo, branch), or (b) the collision-fork affordance
+    // surfaces upstream (typing-time detection / submit-time guard)
+    // so the user never auto-navigates onto an existing wiki's view.
 
     const queryString = params.toString() ? `?${params.toString()}` : '';
 
@@ -637,22 +638,73 @@ export default function Home() {
                   {' '}on branch <span className="font-mono">&ldquo;{existingWiki.branch}&rdquo;</span> is already onboarded.
                   <span className="text-[var(--muted)]"> Branches are separate wikis.</span>
                 </div>
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <button
-                    type="button"
-                    onClick={() => router.push(collisionForkHref('view'))}
-                    className="btn-japanese-secondary px-3 py-1.5 text-sm rounded-md"
-                  >
-                    Open existing wiki
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => router.push(collisionForkHref('regen'))}
-                    className="btn-japanese px-3 py-1.5 text-sm rounded-md"
-                  >
-                    Onboard another branch
-                  </button>
-                </div>
+                {!pivotMode ? (
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <button
+                      type="button"
+                      onClick={() => router.push(collisionForkHref())}
+                      className="btn-japanese-secondary px-3 py-1.5 text-sm rounded-md"
+                    >
+                      Open existing wiki
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPivotMode(true)}
+                      className="btn-japanese px-3 py-1.5 text-sm rounded-md"
+                    >
+                      Onboard another branch
+                    </button>
+                  </div>
+                ) : (
+                  /* Pivot mode: inline branch input. On submit we
+                     navigate to /owner/repo?branch=<new> WITHOUT
+                     intent=generate so the repo page treats it as a
+                     fresh onboarding for a brand-new (repo, branch).
+                     The existing branch's wiki is never surfaced. */
+                  <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
+                    <label htmlFor="home-pivot-branch" className="text-xs text-[var(--muted)] whitespace-nowrap">
+                      New branch name:
+                    </label>
+                    <input
+                      id="home-pivot-branch"
+                      type="text"
+                      autoFocus
+                      value={pivotBranch}
+                      onChange={(e) => setPivotBranch(e.target.value)}
+                      placeholder="e.g. develop, release/7.6"
+                      className="input-japanese flex-1 px-3 py-1.5 text-sm border-[var(--border-color)] rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && pivotBranch.trim()) {
+                          e.preventDefault();
+                          // Pass the typed branch explicitly so the
+                          // canonical resolve hits THIS branch, not
+                          // the stale `branch` state. The existing-
+                          // wiki re-check inside handleGenerateWiki
+                          // will not match (different branch_id →
+                          // no wiki), so navigation proceeds with
+                          // the new branch and the repo page handles
+                          // it as a fresh onboard.
+                          handleGenerateWiki(pivotBranch.trim());
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={!pivotBranch.trim() || isSubmitting}
+                      onClick={() => handleGenerateWiki(pivotBranch.trim())}
+                      className="btn-japanese px-3 py-1.5 text-sm rounded-md disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {isSubmitting ? t('common.processing') : 'Generate'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setPivotMode(false); setPivotBranch(''); }}
+                      className="text-xs text-[var(--muted)] hover:text-[var(--foreground)] px-2"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </form>

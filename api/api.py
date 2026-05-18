@@ -59,6 +59,18 @@ async def lifespan(_app: "FastAPI"):
     # The env override exists for tests (which may want 0 or a large value).
     grace = int(os.environ.get("PRELUDE_SHUTDOWN_GRACE_SECONDS", "15"))
 
+    # Dev convenience: auto-generate a Fernet key at ~/.prelude/secret.key
+    # if no PRELUDE_SECRET_KEY env / file is configured. Without this,
+    # any token submission returns 503 from /api/wiki/generate ("token
+    # storage disabled"). Production deployments pre-provision the key
+    # via env or a mounted file — those paths short-circuit before the
+    # auto-gen runs. Unit tests bypass this by NOT entering the lifespan.
+    try:
+        from api import secret_store as _ss
+        _ss.ensure_dev_key_persisted()
+    except Exception as e:
+        logger.warning(f"secret_store: dev key auto-gen failed: {e}")
+
     store = JobStore()
     await store.reconcile_on_startup()
     # Phase 2 / T1: one-shot scrub of any pre-existing plaintext tokens in

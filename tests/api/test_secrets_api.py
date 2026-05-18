@@ -119,6 +119,7 @@ async def test_put_then_get_then_delete_roundtrip(lifespan_client, monkeypatch):
 async def test_put_returns_503_when_no_key(lifespan_client, monkeypatch):
     monkeypatch.delenv("PRELUDE_SECRET_KEY", raising=False)
     monkeypatch.delenv("PRELUDE_SECRET_KEY_FILE", raising=False)
+    monkeypatch.setenv("PRELUDE_TEST_DISABLE_SECRET_AUTOGEN", "1")
     gen = lifespan_client()
     async for ctx in gen:
         client = ctx["client"]

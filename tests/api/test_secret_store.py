@@ -28,9 +28,12 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture(autouse=True)
 def _clean_secret_env(monkeypatch):
-    """Make sure no inherited PRELUDE_SECRET_KEY* leaks into a test."""
+    """Make sure no inherited PRELUDE_SECRET_KEY* leaks into a test.
+    Also opt-out of the lifespan dev-key auto-gen (these tests verify
+    the no-key 503 path)."""
     monkeypatch.delenv("PRELUDE_SECRET_KEY", raising=False)
     monkeypatch.delenv("PRELUDE_SECRET_KEY_FILE", raising=False)
+    monkeypatch.setenv("PRELUDE_TEST_DISABLE_SECRET_AUTOGEN", "1")
     yield
 
 
