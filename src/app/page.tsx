@@ -415,6 +415,13 @@ export default function Home() {
 
     // Add language parameter
     params.append('language', selectedLanguage);
+    // Explicit "user clicked Generate from the home page" intent.
+    // The repo page treats this as "open the regen modal even if a
+    // cached wiki exists" so the user can review/edit filters,
+    // guidance, and branch before regenerating. Direct links from
+    // ProcessedProjects / saved URLs omit this flag and load
+    // straight into the wiki view.
+    params.append('intent', 'generate');
 
     const queryString = params.toString() ? `?${params.toString()}` : '';
 

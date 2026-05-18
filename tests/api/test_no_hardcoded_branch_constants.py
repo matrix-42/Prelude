@@ -65,7 +65,16 @@ _BRANCH_DECISION_FILES = [
 # contains NO hardcoded 'main' or 'master' literal as a decision.
 # So no allow-list entry is needed today.
 _ALLOWLIST_LINES: list[tuple[str, str]] = [
-    # No real exceptions today — listed here as the extension point.
+    # `wiki_storage.migrate_legacy_repo_dirs` is a ONE-SHOT migration
+    # of pre-Phase-3 wikis whose `generation.yaml` has no
+    # `init.branch` / `git.branch`. We try to recover the branch
+    # from the on-disk local git HEAD first; only if that fails do
+    # we fall back to "main" — purely so the legacy wiki surfaces
+    # in the UI at all (the alternative is leaving the dir 4-part
+    # which the FE can no longer query). NOT a runtime decision —
+    # it runs once at startup, the operator re-onboards if the
+    # default is wrong, and the migration is idempotent thereafter.
+    ("api/wiki_storage.py", 'branch = recovered or "main"'),
 ]
 
 

@@ -1191,6 +1191,23 @@ export default function RepoWikiPage() {
               setIsLoading(false);
               setEmbeddingError(false);
               setLoadingMessage(undefined);
+              // If the user reached this page by clicking Generate on
+              // the home page (`?intent=generate`), they expressed
+              // intent to (re-)generate — surface the regen modal
+              // with the saved filters / guidance / branch pre-
+              // populated, even though a cached wiki exists. Direct
+              // links from ProcessedProjects / saved URLs omit the
+              // flag and just view the existing wiki.
+              if (searchParams.get('intent') === 'generate') {
+                setIsGenerationModalOpen(true);
+                // Strip the flag from the URL so a refresh doesn't
+                // re-open the modal (refresh = "show me the wiki").
+                try {
+                  const sp = new URLSearchParams(searchParams?.toString() ?? '');
+                  sp.delete('intent');
+                  router.replace(`${window.location.pathname}?${sp.toString()}`);
+                } catch { /* navigation race during unmount — ignore */ }
+              }
               return; // Exit if cache is successfully loaded
             } else if (cachedData) {
               // Wiki directory exists but has no completed pages (incomplete/corrupted generation).

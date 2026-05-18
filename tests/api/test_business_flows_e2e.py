@@ -685,6 +685,87 @@ async def test_f38_main_vs_master_distinct_keys(stack, tmp_path):
 # F16 — list-all wikis enumerates one entry per (repo, branch)
 # ===========================================================================
 
+async def test_migrate_legacy_repo_dirs_recovers_branch_from_local_head(
+    monkeypatch, tmp_path,
+):
+    """Pre-Phase-3 wikis lacked `init.branch` in generation.yaml. The
+    migration now recovers the branch from the on-disk local-repo HEAD
+    when possible (and falls back to 'main' as a one-shot default
+    otherwise) so the dir is renamed to the 5-part form — without
+    this, the FE (which only queries 5-part keys) cannot find them
+    and the wiki appears to vanish (no AutoUpdateCard, no content).
+    """
+    import os, subprocess, yaml as _yaml
+    # conftest's _isolate_env autouse patches get_prelude_root to
+    # `tmp_path/.prelude` — seed under THAT path, not via HOME.
+    from api import wiki_storage
+
+    # Set up a real local git repo whose HEAD points at 'develop'.
+    src_repo = tmp_path / "src_repo"
+    src_repo.mkdir()
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
+    subprocess.run(["git", "init", "-q", "--initial-branch", "develop"],
+                   cwd=str(src_repo), env=env, check=True)
+    (src_repo / "f").write_text("x")
+    subprocess.run(["git", "add", "."], cwd=str(src_repo), env=env, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"],
+                   cwd=str(src_repo), env=env, check=True)
+
+    # Seed a legacy 4-part wikicache dir whose generation.yaml has NO branch
+    # but DOES have init.repo_path pointing to the local git source.
+    cache_root = tmp_path / ".prelude" / "wikicache"
+    legacy_dir = cache_root / "local__alice__legacyrepo__en"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "generation.yaml").write_text(_yaml.safe_dump({
+        "init": {"owner": "alice", "repo": "legacyrepo",
+                 "repo_type": "local", "language": "en",
+                 "repo_path": str(src_repo)},
+    }))
+
+    # Run migration.
+    report = wiki_storage.migrate_legacy_repo_dirs()
+    assert report["renamed"] >= 1, report
+
+    # The 4-part dir was renamed to the 5-part form with branch=develop.
+    from api.job_model import make_repo_key
+    new_key = make_repo_key("local", "alice", "legacyrepo", "en", "develop")
+    assert (cache_root / new_key).is_dir(), f"expected dir {new_key}"
+    assert not legacy_dir.exists(), "legacy 4-part dir should be gone"
+
+    # The persisted generation.yaml now carries the recovered branch.
+    gen = _yaml.safe_load((cache_root / new_key / "generation.yaml").read_text())
+    assert gen["init"]["branch"] == "develop"
+
+
+async def test_migrate_legacy_repo_dirs_falls_back_to_main_when_no_source(
+    monkeypatch, tmp_path,
+):
+    """When the local repo dir is gone AND no branch is recorded, the
+    migration falls back to "main" so the wiki still surfaces in the
+    UI rather than getting orphaned at the 4-part path."""
+    import yaml as _yaml
+    # conftest's _isolate_env autouse patches get_prelude_root to
+    # `tmp_path/.prelude` — seed under THAT path, not via HOME.
+    from api import wiki_storage
+
+    cache_root = tmp_path / ".prelude" / "wikicache"
+    legacy_dir = cache_root / "github__bob__orphan__en"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "generation.yaml").write_text(_yaml.safe_dump({
+        "init": {"owner": "bob", "repo": "orphan",
+                 "repo_type": "github", "language": "en"},
+        # No branch, no repo_path — fallback path.
+    }))
+
+    report = wiki_storage.migrate_legacy_repo_dirs()
+    assert report["renamed"] >= 1
+
+    from api.job_model import make_repo_key
+    new_key = make_repo_key("github", "bob", "orphan", "en", "main")
+    assert (cache_root / new_key).is_dir()
+
+
 async def test_file_filters_round_trip_branch_aware(stack, tmp_path):
     """Regression: `load_file_filters` was branch-blind, returning None
     for branch-aware wikis. The regen modal needs `file_filters` in the

@@ -148,6 +148,43 @@ const nextConfig: NextConfig = {
         source: '/api/cron/preview',
         destination: `${TARGET_SERVER_BASE_URL}/api/cron/preview`,
       },
+      // Phase 4 branch-as-identity endpoints. Without these the
+      // Next.js dev server returns 404 (it only handles the rewrite
+      // sources listed here), which surfaces in the FE as
+      // "Could not resolve the branch for this repository (status 404)"
+      // and similar opaque failures.
+      {
+        source: '/api/branch/canonical',
+        destination: `${TARGET_SERVER_BASE_URL}/api/branch/canonical`,
+      },
+      {
+        source: '/api/secrets/token',
+        destination: `${TARGET_SERVER_BASE_URL}/api/secrets/token`,
+      },
+      {
+        source: '/api/wiki/lookup/list',
+        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/lookup/list`,
+      },
+      {
+        source: '/api/wiki/lookup/list/:key',
+        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/lookup/list/:key`,
+      },
+      {
+        source: '/api/wiki/lookup/page/:key/:page_id',
+        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/lookup/page/:key/:page_id`,
+      },
+      {
+        source: '/api/wiki/lookup/search/:key',
+        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/lookup/search/:key`,
+      },
+      {
+        source: '/api/wiki/filters',
+        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/filters`,
+      },
+      {
+        source: '/api/processed_projects',
+        destination: `${TARGET_SERVER_BASE_URL}/api/processed_projects`,
+      },
     ];
   },
 };

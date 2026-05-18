@@ -1219,13 +1219,52 @@ def migrate_legacy_repo_dirs() -> Dict[str, Any]:
             or None
         )
         if not branch:
-            report["warned"] += 1
-            report["details"].append({"dir": entry, "reason": "no branch in generation.yaml"})
+            # Phase 4 migration recovery: pre-Phase-3 wikis predate branch
+            # identity, so `generation.yaml` has no `init.branch` /
+            # `git.branch`. Try to recover from the on-disk source:
+            #   1. For local repos with `init.repo_path` still present
+            #      AND a valid `.git` dir, read HEAD via git.
+            #   2. Otherwise fall back to "main" — the only sensible
+            #      default that lets the wiki surface in the UI. A
+            #      wrong default just means the operator re-onboards;
+            #      the alternative (leaving it 4-part) hides the wiki
+            #      entirely because the FE only queries 5-part keys.
+            recovered = None
+            init_path = (gen.get("init") or {}).get("repo_path")
+            if init_path and os.path.isdir(os.path.join(init_path, ".git")):
+                try:
+                    import subprocess as _sp
+                    r = _sp.run(
+                        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                        cwd=init_path, capture_output=True, text=True,
+                        timeout=5,
+                    )
+                    if r.returncode == 0:
+                        cand = r.stdout.strip()
+                        if cand and cand != "HEAD":
+                            recovered = cand
+                except Exception:
+                    pass
+            branch = recovered or "main"
+            # Persist the recovered branch into the existing
+            # generation.yaml BEFORE the rename so downstream
+            # `branch_for_key` reads it back consistently.
+            try:
+                update_generation_yaml_safe(
+                    full, {"init": {**(gen.get("init") or {}), "branch": branch}},
+                )
+            except Exception as e:
+                logger.warning(
+                    f"migrate_legacy_repo_dirs: could not persist recovered "
+                    f"branch into {gen_path}: {e}"
+                )
             logger.warning(
-                f"migrate_legacy_repo_dirs: {entry} has no init.branch / git.branch — "
-                f"cannot migrate; operator must purge or set the branch manually"
+                f"migrate_legacy_repo_dirs: {entry} had no branch in "
+                f"generation.yaml; recovered branch={branch!r} via "
+                f"{'local HEAD' if recovered else 'fallback to main'} "
+                "and migrating. Re-onboard to set a more accurate branch "
+                "if this isn't right."
             )
-            continue
 
         new_key = make_repo_key(rt, ow, rp, lg, branch)
         new_full = os.path.join(cache_root, new_key)
