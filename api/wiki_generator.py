@@ -125,6 +125,7 @@ class WikiJob(BaseModel):
     provider: str = "claude-code-subscription"
     model: Optional[str] = None
     language: str = "en"
+    branch: Optional[str] = None  # canonical resolved branch (Phase 3 identity)
     tier: str = "large"
     created_at: float = 0.0
     updated_at: float = 0.0
@@ -189,7 +190,8 @@ def _save_manifest(job: WikiJob, request: Optional[WikiGenerateRequest] = None):
     # sub-wiki (called with INSIDE_MULTI_MODULE=True by the orchestrator).
     try:
         storage_dir = wiki_storage.get_storage_dir(
-            job.owner, job.repo, job.repo_type, job.language
+            job.owner, job.repo, job.repo_type, job.language,
+            getattr(job, "branch", None),
         )
         wiki_storage.update_generation_yaml_safe(
             storage_dir,
@@ -655,7 +657,8 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                 # Save raw response for debug — overwritten each attempt.
                 try:
                     debug_dir = os.path.join(
-                        get_storage_dir(job.owner, job.repo, job.repo_type, job.language), "debug"
+                        get_storage_dir(job.owner, job.repo, job.repo_type, job.language,
+                                        getattr(job, "branch", None)), "debug"
                     )
                     os.makedirs(debug_dir, exist_ok=True)
                     with open(os.path.join(debug_dir, "structure_response.xml"), "w", encoding="utf-8") as _f:

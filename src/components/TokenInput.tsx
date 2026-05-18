@@ -11,6 +11,13 @@ interface TokenInputProps {
   showTokenSection?: boolean;
   onToggleTokenSection?: () => void;
   allowPlatformChange?: boolean;
+  /** Phase 2: a token is already stored encrypted on the server for this
+   *  repo. The browser never receives it; we just show a masked sentinel
+   *  so the user knows a token is in effect. They can type a new one to
+   *  replace it; leaving blank reuses the stored one. */
+  hasStoredToken?: boolean;
+  /** Called when the user requests to clear the server-stored token. */
+  onClearStoredToken?: () => void;
 }
 
 export default function TokenInput({
@@ -20,8 +27,11 @@ export default function TokenInput({
   setAccessToken,
   showTokenSection = true,
   onToggleTokenSection,
-  allowPlatformChange = true
+  allowPlatformChange = true,
+  hasStoredToken = false,
+  onClearStoredToken,
 }: TokenInputProps) {
+  const [revealToken, setRevealToken] = React.useState(false);
   const { messages: t } = useLanguage();
 
   const platformName = selectedPlatform.charAt(0).toUpperCase() + selectedPlatform.slice(1);
@@ -84,21 +94,47 @@ export default function TokenInput({
             <label htmlFor="access-token" className="block text-xs font-medium text-[var(--foreground)] mb-2">
               {(t.form?.personalAccessToken || 'Personal Access Token').replace('{platform}', platformName)}
             </label>
-            <input
-              id="access-token"
-              type="password"
-              value={accessToken}
-              onChange={(e) => setAccessToken(e.target.value)}
-              placeholder={(t.form?.tokenPlaceholder || 'Enter your access token').replace('{platform}', platformName)}
-              className="input-japanese block w-full px-3 py-2 rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] text-sm"
-            />
+            <div className="flex gap-2 items-stretch">
+              <input
+                id="access-token"
+                type={revealToken ? 'text' : 'password'}
+                value={accessToken}
+                onChange={(e) => setAccessToken(e.target.value)}
+                placeholder={
+                  hasStoredToken
+                    ? '•••• stored — leave blank to reuse, or type to replace'
+                    : (t.form?.tokenPlaceholder || 'Enter your access token').replace('{platform}', platformName)
+                }
+                className="input-japanese block w-full px-3 py-2 rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] text-sm"
+              />
+              <button
+                type="button"
+                onClick={() => setRevealToken(v => !v)}
+                aria-label={revealToken ? 'Hide token' : 'Show token'}
+                className="px-3 text-xs rounded-md border border-[var(--border-color)] text-[var(--foreground)] hover:bg-[var(--background)]/40"
+              >
+                {revealToken ? 'Hide' : 'Show'}
+              </button>
+              {hasStoredToken && onClearStoredToken && (
+                <button
+                  type="button"
+                  onClick={onClearStoredToken}
+                  aria-label="Clear stored token"
+                  className="px-3 text-xs rounded-md border border-[var(--border-color)] text-[var(--foreground)] hover:bg-[var(--background)]/40"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
             <div className="flex items-center mt-2 text-xs text-[var(--muted)]">
               <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4 mr-1 text-[var(--muted)]"
                 fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
                   d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
               </svg>
-              {t.form?.tokenSecurityNote || 'Your token is stored locally and never sent to our servers.'}
+              {hasStoredToken
+                ? 'A token is stored encrypted on the server for this repo.'
+                : (t.form?.tokenSecurityNote || 'Your token is stored locally and never sent to our servers.')}
             </div>
           </div>
         </div>

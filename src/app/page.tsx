@@ -308,16 +308,88 @@ export default function Home() {
 
     const { owner, repo, type, localPath } = parsedRepo;
 
-    // Store tokens in query params if they exist
+    // T1/T3: the access token MUST NOT travel in the URL (URL params leak
+    // via history / Referer / server logs) AND MUST NOT be persisted in
+    // browser storage (sessionStorage is plaintext-at-rest). Instead, POST
+    // it directly to the server-side encrypted secret store BEFORE
+    // navigating; the repo page reads /api/secrets/token to learn it's
+    // stored and renders a masked sentinel. The browser never holds the
+    // raw value beyond this submit.
+    //
+    // Phase 4 E (no backward compat): both the canonical branch resolution
+    // AND the 5-part `repo_key` come from the SERVER via
+    // `POST /api/branch/canonical`. The browser never constructs a 4-part
+    // legacy `repo_key`. If branch resolution fails (e.g. private remote
+    // without a token), surface the error and stop — no silent default.
     const params = new URLSearchParams();
-    if (branch.trim()) {
-      params.append('branch', branch.trim());
+    const apiType = (type === 'local' ? type : selectedPlatform) || 'github';
+    let canonicalBranch = '';
+    let canonicalRepoKey = '';
+    try {
+      const r = await fetch('/api/branch/canonical', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repo_type: apiType,
+          owner,
+          repo,
+          language: selectedLanguage,
+          branch: branch.trim() || null,
+          repo_url: localPath ? null : repositoryInput,
+          local_path: localPath || null,
+          token: accessToken || null,
+        }),
+      });
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        setError(
+          j?.detail ||
+          `Could not resolve the branch for this repository (status ${r.status}).`,
+        );
+        setIsSubmitting(false);
+        return;
+      }
+      const j = await r.json();
+      canonicalBranch = (j?.branch || '').trim();
+      canonicalRepoKey = (j?.repo_key || '').trim();
+      if (!canonicalBranch || !canonicalRepoKey) {
+        setError('Branch resolution returned an incomplete response.');
+        setIsSubmitting(false);
+        return;
+      }
+    } catch {
+      setError('Could not reach the server to resolve the branch.');
+      setIsSubmitting(false);
+      return;
     }
+    // Carry the canonical branch in the URL so the repo page's branch
+    // identity matches the server-side wiki identity from the start.
+    params.append('branch', canonicalBranch);
     if (accessToken) {
-      params.append('token', accessToken);
+      try {
+        const r = await fetch('/api/secrets/token', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ repo_key: canonicalRepoKey, token: accessToken }),
+        });
+        if (!r.ok) {
+          // Most likely 503: server has no PRELUDE_SECRET_KEY configured.
+          const j = await r.json().catch(() => ({}));
+          setError(
+            j?.detail ||
+            'Token storage is disabled on the server. Ask the operator to set PRELUDE_SECRET_KEY at deploy time.',
+          );
+          setIsSubmitting(false);
+          return;
+        }
+      } catch {
+        setError('Could not reach the server to store the access token.');
+        setIsSubmitting(false);
+        return;
+      }
     }
     // Always include the type parameter
-    params.append('type', (type == 'local' ? type : selectedPlatform) || 'github');
+    params.append('type', apiType);
     // Add local path if it exists
     if (localPath) {
       params.append('local_path', encodeURIComponent(localPath));

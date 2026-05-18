@@ -26,6 +26,9 @@ BASE_PARAMS = {
     "language": "en",
     "local_path": "/tmp/x",
     "provider": "claude-code-subscription",
+    # Phase 3: branch is part of wiki identity; tests supply an explicit
+    # value so the canonical-branch resolver returns it immediately.
+    "branch": "main",
 }
 
 

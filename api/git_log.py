@@ -76,17 +76,32 @@ def is_git_repo(repo_path: str) -> bool:
     return out == "true"
 
 
-def pull(repo_path: str) -> bool:
+def pull(
+    repo_path: str,
+    *,
+    token: Optional[str] = None,
+    repo_type: str = "github",
+) -> bool:
     """Attempt `git pull --ff-only` in repo_path. Returns True on success.
 
     Best-effort: no remote, dirty tree, diverged branch, or network failure
     all return False without raising.
+
+    For private repos pass `token` + `repo_type`. After the T2 fix the
+    clone's `.git/config` no longer carries credentials, so the pull must
+    inject them ephemerally for each call — via an inline credential
+    helper that reads creds from the subprocess env (never on argv, never
+    persisted to disk). See `api.git_auth.credential_env`.
     """
-    import subprocess
+    import os
+    from api.git_auth import credential_env
     try:
+        auth_args, auth_env = credential_env(token, repo_type)
+        env = {**os.environ, **auth_env} if auth_env else None
         result = subprocess.run(
-            ["git", "pull", "--ff-only"],
+            ["git", *auth_args, "pull", "--ff-only"],
             cwd=repo_path, capture_output=True, text=True, timeout=30,
+            env=env,
         )
         return result.returncode == 0
     except Exception:

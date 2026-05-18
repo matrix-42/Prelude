@@ -38,11 +38,12 @@ async def test_run_multi_module_wiki_creates_generation_yaml(tmp_path, monkeypat
         owner="acme", repo="thing", repo_type="local",
         local_path=str(tmp_path / "src"), language="en",
         provider="claude-code-subscription",
+        branch="main",  # Phase 4 E: branch identity is part of every wiki.
     )
     job = WikiJob(
         job_id="t1", status=JobStatus.GENERATING_PAGES,
         owner="acme", repo="thing", repo_type="local",
-        language="en",
+        language="en", branch="main",
     )
 
     # Two stub modules — both classified as "skip" so we don't actually
@@ -66,7 +67,8 @@ async def test_run_multi_module_wiki_creates_generation_yaml(tmp_path, monkeypat
     )
 
     storage_dir = Path(wiki_storage.get_storage_dir(
-        request.owner, request.repo, request.repo_type, request.language
+        request.owner, request.repo, request.repo_type, request.language,
+        request.branch,  # Phase 4 E: branch-aware storage dir.
     ))
     gen_path = storage_dir / "generation.yaml"
     assert gen_path.is_file(), (

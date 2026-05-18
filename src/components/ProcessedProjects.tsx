@@ -22,6 +22,9 @@ interface ProcessedProject {
   repo_type: string;
   submittedAt: number;
   language: string;
+  // Phase 4 E: branch identity carried through the listing so the
+  // delete + navigate paths can address the right (repo, branch) wiki.
+  branch?: string | null;
   title?: string;
   description?: string;
   git?: GitInfo | null;
@@ -140,6 +143,18 @@ export default function ProcessedProjects({
     if (!confirm(`Are you sure you want to delete project ${project.name}?`)) {
       return;
     }
+    // Phase 4 E: branch is REQUIRED by the backend. Every wiki has a
+    // human-readable branch in the listing (defaults are populated by
+    // the backend); refuse to send the request without one rather than
+    // letting it 400.
+    const branch = (project.branch ?? '').trim();
+    if (!branch) {
+      alert(
+        `Cannot delete project ${project.name}: the server returned no branch ` +
+        `for this entry. Re-onboard the repo so its branch metadata is recorded.`,
+      );
+      return;
+    }
     try {
       const response = await fetch('/api/wiki/projects', {
         method: 'DELETE',
@@ -149,6 +164,7 @@ export default function ProcessedProjects({
           repo: project.repo,
           repo_type: project.repo_type,
           language: project.language,
+          branch,
         }),
       });
       if (!response.ok) {
@@ -240,7 +256,7 @@ export default function ProcessedProjects({
                   <FaTimes className="h-4 w-4" />
                 </button>
                 <Link
-                  href={`/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}${project.repo_url ? `&repo_url=${encodeURIComponent(project.repo_url)}` : ''}${project.local_path ? `&local_path=${encodeURIComponent(project.local_path)}` : ''}`}
+                  href={`/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}${project.branch ? `&branch=${encodeURIComponent(project.branch)}` : ''}${project.repo_url ? `&repo_url=${encodeURIComponent(project.repo_url)}` : ''}${project.local_path ? `&local_path=${encodeURIComponent(project.local_path)}` : ''}`}
                   className="block"
                 >
                   <h3 className="text-lg font-semibold text-[var(--link-color)] hover:underline mb-2 line-clamp-2">
@@ -305,7 +321,7 @@ export default function ProcessedProjects({
                   <FaTimes className="h-4 w-4" />
                 </button>
                 <Link
-                  href={`/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}${project.repo_url ? `&repo_url=${encodeURIComponent(project.repo_url)}` : ''}${project.local_path ? `&local_path=${encodeURIComponent(project.local_path)}` : ''}`}
+                  href={`/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}${project.branch ? `&branch=${encodeURIComponent(project.branch)}` : ''}${project.repo_url ? `&repo_url=${encodeURIComponent(project.repo_url)}` : ''}${project.local_path ? `&local_path=${encodeURIComponent(project.local_path)}` : ''}`}
                   className="flex items-center justify-between"
                 >
                   <div className="flex-1 min-w-0">

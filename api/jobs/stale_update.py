@@ -78,13 +78,15 @@ def _write_manifest_raw(repo_type, owner, repo, language, manifest: dict) -> Non
         json.dump(manifest, f, indent=2)
 
 
-def _baseline_commit(repo_type, owner, repo, language) -> str | None:
+def _baseline_commit(repo_type, owner, repo, language, branch=None) -> str | None:
     """Return the commit SHA the wiki was last brought up-to-date against.
 
     Falls back to the original generation commit if no stale_update_state
     has been recorded yet. None if no baseline at all.
+
+    Phase 3/4: branch-aware — looks at the (repo, branch) storage dir.
     """
-    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language)
+    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language, branch)
     state = wiki_storage.load_wiki_state(storage_dir)
     if state.get("last_run_commit"):
         return state["last_run_commit"]
@@ -121,8 +123,9 @@ def _baseline_commit(repo_type, owner, repo, language) -> str | None:
     return None
 
 
-def _record_stale_run(repo_type, owner, repo, language, head: str) -> None:
-    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language)
+def _record_stale_run(repo_type, owner, repo, language, head: str, branch=None) -> None:
+    """Phase 3/4: branch-aware — records baseline in the (repo, branch) dir."""
+    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language, branch)
     wiki_storage.save_wiki_state(storage_dir, {
         "last_run_commit": head,
         "last_run_at": now_aware().isoformat(),
@@ -440,11 +443,18 @@ def _read_resume(job: PreludeJob) -> dict:
 
 async def handle_stale_update(job: PreludeJob, store) -> None:
     """STALE_UPDATE entry point. Single async function; all I/O routes
-    through wiki_storage / git_log / wiki_llm / wiki_markdown."""
+    through wiki_storage / git_log / wiki_llm / wiki_markdown.
+
+    Phase 3/4: when `params.branch` is set, the local checkout's actual
+    HEAD branch is verified BEFORE pulling. A mismatch fails the job
+    fast with a clear error — STALE_UPDATE must never update the wrong
+    branch's wiki against another branch's commits.
+    """
     params = job.params_dict()
     repo_type, owner, repo, language = parse_repo_key(job.repo_key)
     repo_path = params.get("local_path")
     max_pages = int(params.get("max_pages", DEFAULT_MAX_PAGES))
+    expected_branch = (params.get("branch") or "").strip() or None
 
     if not repo_path or not os.path.isdir(repo_path):
         raise RuntimeError(
@@ -453,12 +463,42 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
     if not is_git_repo(repo_path):
         raise RuntimeError(f"STALE_UPDATE requires a git repo at {repo_path!r}")
 
+    # Phase 3/4: branch-drift guard. We will not update the wiki for branch X
+    # using commits from branch Y. For local repos and clones we inspect HEAD;
+    # detached HEAD or any inability to read it is treated as a mismatch.
+    if expected_branch:
+        from api.branch_resolve import _local_head_branch
+        actual = _local_head_branch(repo_path)
+        if actual is None:
+            raise RuntimeError(
+                f"STALE_UPDATE branch drift: expected branch {expected_branch!r} "
+                f"but local checkout at {repo_path!r} has no resolvable HEAD "
+                f"(detached or not a git repo). Re-clone the repo on "
+                f"{expected_branch!r} before re-running."
+            )
+        if actual != expected_branch:
+            raise RuntimeError(
+                f"STALE_UPDATE branch drift: expected branch {expected_branch!r} "
+                f"but local checkout at {repo_path!r} is on branch {actual!r}. "
+                f"Check out {expected_branch!r} (or regenerate the wiki for "
+                f"{actual!r}) before re-running."
+            )
+
     # Best-effort pull — non-fatal; all failure modes return False.
-    pulled = _git_pull(repo_path)
+    # T1+T2: tokens are not in jobs.db params; load from the encrypted
+    # secret store (if present) and inject ephemerally into git via
+    # credential helper (token never written to .git/config).
+    token = params.get("token") or None
+    if not token:
+        ct = await store.get_secret_ct(job.repo_key, "token")
+        if ct:
+            from api import secret_store
+            token = secret_store.decrypt(ct)
+    pulled = _git_pull(repo_path, token=token, repo_type=repo_type)
     if not pulled:
         logger.debug(f"[{job.job_id}] git pull skipped or failed — continuing with local HEAD")
 
-    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language)
+    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language, expected_branch)
 
     # Resume context: progress baseline.
     resume = _read_resume(job)
@@ -478,7 +518,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
     })
 
     # Determine baseline → HEAD.
-    since_sha = _baseline_commit(repo_type, owner, repo, language)
+    since_sha = _baseline_commit(repo_type, owner, repo, language, expected_branch)
     if not since_sha:
         raise RuntimeError(
             "No baseline commit recorded — was this repo generated under "
@@ -506,11 +546,11 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
 
     if not changed:
         logger.info(f"[{job.job_id}] no file diff between {since_sha[:8]}..{head[:8]}")
-        _record_stale_run(repo_type, owner, repo, language, head)
+        _record_stale_run(repo_type, owner, repo, language, head, expected_branch)
         return
 
     page_sources_index = wiki_storage.read_page_sources(
-        owner, repo, repo_type, language,
+        owner, repo, repo_type, language, expected_branch,
     )
     candidate_pages = {
         pid: srcs for pid, srcs in page_sources_index.items()
@@ -548,7 +588,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
 
     if not selected:
         logger.info(f"[{job.job_id}] selector returned 0 pages; nothing to update")
-        _record_stale_run(repo_type, owner, repo, language, head)
+        _record_stale_run(repo_type, owner, repo, language, head, expected_branch)
         await store.update_progress(job.job_id, JobProgress(
             steps_total=4, steps_done=4,
             current_step="no pages required updating",
@@ -562,7 +602,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         page_id = entry["page_id"]
         if page_id in pages_completed:
             continue  # resumed past this one
-        existing_md = wiki_storage.read_page(owner, repo, repo_type, language, page_id)
+        existing_md = wiki_storage.read_page(owner, repo, repo_type, language, page_id, expected_branch)
         if not existing_md:
             logger.warning(
                 f"[{job.job_id}] page {page_id} no longer exists on disk; skipping"
@@ -641,7 +681,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         if page_id in cross_completed:
             continue
 
-        existing_md = wiki_storage.read_page(owner, repo, repo_type, language, page_id)
+        existing_md = wiki_storage.read_page(owner, repo, repo_type, language, page_id, expected_branch)
         if not existing_md:
             logger.warning(f"[{job.job_id}] cross-module page {page_id} missing; skipping")
             cross_completed.append(page_id)
@@ -684,7 +724,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
 
     # ----- Done. Record new baseline. -----
     all_completed = len(pages_completed) + len(cross_completed)
-    _record_stale_run(repo_type, owner, repo, language, head)
+    _record_stale_run(repo_type, owner, repo, language, head, expected_branch)
     await store.update_progress(job.job_id, JobProgress(
         steps_total=5, steps_done=5,
         current_step=f"updated {all_completed} pages",

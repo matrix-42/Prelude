@@ -154,8 +154,26 @@ class JobScheduler:
     # ------------------------------------------------------------------
 
     async def _fire_cron_schedules(self) -> None:
+        # Phase 4 B2 defense-in-depth: filter out any 4-part legacy
+        # schedules at fire-time. The migration disables these at
+        # startup, but if a row was inserted post-startup via a stale
+        # client path the scheduler must still refuse to fire it —
+        # firing a branchless STALE_UPDATE would bypass the drift
+        # invariant. Future inserts should go through the 5-part path.
+        from api.job_model import _try_split_5part
         now = now_aware().astimezone(self._tz)
         for sched in await self._store.get_enabled_schedules():
+            if (
+                sched.job_type.value == "STALE_UPDATE"
+                and _try_split_5part(sched.repo_key) is None
+            ):
+                logger.error(json.dumps({
+                    "event": "schedule_refused_branchless",
+                    "schedule_id": sched.id,
+                    "repo_key": sched.repo_key,
+                    "job_type": sched.job_type.value,
+                }))
+                continue
             await self._maybe_fire(sched, now=now)
 
     async def _maybe_fire(self, sched: JobSchedule, *, now: datetime) -> None:

@@ -529,7 +529,7 @@ async def test_pull_called_before_baseline(repo, store, monkeypatch):
     import api.git_log as git_log_mod
     pull_calls = []
 
-    def fake_pull(path):
+    def fake_pull(path, *, token=None, repo_type="github"):
         pull_calls.append(path)
         return True
 
@@ -556,7 +556,7 @@ async def test_pull_called_before_baseline(repo, store, monkeypatch):
 async def test_pull_failure_does_not_block_run(repo, store, monkeypatch):
     """pull() returning False must not prevent the handler from proceeding."""
     import api.jobs.stale_update as su
-    monkeypatch.setattr(su, "_git_pull", lambda path: False)
+    monkeypatch.setattr(su, "_git_pull", lambda path, **_kw: False)
 
     base = _commit(repo, {"src/auth.py": "old\n"}, "init")
     _seed_wiki(

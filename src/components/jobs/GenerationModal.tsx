@@ -77,6 +77,11 @@ interface GenerationModalProps {
   onSaveGuidance: () => Promise<void>;
   // Token / auth / branch (non-local repos)
   showTokenInput: boolean;
+  /** Phase 2: a token is already stored encrypted server-side for this
+   *  repo. Shown to the user as a masked sentinel; leaving the field
+   *  blank reuses the stored token. */
+  hasStoredToken?: boolean;
+  onClearStoredToken?: () => void;
   repositoryType?: 'github' | 'gitlab' | 'bitbucket';
   branch?: string;
   onBranchChange?: (v: string) => void;
@@ -101,7 +106,8 @@ export function GenerationModal({
   guidanceText, setGuidanceText,
   guidanceFileText, guidanceUsed, guidancePath,
   guidanceBusy, onSaveGuidance,
-  showTokenInput, repositoryType = 'github',
+  showTokenInput, hasStoredToken = false, onClearStoredToken,
+  repositoryType = 'github',
   branch = '', onBranchChange,
   authRequired, authCode, setAuthCode, isAuthLoading,
   onGenerate,
@@ -418,6 +424,8 @@ export function GenerationModal({
                   showTokenSection={showTokenSection}
                   onToggleTokenSection={() => setShowTokenSection(!showTokenSection)}
                   allowPlatformChange={false}
+                  hasStoredToken={hasStoredToken}
+                  onClearStoredToken={onClearStoredToken}
                 />
               )}
               {isAuthLoading && (

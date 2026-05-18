@@ -10,7 +10,7 @@ import { RepoInfo } from '@/types/repoinfo';
 import getRepoUrl from '@/utils/getRepoUrl';
 import { extractUrlDomain, extractUrlPath } from '@/utils/urlDecoder';
 import Link from 'next/link';
-import { useParams, useSearchParams } from 'next/navigation';
+import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FaBitbucket, FaBookOpen, FaComments, FaDownload, FaExclamationTriangle, FaFileExport, FaFolder, FaGithub, FaGitlab, FaHome, FaSync, FaTimes } from 'react-icons/fa';
 import { GenerationModal } from '@/components/jobs/GenerationModal';
@@ -89,10 +89,10 @@ const wikiStyles = `
   }
 `;
 
-// Helper function to generate cache key for localStorage
-const getCacheKey = (owner: string, repo: string, repoType: string, language: string): string => {
-  return `prelude_cache_${repoType}_${owner}_${repo}_${language}`;
-};
+// Phase 4: legacy `getCacheKey` localStorage helper removed. It only
+// referenced a pre-multi-module cache that this codebase never writes
+// — the wiki content lives server-side under the branch-aware (5-part)
+// storage. No-op clears via this helper were dead code.
 
 
 // Resolve a relative .md href to a page ID in generatedPages.
@@ -217,13 +217,19 @@ export default function RepoWikiPage() {
   // Get route parameters and search params
   const params = useParams();
   const searchParams = useSearchParams();
+  const router = useRouter();
 
   // Extract owner and repo from route params
   const owner = params.owner as string;
   const repo = params.repo as string;
 
-  // Extract tokens from search params
-  const token = searchParams.get('token') || '';
+  // T3: the access token is NEVER read from the URL — only from
+  // sessionStorage (stashed by the home page) or via the in-page modal.
+  // URL params leak via browser history / server logs / Referer headers.
+  // The legacy `?token=` is ignored even if present, with a one-shot cleanup
+  // to scrub it from the URL bar on first render (handled in an effect
+  // below so it can call replaceState).
+  const token = '';
   const branch = searchParams.get('branch') || undefined;
   const localPath = searchParams.get('local_path') ? decodeURIComponent(searchParams.get('local_path') || '') : undefined;
   const repoUrl = searchParams.get('repo_url') ? decodeURIComponent(searchParams.get('repo_url') || '') : undefined;
@@ -258,6 +264,72 @@ export default function RepoWikiPage() {
     repoUrl: repoUrl || null
   }), [owner, repo, repoType, localPath, repoUrl, token]);
 
+  // Phase 4 E (codex round 4): if the URL has no `?branch=` (legacy
+  // bookmark or a branchless ProcessedProjects entry), canonicalize
+  // the default server-side and REWRITE the URL via `router.replace`
+  // BEFORE anything downstream runs. The rest of the page state
+  // machine (`branchIntentRef`, loadData, effectiveRepoKey) assumes
+  // the URL is the single source of truth — rewriting up front means
+  // `/api/wiki_cache?branch=<canonical>` works on the very first
+  // load, no retry needed.
+  //
+  // codex round 4 finding #1: on failed canonicalization (network
+  // down, no resolvable default, etc.) we MUST surface an error so
+  // the page renders the error UI rather than sitting on the loader
+  // forever. The existing `error` state already drives the error
+  // banner — reuse it here. setError is defined below; we hold the
+  // resolved-error in a closure-captured setter via useRef so the
+  // mount effect can fire it once setError exists.
+  const earlyError = useRef<string | null>(null);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (branch) return;  // already canonical
+    let cancelled = false;
+    (async () => {
+      try {
+        const r = await fetch('/api/branch/canonical', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            repo_type: repoType,
+            owner,
+            repo,
+            language,
+            branch: null,
+            repo_url: repoType === 'local' ? null : (repoUrl || null),
+            local_path: repoType === 'local' ? (localPath || null) : null,
+            token: null,
+          }),
+        });
+        if (cancelled) return;
+        if (r.ok) {
+          const j = await r.json();
+          if (j?.branch) {
+            const sp = new URLSearchParams(searchParams?.toString() ?? '');
+            sp.set('branch', j.branch);
+            router.replace(`${window.location.pathname}?${sp.toString()}`);
+            return;
+          }
+          earlyError.current =
+            'Server returned no canonical branch. Re-onboard the repo or ' +
+            'pass `?branch=<name>` in the URL.';
+        } else {
+          const body = await r.json().catch(() => ({}));
+          earlyError.current = body?.detail ||
+            `Could not resolve a default branch for ${owner}/${repo} ` +
+            `(status ${r.status}). Pass \`?branch=<name>\` in the URL.`;
+        }
+      } catch {
+        if (cancelled) return;
+        earlyError.current =
+          'Could not reach the server to resolve the default branch. ' +
+          'Retry, or pass `?branch=<name>` in the URL.';
+      }
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [branch, owner, repo, repoType, language, repoUrl, localPath]);
+
   // State variables
   const [isLoading, setIsLoading] = useState(true);
   const [loadingMessage, setLoadingMessage] = useState<string | undefined>(
@@ -270,13 +342,151 @@ export default function RepoWikiPage() {
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [originalMarkdown, setOriginalMarkdown] = useState<Record<string, string>>({});
-  const [currentToken, setCurrentToken] = useState(token); // Track current effective token
+  // Token (Phase 2): the raw token NEVER lives in the browser at rest.
+  // The home page POSTs it directly to /api/secrets/token, and the repo
+  // page only needs to know if one is stored (hasStoredToken). When the
+  // user types a new value via the modal, it goes straight into the
+  // request body — held in memory for that submit only.
+  const [currentToken, setCurrentToken] = useState<string>('');
+  // T3 defensive URL scrub: token should never be in the URL (Phase 1
+  // removed all writers). Strip any `?token=` defensively in case a stale
+  // URL is shared/bookmarked from before the cutover.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('token')) {
+      url.searchParams.delete('token');
+      window.history.replaceState({}, '', url.toString());
+    }
+  }, []);
+
   const [effectiveRepoInfo, setEffectiveRepoInfo] = useState(repoInfo); // Track effective repo info with cached data
+  // `branchOverride` is the live (modal-editable) branch intent. It
+  // must be declared BEFORE the canonical-resolve useEffect that
+  // reads it. Seeded from the URL `?branch=` and resynced when the
+  // URL changes (App Router can update searchParams without a
+  // remount).
+  const [branchOverride, setBranchOverride] = useState(branch ?? '');
+  useEffect(() => {
+    setBranchOverride(branch ?? '');
+  }, [branch]);
+  // Phase 4 E (no backward compat): the FE NEVER constructs a 4-part
+  // legacy repo_key. Instead, the canonical 5-part `repo_key` is
+  // resolved server-side via /api/branch/canonical whenever the
+  // (repo info, branch) inputs change. Until the resolve completes,
+  // `effectiveRepoKey` is empty — every downstream fetch gates on it
+  // so we never accidentally send a 4-part key.
+  const [effectiveRepoKey, setEffectiveRepoKey] = useState<string>('');
+  // Phase 2: does the server have an encrypted token stored for this repo?
+  // The raw value never crosses the wire; we only get a yes/no. Shown in
+  // the regen modal as a masked sentinel so the user knows a token is in
+  // effect. Re-fetched whenever the canonical 5-part key changes.
+  const [hasStoredToken, setHasStoredToken] = useState(false);
+  // Phase 4 E (round 2 fix): the canonical 5-part `effectiveRepoKey`
+  // tracks `branchOverride` rather than the URL `?branch=` directly,
+  // so the regen modal's live edit (user typing a different branch)
+  // re-routes every dependent lookup (secret store, active-job
+  // attach, AutoUpdateCard schedule queries) onto the NEW branch's
+  // identity immediately.
+  //
+  // codex round 4 finding #2: when `(effectiveRepoInfo, language,
+  // branch, branchOverride)` changes, CLEAR `effectiveRepoKey` to ''
+  // BEFORE the async resolve fires. Without this, downstream
+  // consumers would briefly use the previous branch's key during
+  // the resolve window (active-job attach, secret prefill,
+  // AutoUpdateCard schedule queries). All consumers are already
+  // gated on a non-empty `effectiveRepoKey`, so clearing to '' is
+  // fail-closed.
+  useEffect(() => {
+    let cancelled = false;
+    setEffectiveRepoKey('');  // fail-closed during the resolve window
+    (async () => {
+      try {
+        const reqB = (branchOverride ?? branch ?? '').trim();
+        const r = await fetch('/api/branch/canonical', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            repo_type: effectiveRepoInfo.type,
+            owner: effectiveRepoInfo.owner,
+            repo: effectiveRepoInfo.repo,
+            language,
+            branch: reqB || null,
+            repo_url: effectiveRepoInfo.type === 'local'
+              ? null
+              : getRepoUrl(effectiveRepoInfo),
+            local_path: effectiveRepoInfo.type === 'local'
+              ? (effectiveRepoInfo.localPath || null)
+              : null,
+            // No token: resolve uses any pre-stored encrypted token at
+            // clone time. The FE doesn't hold the raw token here.
+            token: null,
+          }),
+        });
+        if (!cancelled && r.ok) {
+          const j = await r.json();
+          if (j?.repo_key) setEffectiveRepoKey(j.repo_key);
+        }
+      } catch { /* offline / boot — leave empty; gated by callers */ }
+    })();
+    return () => { cancelled = true; };
+  }, [effectiveRepoInfo, language, branch, branchOverride]);
+  useEffect(() => {
+    let cancelled = false;
+    if (!effectiveRepoKey) return;
+    (async () => {
+      try {
+        const r = await fetch(`/api/secrets/token?repo_key=${encodeURIComponent(effectiveRepoKey)}`);
+        if (!cancelled && r.ok) {
+          const j = await r.json();
+          setHasStoredToken(!!j?.stored);
+        }
+      } catch { /* offline / boot — fine */ }
+    })();
+    return () => { cancelled = true; };
+  }, [effectiveRepoKey]);
+  const clearStoredToken = useCallback(async () => {
+    if (!effectiveRepoKey) return;
+    try {
+      await fetch(`/api/secrets/token?repo_key=${encodeURIComponent(effectiveRepoKey)}`, { method: 'DELETE' });
+    } finally {
+      setHasStoredToken(false);
+    }
+  }, [effectiveRepoKey]);
   const [embeddingError, setEmbeddingError] = useState(false);
   const [wikiExistsOnDisk, setWikiExistsOnDisk] = useState(false);
-
-  // Seed from URL params only; server-side values loaded async in loadData.
-  const [branchOverride, setBranchOverride] = useState(branch ?? '');
+  // Live requested-branch intent — a latest-value ref mirror, read ONLY by
+  // async branch-mismatch guards (never for render output). Assigned in the
+  // render body so it reflects the latest render with no useEffect timing
+  // gap. Trade-off (deliberate): a render-phase ref write is theoretically
+  // imperfect under interruptible/discarded concurrent renders, but Next.js
+  // App Router commits ?branch= navigations for this flow (not discarded),
+  // and the only "gap-free + no-render-write" alternative (useEffectEvent)
+  // is an unstable experimental React API we will not ship to production.
+  // Every async op captures `startedBranch` at start and re-checks this ref
+  // before any state mutation, so no stale old-branch response can apply.
+  const branchIntentRef = useRef<string>((branch ?? '').trim());
+  branchIntentRef.current = (branch ?? branchOverride ?? '').trim();
+  // The main loader is one-shot (effectRan). If the URL ?branch= changes
+  // after mount (App Router updates searchParams without remount), the
+  // already-rendered wiki is for the OLD branch. Reset + reload so we never
+  // show wiki(A) under ?branch=B. loadedForBranchRef records the branch the
+  // loader last ran for; null until the first load starts.
+  const loadedForBranchRef = useRef<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  useEffect(() => {
+    const reqB = (branch ?? '').trim();
+    if (loadedForBranchRef.current === null) return;   // first load not started
+    if (loadedForBranchRef.current === reqB) return;    // branch unchanged
+    if (pollingRef.current) clearInterval(pollingRef.current);
+    setWikiStructure(undefined);
+    setGeneratedPages({});
+    setCurrentPageId(undefined);
+    setError(null);
+    setIsLoading(true);
+    effectRan.current = false;             // allow the one-shot loader to re-run
+    setReloadNonce(n => n + 1);
+  }, [branch]);
   const [modelExcludedDirs, setModelExcludedDirs] = useState(searchParams.get('excluded_dirs') ?? '');
   const [modelExcludedFiles, setModelExcludedFiles] = useState(searchParams.get('excluded_files') ?? '');
   const [modelIncludedDirs, setModelIncludedDirs] = useState(searchParams.get('included_dirs') ?? '');
@@ -291,8 +501,6 @@ export default function RepoWikiPage() {
   const [authCode, setAuthCode] = useState<string>('');
   const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
 
-  // Default branch state
-  const [defaultBranch, setDefaultBranch] = useState<string>('main');
 
   const [currentJobId, setCurrentJobId] = useState<string | null>(null);
   const pollingRef = useRef<NodeJS.Timeout | null>(null);
@@ -339,6 +547,12 @@ export default function RepoWikiPage() {
     repo: effectiveRepoInfo.repo,
     repo_type: effectiveRepoInfo.type,
     language,
+    // Phase 3/4: branch-aware cache lookup. When ?branch= is present the
+    // backend must look at the 5-part branch-keyed dir, otherwise main/7.6
+    // collapse onto a single legacy 4-part entry.
+    ...((branch ?? branchOverride ?? '').trim()
+      ? { branch: (branch ?? branchOverride ?? '').trim() }
+      : {}),
   };
 
   // Attach the polling loop to an already-known job ID (used both by
@@ -348,12 +562,25 @@ export default function RepoWikiPage() {
     setIsLoading(true);
     setLoadingMessage('Connecting to generation job...');
 
+    const startedBranch = branchIntentRef.current;  // requested branch at poll start
     if (pollingRef.current) clearInterval(pollingRef.current);
     pollingRef.current = setInterval(async () => {
       try {
         const statusRes = await fetch(`/api/wiki/status/${jobId}`);
         if (!statusRes.ok) return;
+        // Branch changed since this poll started → this job is for the old
+        // branch. Stop and apply nothing (the reload handles the new branch).
+        if (branchIntentRef.current !== startedBranch) {
+          if (pollingRef.current) clearInterval(pollingRef.current);
+          return;
+        }
         const status = await statusRes.json();
+        // Re-check after the json() await — a branch change in that window
+        // would otherwise let this stale old-branch status mutate state.
+        if (branchIntentRef.current !== startedBranch) {
+          if (pollingRef.current) clearInterval(pollingRef.current);
+          return;
+        }
 
         setLoadingMessage(status.current_step || `Generating: ${status.pages_completed}/${status.pages_total} pages`);
 
@@ -383,9 +610,29 @@ export default function RepoWikiPage() {
           try {
             const cacheParams = new URLSearchParams(cacheParamsRef.current);
             const cacheRes = await fetch(`/api/wiki_cache?${cacheParams}`);
+            if (branchIntentRef.current !== startedBranch) return; // branch changed mid-await
             if (cacheRes.ok) {
               const cachedData = await cacheRes.json();
+              if (branchIntentRef.current !== startedBranch) return; // branch changed mid-await
               if (cachedData) {
+                // Branch-mismatch guard (defense-in-depth): pre-Phase-3 all
+                // branches of a repo share ONE cache dir, so a concurrent
+                // other-branch job can overwrite this slot between attach and
+                // completion. Never render a wiki whose built branch differs
+                // from what was requested — block instead.
+                const reqBranch = branchIntentRef.current;
+                const builtBranch = (cachedData.git?.branch ?? '').trim();
+                if (reqBranch && builtBranch && reqBranch !== builtBranch) {
+                  setError(
+                    `This wiki was generated from branch "${builtBranch}", ` +
+                    `but you requested "${reqBranch}". They are different ` +
+                    `wikis. Generate the "${reqBranch}" wiki, or open the ` +
+                    `"${builtBranch}" one.`,
+                  );
+                  setIsLoading(false);
+                  setLoadingMessage(undefined);
+                  return;
+                }
                 if (cachedData.wiki_structure) {
                   const structure: WikiStructure = {
                     ...cachedData.wiki_structure,
@@ -419,7 +666,10 @@ export default function RepoWikiPage() {
         console.error('Polling error:', pollError);
       }
     }, 2000);
-  }, [currentPageId]);
+    // branch / branchOverride are read by the completion branch-mismatch
+    // guard — must be deps or a URL ?branch= change leaves a stale closure
+    // that could render the wrong-branch wiki.
+  }, [currentPageId, branch, branchOverride]);
 
   // Backend-driven context generation
   const startBackendGeneration = useCallback(async (
@@ -429,6 +679,7 @@ export default function RepoWikiPage() {
     setIsLoading(true);
     setError(null);
     setLoadingMessage('Starting context generation...');
+    const startedBranch = branchIntentRef.current;  // requested branch at op start
 
     // Use explicit overrides when provided (avoids stale-state race from modal)
     const effExcludedDirs  = filterOverrides ? filterOverrides.excludedDirs  : modelExcludedDirs;
@@ -479,6 +730,7 @@ export default function RepoWikiPage() {
       // whether to view the existing job or cancel and start fresh.
       if (response.status === 409) {
         const body = await response.json().catch(() => ({}));
+        if (branchIntentRef.current !== startedBranch) return; // branch changed mid-await
         const detail = body?.detail ?? {};
         if (detail?.error === 'idempotency_conflict' && detail?.existing_job_id) {
           setIdempotencyConflict({
@@ -497,6 +749,14 @@ export default function RepoWikiPage() {
       }
 
       const { job_id } = await response.json();
+      // Branch flipped while this generate request was in flight → this job
+      // is for the old branch. Don't attach polling under the new branch URL;
+      // the reload starts/attaches the correct-branch job.
+      if (branchIntentRef.current !== startedBranch) {
+        setIsLoading(false);
+        setLoadingMessage(undefined);
+        return;
+      }
       console.log('Started backend generation job:', job_id);
       startJobPolling(job_id);
 
@@ -505,7 +765,7 @@ export default function RepoWikiPage() {
       setError(err instanceof Error ? err.message : 'Failed to start generation');
       setIsLoading(false);
     }
-  }, [effectiveRepoInfo, language, currentToken,
+  }, [effectiveRepoInfo, language, currentToken, branchOverride,
       modelExcludedDirs, modelExcludedFiles, modelIncludedDirs, modelIncludedFiles,
       guidanceText, guidanceFileText, startJobPolling]);
 
@@ -515,40 +775,6 @@ export default function RepoWikiPage() {
       if (pollingRef.current) clearInterval(pollingRef.current);
     };
   }, []);
-
-  // Helper function to generate proper repository file URLs
-  const generateFileUrl = useCallback((filePath: string): string => {
-    if (effectiveRepoInfo.type === 'local') {
-      // For local repositories, we can't generate web URLs
-      return filePath;
-    }
-
-    const repoUrl = effectiveRepoInfo.repoUrl;
-    if (!repoUrl) {
-      return filePath;
-    }
-
-    try {
-      const url = new URL(repoUrl);
-      const hostname = url.hostname;
-      
-      if (hostname === 'github.com' || hostname.includes('github')) {
-        // GitHub URL format: https://github.com/owner/repo/blob/branch/path
-        return `${repoUrl}/blob/${defaultBranch}/${filePath}`;
-      } else if (hostname === 'gitlab.com' || hostname.includes('gitlab')) {
-        // GitLab URL format: https://gitlab.com/owner/repo/-/blob/branch/path
-        return `${repoUrl}/-/blob/${defaultBranch}/${filePath}`;
-      } else if (hostname === 'bitbucket.org' || hostname.includes('bitbucket')) {
-        // Bitbucket URL format: https://bitbucket.org/owner/repo/src/branch/path
-        return `${repoUrl}/src/${defaultBranch}/${filePath}`;
-      }
-    } catch (error) {
-      console.warn('Error generating file URL:', error);
-    }
-
-    // Fallback to just the file path
-    return filePath;
-  }, [effectiveRepoInfo, defaultBranch]);
 
   // Memoize repo info to avoid triggering updates in callbacks
 
@@ -670,14 +896,75 @@ export default function RepoWikiPage() {
     filterOverrides?: { excludedDirs: string; excludedFiles: string; includedDirs: string; includedFiles: string },
   ) => {
     if (token) {
+      // T3: keep token out of the URL (browser history / Referer / logs).
+      // Hold it in component state for the immediate POST body — the
+      // request to /api/wiki/generate carries it and the backend stores
+      // it server-side encrypted under the canonical 5-part repo_key.
+      // The browser never persists the raw value at rest.
+      //
+      // Phase 4 E: no separate /api/secrets/token PUT here — that path
+      // would build a key from FE state and could race with the
+      // canonical resolve. /api/wiki/generate is the single writer.
       setCurrentToken(token);
-      const currentUrl = new URL(window.location.href);
-      currentUrl.searchParams.set('token', token);
-      window.history.replaceState({}, '', currentUrl.toString());
+      setHasStoredToken(true);
     }
 
-    const localStorageCacheKey = getCacheKey(effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, language);
-    localStorage.removeItem(localStorageCacheKey);
+    // Phase 4 E (codex round 2): the modal allows clearing the branch
+    // field to mean "use the repo's remote default". So we ALWAYS
+    // resolve canonical server-side here (whether override is empty
+    // or explicit) and compare to the current URL branch. If they
+    // differ, navigate FIRST so the rest of the FE state machine
+    // (cache lookups, completion polling, branch-mismatch guards)
+    // transitions onto the new branch in lockstep with the new
+    // generation. The branch-change useEffect resets state and the
+    // loadData re-run auto-triggers generation under the new URL.
+    const curB = (branch ?? '').trim();
+    const overrideB = (branchOverride ?? '').trim();
+    let targetBranch = curB;
+    try {
+      const r = await fetch('/api/branch/canonical', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repo_type: effectiveRepoInfo.type,
+          owner: effectiveRepoInfo.owner,
+          repo: effectiveRepoInfo.repo,
+          language,
+          branch: overrideB || null,
+          repo_url: effectiveRepoInfo.type === 'local'
+            ? null
+            : getRepoUrl(effectiveRepoInfo),
+          local_path: effectiveRepoInfo.type === 'local'
+            ? (effectiveRepoInfo.localPath || null)
+            : null,
+          token: token || null,
+        }),
+      });
+      if (r.ok) {
+        const j = await r.json();
+        if (j?.branch) targetBranch = j.branch;
+      } else {
+        const body = await r.json().catch(() => ({}));
+        setError(body?.detail || `Could not resolve branch (${r.status}).`);
+        setIsLoading(false);
+        return;
+      }
+    } catch {
+      setError('Could not reach the server to resolve the branch.');
+      setIsLoading(false);
+      return;
+    }
+    if (targetBranch && targetBranch !== curB) {
+      // Build new URL preserving other params; useRouter().push so
+      // App Router commits the navigation and useEffect handlers fire.
+      const sp = new URLSearchParams(searchParams?.toString() ?? '');
+      sp.set('branch', targetBranch);
+      router.push(`${window.location.pathname}?${sp.toString()}`);
+      return;
+    }
+
+    // Phase 4: no localStorage cache to clear here — the wiki content
+    // is server-authoritative under the branch-aware storage dir.
     setWikiStructure(undefined);
     setCurrentPageId(undefined);
     setGeneratedPages({});
@@ -685,22 +972,44 @@ export default function RepoWikiPage() {
     setEmbeddingError(false);
 
     await startBackendGeneration(true, filterOverrides);
-  }, [effectiveRepoInfo, language, startBackendGeneration]);
+  }, [effectiveRepoInfo, language, branch, branchOverride,
+      searchParams, router, startBackendGeneration]);
 
   // All preconditions required before auto-starting generation.
   // Add new conditions here — they automatically apply to every call site.
   const canAutoGenerate = (repoInfo: typeof effectiveRepoInfo, token: string): boolean => {
-    if (repoInfo.type !== 'local' && !token) return false;
+    // Non-local repo needs auth from either a freshly-typed token or a
+    // server-stored encrypted one (Phase 2): the backend will resolve
+    // hasStoredToken via the secret store at clone time.
+    if (repoInfo.type !== 'local' && !token && !hasStoredToken) return false;
     if (repoInfo.type === 'local' && !repoInfo.localPath) return false;
     return true;
   };
 
   // Start context generation when component mounts
   useEffect(() => {
+    // Phase 4 E (codex round 4): wait for the URL `?branch=` to be
+    // canonicalized before starting loadData. The mount-time
+    // canonicalize-redirect (above) will populate `branch` shortly via
+    // router.replace; the resulting branch-change useEffect resets
+    // effectRan and re-fires loadData with the canonical branch in
+    // hand. Running loadData without `branch` would 400 on the cache
+    // GET and then fire a fresh generation under a missing identity.
+    //
+    // If the canonical resolve failed, surface the captured error.
+    if (!(branch ?? '').trim()) {
+      if (earlyError.current) {
+        setError(earlyError.current);
+        setIsLoading(false);
+      }
+      return;
+    }
     if (effectRan.current === false) {
       effectRan.current = true; // Set to true immediately to prevent re-entry due to StrictMode
+      loadedForBranchRef.current = (branch ?? '').trim(); // record loaded branch
 
       const loadData = async () => {
+        const startedBranch = branchIntentRef.current;  // requested branch at op start
         // Try loading from server-side cache first
         setLoadingMessage(messages.loading?.fetchingCache || 'Checking for cached context...');
         try {
@@ -710,11 +1019,34 @@ export default function RepoWikiPage() {
             repo_type: effectiveRepoInfo.type,
             language: language,
           });
+          // Phase 3/4: pass branch so the cache lookup hits the 5-part
+          // branch-keyed storage dir. Without this, main and 7.6 share
+          // one cache slot and silently overwrite each other.
+          const reqB = (branch ?? '').trim();
+          if (reqB) params.set('branch', reqB);
           const response = await fetch(`/api/wiki_cache?${params.toString()}`);
+          if (branchIntentRef.current !== startedBranch) return; // branch changed mid-await
 
           if (response.ok) {
             const cachedData = await response.json(); // Returns null if no cache
+            if (branchIntentRef.current !== startedBranch) return; // branch changed mid-await
             if (cachedData && cachedData.wiki_structure && cachedData.generated_pages && Object.keys(cachedData.generated_pages).length > 0) {
+              // Branch-mismatch guard (UX invariant: a branch mismatch is a
+              // blocking error, never a silent banner). If the user asked for
+              // a specific branch but the cached wiki was built from a
+              // different one, do NOT render the wrong-branch wiki.
+              const reqBranch = branchIntentRef.current;
+              const builtBranch = (cachedData.git?.branch ?? '').trim();
+              if (reqBranch && builtBranch && reqBranch !== builtBranch) {
+                setError(
+                  `This wiki was generated from branch "${builtBranch}", but ` +
+                  `you requested "${reqBranch}". They are different wikis. ` +
+                  `Generate the "${reqBranch}" wiki, or open the "${builtBranch}" one.`,
+                );
+                setIsLoading(false);
+                setLoadingMessage(undefined);
+                return;
+              }
               console.log('Using server-cached context data');
 
               // Capture git info + frozen guidance-used if present
@@ -892,14 +1224,35 @@ export default function RepoWikiPage() {
         // No completed wiki. Before starting a new job, check whether one
         // is already active (PENDING / RUNNING / RATE_LIMITED). Attach to it
         // instead of creating a duplicate (avoids spurious 409 conflicts).
-        const repoKey = `${effectiveRepoInfo.type}__${effectiveRepoInfo.owner}__${effectiveRepoInfo.repo}__${language}`;
+        //
+        // Phase 4 E: query under the canonical 5-part `effectiveRepoKey`
+        // — a 4-part query would silently miss any branch-aware job
+        // and produce a spurious 409 on the create attempt below.
+        // If the canonical key isn't resolved yet, fall through and
+        // let create_job idempotency handle any collision.
+        if (!effectiveRepoKey) {
+          console.warn('Active-job check skipped: canonical repo_key not yet resolved');
+        }
         try {
-          const activeRes = await fetch(`/api/jobs?repo_key=${encodeURIComponent(repoKey)}&limit=5`);
+          if (!effectiveRepoKey) throw new Error('canonical repo_key pending');
+          const activeRes = await fetch(`/api/jobs?repo_key=${encodeURIComponent(effectiveRepoKey)}&limit=5`);
           if (activeRes.ok) {
-            const jobs: Array<{ job_id: string; status: string; job_type: string }> = await activeRes.json();
+            const jobs: Array<{
+              job_id: string; status: string; job_type: string;
+              params?: { branch?: string | null };
+            }> = await activeRes.json();
+            if (branchIntentRef.current !== startedBranch) return; // branch changed mid-await
+            const reqBranch = branchIntentRef.current;
             const active = jobs.find(
               j => j.job_type === 'GENERATE_WIKI' &&
-                   ['PENDING', 'RUNNING', 'RATE_LIMITED'].includes(j.status),
+                   ['PENDING', 'RUNNING', 'RATE_LIMITED'].includes(j.status) &&
+                   // Branch-aware attach: only latch onto a job whose branch
+                   // matches the request. Attaching to a different-branch job
+                   // would show the wrong codebase's wiki (silent
+                   // contradiction). If no specific branch was requested, any
+                   // active job for this repo is acceptable.
+                   (!reqBranch ||
+                    (j.params?.branch ?? '').trim() === reqBranch),
             );
             if (active) {
               console.log('Attaching to active generation job:', active.job_id);
@@ -918,6 +1271,9 @@ export default function RepoWikiPage() {
           return;
         }
 
+        // Final epoch gate: never start an old-branch generation after a
+        // branch flip (the reload will start the correct-branch one).
+        if (branchIntentRef.current !== startedBranch) return;
         console.log('Starting backend context generation');
         startBackendGeneration();
       };
@@ -929,7 +1285,9 @@ export default function RepoWikiPage() {
     }
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveRepoInfo, effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, language, messages.loading?.fetchingCache, startBackendGeneration, startJobPolling]);
+  // reloadNonce is bumped by the branch-change effect to re-run this
+  // one-shot loader for the new branch.
+  }, [reloadNonce, effectiveRepoInfo, effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, language, messages.loading?.fetchingCache, startBackendGeneration, startJobPolling]);
 
   // Load stored guidance for this repo identity (any repo type).
   useEffect(() => {
@@ -1142,12 +1500,15 @@ export default function RepoWikiPage() {
 
               {/* Auto-update card. Shown only after the wiki has been
                   generated (the schedule needs an existing wiki to
-                  refresh against). Wired to STALE_UPDATE under the hood. */}
-              {Object.keys(generatedPages).length > 0 && (
+                  refresh against). Wired to STALE_UPDATE under the hood.
+
+                  Phase 4 E: card uses the canonical 5-part
+                  `effectiveRepoKey` so schedule CRUD / Run Now are
+                  branch-scoped. Gated on the resolved key so a 4-part
+                  query can never reach the schedule endpoints. */}
+              {Object.keys(generatedPages).length > 0 && effectiveRepoKey && (
                 <div className="mb-5">
-                  <AutoUpdateCard
-                    repoKey={`${effectiveRepoInfo.type}__${effectiveRepoInfo.owner}__${effectiveRepoInfo.repo}__${language}`}
-                  />
+                  <AutoUpdateCard repoKey={effectiveRepoKey} />
                 </div>
               )}
 
@@ -1267,7 +1628,9 @@ export default function RepoWikiPage() {
         guidancePath={guidancePath}
         guidanceBusy={guidanceBusy}
         onSaveGuidance={saveGuidance}
-        showTokenInput={effectiveRepoInfo.type !== 'local' && !currentToken}
+        showTokenInput={effectiveRepoInfo.type !== 'local'}
+        hasStoredToken={hasStoredToken}
+        onClearStoredToken={clearStoredToken}
         repositoryType={effectiveRepoInfo.type as 'github' | 'gitlab' | 'bitbucket'}
         branch={branchOverride}
         onBranchChange={setBranchOverride}
