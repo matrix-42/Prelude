@@ -144,6 +144,48 @@ test('home page: brand-new repo → no notice + Generate enabled', async ({ page
 });
 
 
+test('home page: clicking Generate when wiki exists must NOT navigate', async ({ page }) => {
+    // Real bug from May 2026: even with the debounced typing-time
+    // existence detection, clicking Generate (e.g. via Enter, or
+    // before the debounce settled) could navigate to the existing
+    // wiki. The hard guard inside handleGenerateWiki re-checks
+    // existence and refuses to navigate.
+    await installStubs(page, {
+        canonical: { branch: 'main', repo_key: 'github__octo__demo__b-deadbeefcafebabe__en' },
+        wikiCacheExists: true,
+    });
+    // Stub /api/secrets/token so a stray PUT during the submit
+    // chain doesn't error and accidentally let navigation through.
+    await page.route('**/api/secrets/token', async (route: Route) => {
+        await route.fulfill({
+            status: 200, contentType: 'application/json',
+            body: JSON.stringify({ stored: true }),
+        });
+    });
+    await page.goto(stack.frontendURL);
+
+    const input = page.locator('input[type="text"]').first();
+    const btn = page.getByRole('button', { name: /generate/i }).first();
+    await input.fill('https://github.com/octo/demo');
+
+    // Wait for notice to appear (debounce + probe).
+    await expect(page.locator('text=/already exists/i')).toBeVisible({ timeout: 5000 });
+
+    const urlBefore = page.url();
+    // Force-click the button even though it's disabled (Playwright
+    // can do this) — the hard guard in handleFormSubmit must still
+    // refuse to navigate.
+    await btn.click({ force: true }).catch(() => { /* disabled, ok */ });
+    // Also try pressing Enter on the input — same path through
+    // handleFormSubmit; same guard must refuse.
+    await input.press('Enter');
+
+    // Give any in-flight navigation a moment to occur (it should NOT).
+    await page.waitForTimeout(800);
+    expect(page.url()).toBe(urlBefore);
+});
+
+
 test('home page: canonical resolve fails (private repo, no token) → no notice, button enabled', async ({ page }) => {
     // When canonical resolve returns non-ok (e.g., private remote
     // without auth), the existence-detection effect bails out

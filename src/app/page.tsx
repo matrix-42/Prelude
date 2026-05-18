@@ -299,6 +299,13 @@ export default function Home() {
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
 
+    // Existing-wiki guard: if the typing-time detection effect already
+    // surfaced a notice, don't even attempt navigation. The disabled
+    // Generate button blocks pointer events, but pressing Enter on
+    // the URL input can still try to submit the form, so this is
+    // belt-and-suspenders.
+    if (existingWikiNotice) return;
+
     // Parse repository input to validate
     const parsedRepo = parseRepositoryInput(repositoryInput);
 
@@ -421,6 +428,37 @@ export default function Home() {
       setIsSubmitting(false);
       return;
     }
+
+    // Hard guard: after canonical resolve, ALWAYS check if a wiki for
+    // (repo, canonicalBranch) is already on disk. The debounced
+    // typing-time detection effect can silently bail when the
+    // canonical probe fails (private repo, no token), so the user
+    // might click Generate without seeing the notice. Re-checking
+    // here means clicking Generate NEVER navigates to an existing
+    // wiki — instead, surface the notice and stop. The user can
+    // open the existing wiki via the Projects list and use the regen
+    // modal's Branch field to onboard a different branch.
+    try {
+      const sp = new URLSearchParams({
+        owner, repo, repo_type: apiType,
+        language: selectedLanguage, branch: canonicalBranch,
+      });
+      const cache = await fetch(`/api/wiki_cache?${sp.toString()}`);
+      if (cache.ok) {
+        const body = await cache.json();
+        if (body && body.wiki_structure) {
+          setExistingWikiNotice(
+            `A wiki for ${owner}/${repo} on branch ` +
+            `“${canonicalBranch}” already exists. Open it from the ` +
+            "Projects list and use the regen modal's Branch field to " +
+            "onboard a different branch.",
+          );
+          setIsSubmitting(false);
+          return;  // STOP — no navigation
+        }
+      }
+    } catch { /* network — let the navigation proceed */ }
+
     // Carry the canonical branch in the URL so the repo page's branch
     // identity matches the server-side wiki identity from the start.
     params.append('branch', canonicalBranch);
