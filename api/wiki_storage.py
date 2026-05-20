@@ -624,10 +624,52 @@ def read_manifest(
                         pages.append({"id": f"{mod}__{stem}", "title": title})
 
     repo_name = gen.get("init", {}).get("repo", owner)
+    generated_at = (gen.get("git") or {}).get("generated_at")
     return {
         "wiki_structure": {"id": repo_name, "title": repo_name, "pages": pages},
         "multi_module": True,
+        "generated_at": generated_at,
     }
+
+
+def find_key_by_repo_branch(repo: str, branch: str) -> list:
+    """Scan wikicache for 5-part keys whose repo name and branch both match.
+
+    Returns a list of matching keys — normally 0 or 1. Callers should treat
+    len > 1 as an ambiguous result (409) and len == 0 as not found (404).
+    """
+    import yaml as _yaml
+    from api.job_model import _try_split_5part
+
+    cache_root = os.path.join(get_prelude_root(), "wikicache")
+    if not os.path.isdir(cache_root):
+        return []
+
+    matches = []
+    for entry in os.listdir(cache_root):
+        full = os.path.join(cache_root, entry)
+        if not os.path.isdir(full):
+            continue
+        p5 = _try_split_5part(entry)
+        if p5 is None:
+            continue
+        _rt, _ow, rp, _bid, _lg = p5
+        if rp != repo:
+            continue
+        gen_path = os.path.join(full, "generation.yaml")
+        try:
+            with open(gen_path, encoding="utf-8") as f:
+                gen = _yaml.safe_load(f) or {}
+            branch_name = (
+                (gen.get("init") or {}).get("branch")
+                or (gen.get("git") or {}).get("branch")
+            )
+            if branch_name == branch:
+                matches.append(entry)
+        except Exception:
+            continue
+
+    return matches
 
 
 def _resolve_multi_page_path(storage_dir: str, page_id: str) -> Optional[str]:

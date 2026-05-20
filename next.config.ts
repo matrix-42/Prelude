@@ -162,6 +162,10 @@ const nextConfig: NextConfig = {
         destination: `${TARGET_SERVER_BASE_URL}/api/secrets/token`,
       },
       {
+        source: '/api/wiki/lookup/resolve',
+        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/lookup/resolve`,
+      },
+      {
         source: '/api/wiki/lookup/list',
         destination: `${TARGET_SERVER_BASE_URL}/api/wiki/lookup/list`,
       },
@@ -176,6 +180,14 @@ const nextConfig: NextConfig = {
       {
         source: '/api/wiki/lookup/search/:key',
         destination: `${TARGET_SERVER_BASE_URL}/api/wiki/lookup/search/:key`,
+      },
+      {
+        source: '/api/wiki/skill-package/:key',
+        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/skill-package/:key`,
+      },
+      {
+        source: '/api/wiki/pages-zip/:key',
+        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/pages-zip/:key`,
       },
       {
         source: '/api/wiki/filters',

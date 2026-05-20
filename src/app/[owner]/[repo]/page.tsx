@@ -16,6 +16,7 @@ import { FaBitbucket, FaBookOpen, FaComments, FaDownload, FaExclamationTriangle,
 import { GenerationModal } from '@/components/jobs/GenerationModal';
 import { IdempotencyConflictModal } from '@/components/jobs/IdempotencyConflictModal';
 import { AutoUpdateCard } from '@/components/jobs/AutoUpdateCard';
+import { backendHttpUrl } from '@/utils/backendUrl';
 // Define the WikiSection and WikiStructure types directly in this file
 // since the imported types don't have the sections and rootSections properties
 interface WikiSection {
@@ -341,6 +342,8 @@ export default function RepoWikiPage() {
   const [generatedPages, setGeneratedPages] = useState<Record<string, WikiPage>>({});
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [skillModalOpen, setSkillModalOpen] = useState(false);
+  const [skillServerUrl, setSkillServerUrl] = useState('');
   const [originalMarkdown, setOriginalMarkdown] = useState<Record<string, string>>({});
   // Token (Phase 2): the raw token NEVER lives in the browser at rest.
   // The home page POSTs it directly to /api/secrets/token, and the repo
@@ -1519,35 +1522,36 @@ export default function RepoWikiPage() {
               )}
 
 
-              {/* Export buttons */}
-              {Object.keys(generatedPages).length > 0 && (
+              {/* Export pages as ZIP */}
+              {Object.keys(generatedPages).length > 0 && effectiveRepoKey && (
                 <div className="mb-5">
                   <h4 className="text-sm font-semibold text-[var(--foreground)] mb-3 font-serif">
                     {messages.repoPage?.exportWiki || 'Export Context'}
                   </h4>
-                  <div className="flex flex-col gap-2">
-                    <button
-                      onClick={() => exportWiki('markdown')}
-                      disabled={isExporting}
-                      className="btn-japanese flex items-center text-xs px-3 py-2 rounded-md disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      <FaDownload className="mr-2" />
-                      {messages.repoPage?.exportAsMarkdown || 'Export as Markdown'}
-                    </button>
-                    <button
-                      onClick={() => exportWiki('json')}
-                      disabled={isExporting}
-                      className="flex items-center text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 disabled:opacity-50 disabled:cursor-not-allowed border border-[var(--border-color)] transition-colors"
-                    >
-                      <FaFileExport className="mr-2" />
-                      {messages.repoPage?.exportAsJson || 'Export as JSON'}
-                    </button>
-                  </div>
-                  {exportError && (
-                    <div className="mt-2 text-xs text-[var(--highlight)]">
-                      {exportError}
-                    </div>
-                  )}
+                  <a
+                    href={`/api/wiki/pages-zip/${effectiveRepoKey}`}
+                    download
+                    className="btn-japanese flex items-center text-xs px-3 py-2 rounded-md"
+                  >
+                    <FaDownload className="mr-2" />
+                    {messages.repoPage?.exportAsMarkdown || 'Export as Markdown'}
+                  </a>
+                </div>
+              )}
+
+              {/* Download Skill button — shown when wiki exists and key is resolved */}
+              {Object.keys(generatedPages).length > 0 && effectiveRepoKey && (
+                <div className="mb-5">
+                  <button
+                    onClick={() => {
+                      setSkillServerUrl(backendHttpUrl());
+                      setSkillModalOpen(true);
+                    }}
+                    className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 border border-[var(--border-color)] transition-colors"
+                  >
+                    <FaDownload className="mr-2" />
+                    Download Skill
+                  </button>
                 </div>
               )}
 
@@ -1668,6 +1672,61 @@ export default function RepoWikiPage() {
           await startBackendGeneration();
         }}
       />
+
+      {/* Download Skill modal */}
+      {skillModalOpen && effectiveRepoKey && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
+          <div className="bg-[var(--card-bg)] border border-[var(--border-color)] rounded-lg shadow-xl w-full max-w-md mx-4 p-6">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-base font-semibold text-[var(--foreground)] font-serif">Download Skill</h3>
+              <button onClick={() => setSkillModalOpen(false)} className="text-[var(--muted)] hover:text-[var(--foreground)]">
+                <FaTimes />
+              </button>
+            </div>
+
+            <div className="mb-4">
+              <label className="block text-xs font-semibold text-[var(--muted)] uppercase tracking-wide mb-1">
+                Prelude server URL
+              </label>
+              <input
+                type="text"
+                value={skillServerUrl}
+                onChange={(e) => setSkillServerUrl(e.target.value)}
+                className="input-japanese w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] font-mono"
+              />
+              <p className="mt-1 text-xs text-[var(--muted)]">
+                Edit if agents connect from a different network (VPN, SSH tunnel, etc.)
+              </p>
+            </div>
+
+            <div className="mb-5 p-3 bg-[var(--background)] rounded-md border border-[var(--border-color)]">
+              <p className="text-xs font-semibold text-[var(--muted)] uppercase tracking-wide mb-2">Installation</p>
+              <ol className="text-xs text-[var(--foreground)] space-y-1 list-decimal list-inside">
+                <li>Unzip into your repo&apos;s <code className="font-mono">.claude/skills/</code> directory</li>
+                <li>Edit <code className="font-mono">config.env</code> if PRELUDE_SOURCE needs adjusting</li>
+              </ol>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setSkillModalOpen(false)}
+                className="px-4 py-2 text-sm rounded-md border border-[var(--border-color)] text-[var(--muted)] hover:text-[var(--foreground)] hover:bg-[var(--background)] transition-colors"
+              >
+                Cancel
+              </button>
+              <a
+                href={`/api/wiki/skill-package/${effectiveRepoKey}?server_url=${encodeURIComponent(skillServerUrl)}`}
+                download="prelude-skill.zip"
+                onClick={() => setSkillModalOpen(false)}
+                className="btn-japanese px-4 py-2 text-sm rounded-md flex items-center gap-2"
+              >
+                <FaDownload />
+                Download
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
 
 
     </div>

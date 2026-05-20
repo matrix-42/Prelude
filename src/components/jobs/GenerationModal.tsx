@@ -426,10 +426,13 @@ export function GenerationModal({
                 value={branch}
                 onChange={(e) => onBranchChange?.(e.target.value)}
                 placeholder="default"
-                className="input-japanese w-40 px-3 py-1.5 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
+                disabled={busy || isRegen}
+                className="input-japanese w-40 px-3 py-1.5 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono disabled:opacity-50 disabled:cursor-not-allowed"
               />
               <span className="text-xs text-[var(--muted)]">
-                Leave empty for the repo&apos;s default branch. Different branches = separate wikis.
+                {isRegen
+                  ? 'Branch is fixed for this wiki — create a new wiki to target a different branch.'
+                  : "Leave empty for the repo’s default branch. Different branches = separate wikis."}
               </span>
             </div>
           </div>

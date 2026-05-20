@@ -1,11 +1,13 @@
+import io
 import os
 import logging
+import zipfile
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from typing import List, Optional, Dict, Any, Literal
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from pydantic import BaseModel, Field
 import asyncio
 
@@ -1702,6 +1704,31 @@ def _parse_wiki_key_branch(key: str) -> tuple:
     return rt, ow, rp, lg, branch
 
 
+@app.get("/api/wiki/lookup/resolve")
+async def wiki_lookup_resolve(
+    repo: str = Query(..., description="Repository name (e.g. 'fortincm')"),
+    branch: str = Query(..., description="Branch name (e.g. 'main')"),
+):
+    """Resolve a repo name + branch to a 5-part wiki key.
+
+    Returns the key usable with all /api/wiki/lookup/* endpoints.
+    404 if no wiki has been generated for that repo+branch.
+    409 if multiple keys match (ambiguous).
+    """
+    matches = _ws.find_key_by_repo_branch(repo, branch)
+    if not matches:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No wiki found for repo={repo!r} branch={branch!r}",
+        )
+    if len(matches) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail={"message": "Ambiguous: multiple keys match", "keys": matches},
+        )
+    return {"key": matches[0]}
+
+
 @app.get("/api/wiki/lookup/list")
 async def wiki_lookup_list_all():
     """List all wikis available on this server.
@@ -1763,6 +1790,130 @@ async def wiki_lookup_search(
         max_results=limit, branch=branch,
     )
     return {"query": q, "results": results, "total": len(results)}
+
+
+_SKILL_TEMPLATE_DIR = os.path.join(os.path.dirname(__file__), "skill_template")
+
+
+@app.get("/api/wiki/pages-zip/{key}")
+async def wiki_pages_zip(key: str):
+    """Return a ZIP of all wiki pages mirroring the pages/ layout that sync.sh produces.
+
+    Structure in the ZIP:
+      pages/index.md
+      pages/architecture-overview.md
+      pages/<module>/page-1.md  ...
+    """
+    repo_type, owner, repo, language, branch = _parse_wiki_key_branch(key)
+    storage_dir = _ws.get_storage_dir(owner, repo, repo_type, language, branch)
+
+    buf = io.BytesIO()
+    added = 0
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        # Repo-level pages (flat under pages/)
+        repo_pages_dir = os.path.join(storage_dir, "pages")
+        if os.path.isdir(repo_pages_dir):
+            for fn in sorted(os.listdir(repo_pages_dir)):
+                if fn.endswith(".md"):
+                    fp = os.path.join(repo_pages_dir, fn)
+                    zf.write(fp, arcname=f"pages/{fn}")
+                    added += 1
+
+        # Module pages (pages/<module>/<stem>.md)
+        modules_dir = os.path.join(storage_dir, "modules")
+        if os.path.isdir(modules_dir):
+            for mod in sorted(os.listdir(modules_dir)):
+                mod_pages_dir = os.path.join(modules_dir, mod, "pages")
+                if not os.path.isdir(mod_pages_dir):
+                    continue
+                for fn in sorted(os.listdir(mod_pages_dir)):
+                    if fn.endswith(".md"):
+                        fp = os.path.join(mod_pages_dir, fn)
+                        zf.write(fp, arcname=f"pages/{mod}/{fn}")
+                        added += 1
+
+    if added == 0:
+        raise HTTPException(status_code=404, detail=f"No pages found for key: {key}")
+
+    buf.seek(0)
+    filename = f"{repo}-wiki-pages.zip"
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+@app.get("/api/wiki/skill-package/{key}")
+async def wiki_skill_package(
+    key: str,
+    server_url: str = Query(..., description="Base URL agents will use to reach this server"),
+):
+    """Return a pre-configured skill ZIP for the given wiki key.
+
+    The ZIP contains SKILL.md, config.env (pre-filled), and scripts/sync.sh.
+    server_url should be the origin confirmed by the user in the download modal
+    (pre-filled from window.location.origin on the frontend).
+    """
+    repo_type, owner, repo, language, branch = _parse_wiki_key_branch(key)
+
+    # Parse remaining fields from the 5-part key segments
+    from api.job_model import _try_split_5part
+    p5 = _try_split_5part(key)
+    if p5 is None:
+        raise HTTPException(status_code=400, detail="skill-package requires a 5-part branch-aware key")
+    rt, ow, rp, _bid, lg = p5
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    server_url = server_url.rstrip("/")
+
+    # Render config.env from template
+    config_template_path = os.path.join(_SKILL_TEMPLATE_DIR, "config.env")
+    try:
+        with open(config_template_path, encoding="utf-8") as f:
+            config_content = f.read()
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"skill template missing: {e}")
+
+    config_rendered = (
+        config_content
+        .replace("{{SERVER_URL}}", server_url)
+        .replace("{{KEY}}", key)
+        .replace("{{REPO}}", rp)
+        .replace("{{BRANCH}}", branch or "")
+        .replace("{{OWNER}}", ow)
+        .replace("{{REPO_TYPE}}", rt)
+        .replace("{{LANGUAGE}}", lg)
+        .replace("{{TIMESTAMP}}", timestamp)
+    )
+
+    # Read verbatim files
+    skill_md_path = os.path.join(_SKILL_TEMPLATE_DIR, "SKILL.md")
+    sync_sh_path = os.path.join(_SKILL_TEMPLATE_DIR, "scripts", "sync.sh")
+    try:
+        with open(skill_md_path, encoding="utf-8") as f:
+            skill_md_content = f.read()
+        with open(sync_sh_path, encoding="utf-8") as f:
+            sync_sh_content = f.read()
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"skill template missing: {e}")
+
+    # Build ZIP in memory
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("prelude/SKILL.md", skill_md_content)
+        zf.writestr("prelude/config.env", config_rendered)
+        info = zipfile.ZipInfo("prelude/scripts/sync.sh")
+        info.external_attr = 0o755 << 16  # executable bit
+        zf.writestr(info, sync_sh_content)
+    buf.seek(0)
+
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": "attachment; filename=prelude-skill.zip"},
+    )
+
 
 # --- Wiki Cache Helper Functions ---
 
