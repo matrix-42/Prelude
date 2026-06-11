@@ -33,7 +33,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote, urlparse, urlunparse
+from urllib.parse import quote  # used by _scrub_token only
 
 logger = logging.getLogger(__name__)
 
@@ -45,36 +45,34 @@ def _clone_root() -> Path:
     return Path.home() / ".prelude" / "clones"
 
 
-def clone_dir_for(repo_type: str, owner: str, repo: str) -> Path:
-    """Deterministic on-disk location for a cloned repo."""
-    key = f"{repo_type}__{owner}__{repo}"
+def clone_dir_for(
+    repo_type: str, owner: str, repo: str,
+    branch: Optional[str] = None,
+) -> Path:
+    """Deterministic on-disk location for a cloned repo.
+
+    Phase 4 (branch-as-identity): when `branch` is provided, the clone
+    dir is keyed by the 5-part branch-aware repo_key so different
+    branches of the same repo get SEPARATE clones. Without this,
+    onboarding repo X on branch `main` and then on branch `7.6`
+    silently REUSES main's checkout — the wiki for "7.6" ends up
+    generated from main's tree, mislabeled. Bug observed May 2026
+    when the user onboarded fortinac/FortiNAC on 7.6 and got main's
+    content under a 7.6-keyed wikicache dir.
+    """
+    if branch:
+        from api.job_model import make_repo_key as _mk
+        # Use the 5-part repo_key as the clone dir name so it 1:1
+        # matches the wikicache dir for the same (repo, branch) pair.
+        key = _mk(repo_type, owner, repo, "en", branch)
+    else:
+        key = f"{repo_type}__{owner}__{repo}"
     return _clone_root() / key
 
 
-def _build_authenticated_url(
-    repo_url: str, repo_type: str, access_token: str
-) -> str:
-    """Embed a token into the clone URL per provider's convention.
-
-    These exact patterns are what `git clone` accepts for HTTPS auth on
-    each provider. Token is URL-encoded so '@' / '/' / etc. don't break
-    the URL parser.
-    """
-    parsed = urlparse(repo_url)
-    encoded = quote(access_token, safe="")
-    if repo_type == "github":
-        # https://<token>@<host>/owner/repo.git
-        netloc = f"{encoded}@{parsed.netloc}"
-    elif repo_type == "gitlab":
-        # https://oauth2:<token>@<host>/owner/repo.git
-        netloc = f"oauth2:{encoded}@{parsed.netloc}"
-    elif repo_type == "bitbucket":
-        # https://x-token-auth:<token>@<host>/owner/repo.git
-        netloc = f"x-token-auth:{encoded}@{parsed.netloc}"
-    else:
-        # Should never reach here — caller already validated repo_type.
-        return repo_url
-    return urlunparse((parsed.scheme, netloc, parsed.path, "", "", ""))
+# NOTE: token-in-URL embedding was removed (T2 fix). Tokens are now injected
+# ephemerally into the git subprocess via api.git_auth.credential_env, so
+# they never land in the working tree's .git/config. See git_auth.py.
 
 
 def _scrub_token(message: str, access_token: Optional[str]) -> str:
@@ -115,7 +113,11 @@ def ensure_repo_local(
     if not repo_url:
         raise ValueError("repo_url is required for non-local repo_type")
 
-    dest = clone_dir_for(repo_type, owner, repo)
+    # Phase 4: per-branch clone dir so branch identity is preserved.
+    # Without `branch` in the key, two branches of the same repo would
+    # silently share a checkout — the second onboard would generate
+    # its wiki from the first branch's tree.
+    dest = clone_dir_for(repo_type, owner, repo, branch=branch)
 
     # Reuse existing checkout unless explicit refresh.
     if dest.exists() and any(dest.iterdir()):
@@ -137,21 +139,24 @@ def ensure_repo_local(
 
     dest.parent.mkdir(parents=True, exist_ok=True)
 
-    clone_url = (
-        _build_authenticated_url(repo_url, repo_type, access_token)
-        if access_token else repo_url
-    )
-
-    log_url = repo_url  # never log the clone_url — it carries the token
-    logger.info(f"cloning {log_url} → {dest}")
+    # T2: clone with the BARE repo_url (no token embedded). Credentials are
+    # injected into the git subprocess via an inline credential helper that
+    # reads them from the process env — never written into .git/config.
+    from api.git_auth import credential_env
+    auth_args, auth_env = credential_env(access_token, repo_type)
+    logger.info(f"cloning {repo_url} → {dest}")
     try:
-        clone_cmd = ["git", "clone", "--depth=1", "--single-branch"]
+        clone_cmd = ["git", *auth_args, "clone", "--depth=1", "--single-branch"]
         if branch:
             clone_cmd += ["--branch", branch]
-        clone_cmd += [clone_url, str(dest)]
+        clone_cmd += [repo_url, str(dest)]
+        subprocess_env = (
+            {**os.environ, **auth_env} if auth_env else None
+        )
         subprocess.run(
             clone_cmd,
             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=subprocess_env,
         )
     except subprocess.CalledProcessError as e:
         # Best-effort cleanup; don't propagate cleanup errors.
@@ -162,7 +167,7 @@ def ensure_repo_local(
                 pass
         stderr = e.stderr.decode("utf-8", errors="replace") if e.stderr else ""
         raise ValueError(
-            f"git clone failed for {log_url}: "
+            f"git clone failed for {repo_url}: "
             f"{_scrub_token(stderr.strip(), access_token)}"
         )
 

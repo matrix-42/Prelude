@@ -9,9 +9,13 @@ import pytest
 pytestmark = pytest.mark.api
 
 
+# Phase 4 E (no backward compat): /api/wiki_cache REQUIRES a `branch`
+# query param. Tests carry `branch=main` so the cache is keyed under
+# the 5-part branch-aware path.
 CACHE_PARAMS = {
     "owner": "alice", "repo": "myrepo",
     "repo_type": "local", "language": "en",
+    "branch": "main",
 }
 
 
@@ -20,6 +24,7 @@ def _store_payload() -> dict:
         "repo": {"owner": "alice", "repo": "myrepo", "type": "local",
                  "localPath": "/tmp/x"},
         "language": "en",
+        "branch": "main",
         "wiki_structure": {
             "id": "wiki", "title": "Test", "description": "test fixture",
             "pages": [

@@ -30,12 +30,16 @@ REPO_TYPE = "local"
 OWNER = "alice"
 REPO = "myrepo"
 LANG = "en"
+BRANCH = "main"
 PROVIDER = "claude-code-subscription"
-REPO_KEY = make_repo_key(REPO_TYPE, OWNER, REPO, LANG)
+# Phase 4 E (no backward compat): HTTP trigger requires 5-part keys.
+REPO_KEY = make_repo_key(REPO_TYPE, OWNER, REPO, LANG, BRANCH)
 PARAMS_BASE = {
     "owner": OWNER, "repo": REPO, "repo_type": REPO_TYPE,
     "language": LANG, "local_path": "/tmp/x",
     "provider": PROVIDER,
+    # Phase 3: branch is part of wiki identity.
+    "branch": "main",
 }
 
 

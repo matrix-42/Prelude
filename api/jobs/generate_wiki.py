@@ -29,7 +29,7 @@ import json
 import logging
 import time
 from dataclasses import asdict
-from typing import Any
+from typing import Any, Optional
 
 from api.job_model import (
     JobProgress,
@@ -181,6 +181,7 @@ async def _generate_single_repo(
         provider=request.provider,
         model=request.model,
         language=request.language,
+        branch=request.branch,  # Phase 3: branch is part of wiki identity
         tier=request.tier,
         created_at=time.time(),
         updated_at=time.time(),
@@ -214,16 +215,19 @@ def _new_legacy_id() -> str:
 
 def _purge_repo_artifacts(
     repo_type: str, owner: str, repo: str, language: str,
+    branch: Optional[str] = None,
 ) -> None:
     """Delete and recreate the wiki output directory for a repo.
 
     Idempotent — a missing directory is not an error. Called by
     handle_generate_wiki when force_rebuild=True is in job params.
+    Phase 3: branch-aware — only purges the (repo, branch) wiki, never
+    a sibling branch.
     """
     import os
     import shutil
     from api import wiki_storage
-    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language)
+    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language, branch)
     if os.path.isdir(storage_dir):
         shutil.rmtree(storage_dir, ignore_errors=False)
         logger.info(f"force_rebuild: purged {storage_dir}")
@@ -244,6 +248,18 @@ async def handle_generate_wiki(job: PreludeJob, store) -> None:
     from api import wiki_generator as wg
 
     params = job.params_dict()
+
+    # T1: the raw token is NOT in jobs.db params. Load and decrypt it from
+    # the secret store (if any was stored at trigger time) and inject into
+    # the in-memory params for this run only. The dict is local to this
+    # handler invocation — it is never re-persisted.
+    if not params.get("token"):
+        ct = await store.get_secret_ct(job.repo_key, "token")
+        if ct:
+            from api import secret_store
+            pt = secret_store.decrypt(ct)
+            if pt:
+                params["token"] = pt
 
     # Bridge: reuse the PreludeJob's id as the legacy job_id so the legacy
     # /wiki/status endpoint and the legacy `_jobs` dict can be looked up

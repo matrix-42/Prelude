@@ -42,6 +42,10 @@ export interface Job {
   completed_at: string | null;
   retry_at: string | null;
   progress: JobProgress;
+  /** Job params dict (includes branch for branch-aware attach). The
+   *  /api/jobs list + detail endpoints serialize this; only the
+   *  branch-relevant subset is typed here. */
+  params?: { branch?: string | null; [k: string]: unknown };
 }
 
 export interface JobProgress {

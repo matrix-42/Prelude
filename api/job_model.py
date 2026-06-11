@@ -296,16 +296,98 @@ class RetryableError(Exception):
 # Repo key + params hash
 # ---------------------------------------------------------------------------
 
-def make_repo_key(repo_type: str, owner: str, repo: str, language: str) -> str:
-    return f"{repo_type}__{owner}__{repo}__{language}"
+import hashlib
+import re
+import unicodedata
+
+
+def branch_id(branch: str) -> str:
+    """Stable, URL/filesystem-safe identifier for a branch name.
+
+    Branch names can contain '/' (e.g. 'release/7.6'), Unicode, arbitrary
+    length, and macOS is case-insensitive at the filesystem — none of those
+    can be appended raw to a repo_key or storage path. The branch_id is a
+    truncated SHA-256 of the NFC-normalized branch bytes; the RAW branch is
+    stored separately in `generation.yaml` (metadata) and `params.branch`.
+
+    Reserved branch_id 'main' (no '-' prefix) is NOT used so it can't
+    collide with the literal default-branch hash.
+    """
+    if not branch:
+        raise ValueError("branch_id requires a non-empty branch name")
+    norm = unicodedata.normalize("NFC", branch).encode("utf-8")
+    return "b-" + hashlib.sha256(norm).hexdigest()[:16]
+
+
+def make_repo_key(
+    repo_type: str, owner: str, repo: str, language: str,
+    branch: Optional[str] = None,
+) -> str:
+    """Branch-aware repo identity. When `branch` is given the key is the
+    5-part form `{type}__{owner}__{repo}__{branch_id}__{language}` —
+    two wikis for the same repo on different branches have DISTINCT
+    repo_keys (jobs.db, storage dir, schedules, lookup keys).
+
+    For backward compat with pre-Phase-3 callers that have no branch
+    in hand (and for read-only paths that parse legacy 4-part keys
+    from old data), `branch=None` yields the legacy 4-part form.
+    Phase 5 migrates all stored 4-part keys; after that, callers SHOULD
+    always pass a branch.
+    """
+    if branch is None or branch == "":
+        return f"{repo_type}__{owner}__{repo}__{language}"
+    return f"{repo_type}__{owner}__{repo}__{branch_id(branch)}__{language}"
+
+
+_BRANCH_ID_RE = re.compile(r"^b-[0-9a-f]{8,}$")
+
+
+def _try_split_5part(repo_key: str) -> Optional[tuple[str, str, str, str, str]]:
+    """If the key parses as a branch-aware 5-part form
+    (`type__owner__repo__b-<hex>__lang`), return its segments; else None.
+    The branch_id segment has the fixed `b-<hex>` shape so we can
+    disambiguate from a legacy 4-part key whose repo name contains `__`.
+    """
+    parts = repo_key.split("__", 4)
+    if len(parts) == 5 and _BRANCH_ID_RE.match(parts[3]):
+        return parts[0], parts[1], parts[2], parts[3], parts[4]
+    return None
 
 
 def parse_repo_key(repo_key: str) -> tuple[str, str, str, str]:
-    """Returns (repo_type, owner, repo, language)."""
-    parts = repo_key.split("__", 3)
-    if len(parts) != 4:
+    """Parse a repo_key into (repo_type, owner, repo, language).
+
+    Accepts both legacy 4-part (`type__owner__repo__lang`) and new
+    branch-aware 5-part (`type__owner__repo__branchId__lang`). The
+    branch_id is detected by its fixed `b-<hex>` shape so legacy
+    repo names containing `__` still parse correctly.
+    """
+    p5 = _try_split_5part(repo_key)
+    if p5 is not None:
+        rt, ow, rp, _bid, lg = p5
+        return rt, ow, rp, lg
+    # Legacy 4-part — preserve `__` inside repo name (maxsplit=3).
+    parts4 = repo_key.split("__", 3)
+    if len(parts4) != 4:
         raise ValueError(f"malformed repo_key: {repo_key!r}")
-    return parts[0], parts[1], parts[2], parts[3]
+    return parts4[0], parts4[1], parts4[2], parts4[3]
+
+
+def parse_repo_key_with_branch_id(
+    repo_key: str,
+) -> tuple[str, str, str, Optional[str], str]:
+    """Like parse_repo_key but also returns the branch_id (None for
+    legacy 4-part keys). The raw branch NAME is not recoverable from
+    the key (it's hashed) — look it up in `generation.yaml` /
+    `params.branch` for display.
+    """
+    p5 = _try_split_5part(repo_key)
+    if p5 is not None:
+        return p5
+    parts4 = repo_key.split("__", 3)
+    if len(parts4) != 4:
+        raise ValueError(f"malformed repo_key: {repo_key!r}")
+    return parts4[0], parts4[1], parts4[2], None, parts4[3]
 
 
 # Params relevant to the semantics of a GENERATE_WIKI job. Anything else
@@ -313,7 +395,7 @@ def parse_repo_key(repo_key: str) -> tuple[str, str, str, str]:
 # hash because it doesn't change generated output.
 GENERATE_WIKI_RELEVANT: frozenset[str] = frozenset({
     "owner", "repo", "repo_type", "language", "local_path",
-    "provider", "model",
+    "provider", "model", "branch",
     "excluded_dirs", "excluded_files", "included_dirs", "included_files",
     "custom_guidance", "custom_guidance_save",
 })

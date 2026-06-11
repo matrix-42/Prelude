@@ -76,17 +76,32 @@ def is_git_repo(repo_path: str) -> bool:
     return out == "true"
 
 
-def pull(repo_path: str) -> bool:
+def pull(
+    repo_path: str,
+    *,
+    token: Optional[str] = None,
+    repo_type: str = "github",
+) -> bool:
     """Attempt `git pull --ff-only` in repo_path. Returns True on success.
 
     Best-effort: no remote, dirty tree, diverged branch, or network failure
     all return False without raising.
+
+    For private repos pass `token` + `repo_type`. After the T2 fix the
+    clone's `.git/config` no longer carries credentials, so the pull must
+    inject them ephemerally for each call — via an inline credential
+    helper that reads creds from the subprocess env (never on argv, never
+    persisted to disk). See `api.git_auth.credential_env`.
     """
-    import subprocess
+    import os
+    from api.git_auth import credential_env
     try:
+        auth_args, auth_env = credential_env(token, repo_type)
+        env = {**os.environ, **auth_env} if auth_env else None
         result = subprocess.run(
-            ["git", "pull", "--ff-only"],
+            ["git", *auth_args, "pull", "--ff-only"],
             cwd=repo_path, capture_output=True, text=True, timeout=30,
+            env=env,
         )
         return result.returncode == 0
     except Exception:
@@ -116,6 +131,7 @@ def changed_files_since(
 
 def commits_since(
     repo_path: str, since: str, *, limit: Optional[int] = None,
+    first_parent: bool = False,
 ) -> list[CommitRecord]:
     """Commits between `since` (exclusive) and HEAD (inclusive), oldest first.
 
@@ -124,6 +140,12 @@ def commits_since(
     `limit` caps the result count when set; the list is truncated from
     the *newest* end so callers can still see the most recent commits
     even when a long-tail of history exists.
+
+    `first_parent=True` walks only the mainline (`git log --first-parent`):
+    merge commits and direct pushes on the branch, hiding the individual
+    commits inside merged feature branches. On merge-based repos this
+    collapses the noise to the meaningful changelog (e.g. FortiNAC 7.6:
+    73k reachable commits → 202 mainline merges for the same window).
     """
     if not since:
         raise ValueError("commits_since requires a non-empty `since`")
@@ -133,7 +155,10 @@ def commits_since(
     SEP = "\x1f"      # field separator
     REC = "\x1e"      # record separator
     fmt = f"%H{SEP}%h{SEP}%an{SEP}%aI{SEP}%s{REC}"
-    args = ["log", "--reverse", f"--format={fmt}", f"{since}..HEAD"]
+    args = ["log", "--reverse", f"--format={fmt}"]
+    if first_parent:
+        args.append("--first-parent")
+    args.append(f"{since}..HEAD")
     raw = _run_git(repo_path, *args)
     out: list[CommitRecord] = []
     for chunk in raw.split(REC):

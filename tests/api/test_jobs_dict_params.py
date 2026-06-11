@@ -24,13 +24,16 @@ from api.job_model import (
 pytestmark = pytest.mark.integration
 
 
-REPO_KEY = make_repo_key("local", "alice", "myrepo", "en")
+# Phase 4 E (no backward compat): HTTP-API tests use 5-part keys.
+REPO_KEY = make_repo_key("local", "alice", "myrepo", "en", "main")
 PROVIDER = "claude-code-subscription"
 PARAMS = {
     "owner": "alice", "repo": "myrepo", "repo_type": "local",
     "language": "en", "local_path": "/tmp/x",
     "provider": PROVIDER, "custom_guidance": "focus on auth",
     "excluded_dirs": "vendor\nnode_modules",
+    # Phase 3: branch is part of wiki identity.
+    "branch": "main",
 }
 
 

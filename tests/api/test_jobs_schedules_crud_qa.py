@@ -30,13 +30,18 @@ from api.job_store import JobStore
 pytestmark = pytest.mark.api
 
 
-REPO_A = make_repo_key("local", "alice", "repo_a", "en")
-REPO_B = make_repo_key("local", "bob", "repo_b", "en")
+# Phase 4 E (no backward compat): schedule + trigger endpoints reject
+# 4-part keys. Tests carry the 5-part branch-aware shape with a
+# matching `branch` in params.
+REPO_A = make_repo_key("local", "alice", "repo_a", "en", "main")
+REPO_B = make_repo_key("local", "bob", "repo_b", "en", "main")
 PROVIDER = "claude-code-subscription"
 PARAMS_A = {"owner": "alice", "repo": "repo_a", "repo_type": "local",
-            "language": "en", "local_path": "/tmp/a", "provider": PROVIDER}
+            "language": "en", "local_path": "/tmp/a", "provider": PROVIDER,
+            "branch": "main"}
 PARAMS_B = {"owner": "bob", "repo": "repo_b", "repo_type": "local",
-            "language": "en", "local_path": "/tmp/b", "provider": PROVIDER}
+            "language": "en", "local_path": "/tmp/b", "provider": PROVIDER,
+            "branch": "main"}
 
 
 @pytest.fixture
@@ -240,10 +245,13 @@ async def test_put_schedule_unknown_repo_with_cron_upserts(client, app, store):
     AutoUpdateCard's "Enable auto-update" click on a fresh repo is the
     first PUT for that (job_type, repo_key), so a 404 was wrong UX. With
     `cron` provided the endpoint creates the row and returns 200.
+
+    Phase 4 E (no backward compat): the schedule key MUST be 5-part.
     """
     app.state.store = store
+    fresh_key = make_repo_key("local", "nobody", "nothing", "en", "main")
     resp = await client.put(
-        "/api/schedules/GENERATE_WIKI/local__nobody__nothing__en",
+        f"/api/schedules/GENERATE_WIKI/{fresh_key}",
         json={"cron": "0 2 * * *"},
     )
     assert resp.status_code == 200, resp.text
@@ -256,11 +264,32 @@ async def test_put_schedule_unknown_repo_with_cron_upserts(client, app, store):
     found = next(
         (s for s in listed
          if s["job_type"] == "GENERATE_WIKI"
-         and s["repo_key"] == "local__nobody__nothing__en"),
+         and s["repo_key"] == fresh_key),
         None,
     )
     assert found is not None
     assert found["cron"] == "0 2 * * *"
+
+
+async def test_put_schedule_rejects_4part_key(client, app, store):
+    """Phase 4 E: PUT /api/schedules/{type}/{key} rejects legacy 4-part
+    keys with 400 — they would create branchless schedule rows that the
+    B2 startup invariant disables."""
+    app.state.store = store
+    resp = await client.put(
+        "/api/schedules/GENERATE_WIKI/local__nobody__nothing__en",
+        json={"cron": "0 2 * * *"},
+    )
+    assert resp.status_code == 400, resp.text
+
+
+async def test_delete_schedule_rejects_4part_key(client, app, store):
+    """Same hard-cutover rule for DELETE."""
+    app.state.store = store
+    resp = await client.delete(
+        "/api/schedules/GENERATE_WIKI/local__nobody__nothing__en",
+    )
+    assert resp.status_code == 400, resp.text
 
 
 async def test_put_schedule_unknown_repo_without_cron_returns_400(

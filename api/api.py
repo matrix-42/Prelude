@@ -1,11 +1,13 @@
+import io
 import os
 import logging
+import zipfile
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from typing import List, Optional, Dict, Any, Literal
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from pydantic import BaseModel, Field
 import asyncio
 
@@ -59,8 +61,59 @@ async def lifespan(_app: "FastAPI"):
     # The env override exists for tests (which may want 0 or a large value).
     grace = int(os.environ.get("PRELUDE_SHUTDOWN_GRACE_SECONDS", "15"))
 
+    # Dev convenience: auto-generate a Fernet key at ~/.prelude/secret.key
+    # if no PRELUDE_SECRET_KEY env / file is configured. Without this,
+    # any token submission returns 503 from /api/wiki/generate ("token
+    # storage disabled"). Production deployments pre-provision the key
+    # via env or a mounted file — those paths short-circuit before the
+    # auto-gen runs. Unit tests bypass this by NOT entering the lifespan.
+    try:
+        from api import secret_store as _ss
+        _ss.ensure_dev_key_persisted()
+    except Exception as e:
+        logger.warning(f"secret_store: dev key auto-gen failed: {e}")
+
     store = JobStore()
     await store.reconcile_on_startup()
+    # Phase 2 / T1: one-shot scrub of any pre-existing plaintext tokens in
+    # legacy jobs/schedules rows. Idempotent — runs every startup.
+    _scrubbed = await store.scrub_legacy_tokens()
+    if _scrubbed["jobs_scrubbed"] or _scrubbed["schedules_scrubbed"]:
+        logger.info(f"scrubbed legacy plaintext tokens: {_scrubbed}")
+
+    # Phase 5 / branch-as-identity: migrate legacy 4-part wikicache dirs and
+    # jobs/schedules repo_key rows to the new 5-part branch-aware form.
+    # Runs BEFORE the scheduler+executor tasks spawn so no job picks up a
+    # stale legacy key (reconcile_on_startup already routed in-flight jobs).
+    # Idempotent: no-op when there's nothing to migrate.
+    try:
+        from api import wiki_storage as _ws
+        dir_report = _ws.migrate_legacy_repo_dirs()
+        if dir_report["renamed"] or dir_report["warned"] or dir_report["skipped"]:
+            logger.info(f"migrate_legacy_repo_dirs: {dir_report}")
+    except Exception as e:
+        logger.error(f"migrate_legacy_repo_dirs failed: {e}", exc_info=True)
+    # Phase 4 B2: branch-aware migration. Raises RuntimeError if it
+    # finds enabled 4-part schedules OR active 4-part jobs after
+    # migration. Both are fail-startup conditions — a branchless
+    # STALE_UPDATE / GENERATE_WIKI would bypass the drift guard once
+    # resumed by the executor. No escape hatch: this is dev-only and
+    # the operator must cancel the offending job or backfill
+    # params.branch before restart. Migration-only, no backward compat.
+    try:
+        key_report = await store.migrate_legacy_repo_keys()
+        if any(v for v in key_report.values() if isinstance(v, int) and v):
+            logger.info(f"migrate_legacy_repo_keys: {key_report}")
+    except RuntimeError as e:
+        logger.error(
+            f"migrate_legacy_repo_keys failed startup invariant: {e}",
+            exc_info=True,
+        )
+        raise
+    except Exception as e:
+        # Non-invariant failure (e.g. DB lock) — log and continue. The
+        # invariant-violation path is explicitly RuntimeError above.
+        logger.error(f"migrate_legacy_repo_keys failed: {e}", exc_info=True)
 
     executor = JobExecutor(store)
     scheduler = JobScheduler(store)
@@ -136,6 +189,11 @@ class ProcessedProjectEntry(BaseModel):
     repo_type: str # Renamed from type to repo_type for clarity with existing models
     submittedAt: int # Timestamp
     language: str # Extracted from filename
+    # Phase 4 E: branch identity is part of every wiki. Branch-aware
+    # storage dirs surface the human-readable branch from
+    # `generation.yaml`; pre-multi-module legacy dirs (post-migration:
+    # none on supported deployments) carry `null`.
+    branch: Optional[str] = None
     title: Optional[str] = None  # wiki_structure.title from manifest
     description: Optional[str] = None  # wiki_structure.description
     git: Optional[Dict[str, Any]] = None  # Git metadata captured at generation time
@@ -191,6 +249,10 @@ class WikiCacheData(BaseModel):
 class WikiCacheRequest(BaseModel):
     """
     Model for the request body when saving wiki cache.
+
+    Phase 3/4: `branch` is branch-as-identity — when set, the cache write
+    lands in the 5-part `{type}__{owner}__{repo}__b-<hex>__{lang}` storage
+    dir so wikis on different branches coexist as DISTINCT entries.
     """
     repo: RepoInfo
     language: str
@@ -198,6 +260,7 @@ class WikiCacheRequest(BaseModel):
     generated_pages: Dict[str, WikiPage]
     provider: str
     model: str
+    branch: Optional[str] = None
 
 class WikiExportRequest(BaseModel):
     """
@@ -531,16 +594,57 @@ async def wiki_generate(request: WikiGenerateRequest):
     import api.jobs.generate_wiki  # noqa: F401
 
     store = _get_store()
-    repo_key = make_repo_key(
-        request.repo_type, request.owner, request.repo, request.language
-    )
     params = request.model_dump(exclude_none=False)
+
+    # Phase 3: resolve the CANONICAL branch (D3 — repo's real default,
+    # never assume 'main'). Persist into params.branch and into the
+    # repo_key so two branches of the same repo coexist as DISTINCT
+    # wikis. Fail-closed if unresolvable.
+    from api.branch_resolve import resolve_canonical_branch, BranchResolutionError
+    try:
+        canonical_branch = resolve_canonical_branch(
+            requested_branch=request.branch,
+            repo_type=request.repo_type,
+            repo_url=request.repo_url,
+            local_path=request.local_path,
+            token=request.token,
+        )
+    except BranchResolutionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    params["branch"] = canonical_branch
+    repo_key = make_repo_key(
+        request.repo_type, request.owner, request.repo, request.language,
+        canonical_branch,
+    )
 
     # force_rebuild is a one-shot pre-job operation: purge artifacts now,
     # then drop the flag before storing params so resume/retry never re-purges.
     if params.pop("force_rebuild", False):
         from api.jobs.generate_wiki import _purge_repo_artifacts
-        _purge_repo_artifacts(request.repo_type, request.owner, request.repo, request.language)
+        _purge_repo_artifacts(
+            request.repo_type, request.owner, request.repo, request.language,
+            canonical_branch,  # Phase 3: branch-aware purge
+        )
+
+    # T1: never persist the raw token in jobs.db params. If a token was
+    # supplied, encrypt it via the secret store and save under repo_key;
+    # the handler reads it back at clone time. Fail-closed: if no
+    # encryption key is configured the request is rejected (we will NOT
+    # silently plaintext-persist).
+    raw_token = params.pop("token", None)
+    if raw_token:
+        from api import secret_store
+        if not secret_store.is_enabled():
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Token storage is disabled: server has no PRELUDE_SECRET_KEY "
+                    "configured. Set one at deploy time to enable encrypted "
+                    "token storage. (Tokens are never stored in plaintext.)"
+                ),
+            )
+        ct = secret_store.encrypt(raw_token)
+        await store.put_secret_ct(repo_key, "token", ct)
 
     try:
         job = await store.create_job(
@@ -557,12 +661,13 @@ async def wiki_generate(request: WikiGenerateRequest):
             detail={
                 "error": "idempotency_conflict",
                 "existing_job_id": exc.existing_job_id,
-                "existing_params": exc.existing_params,
+                "existing_params": _scrub_params_for_response(exc.existing_params or {}),
             },
         )
 
     # Persist filters only after the job is accepted, so stored filters always
     # match the job that actually owns this run (not a 409-rejected request).
+    # Phase 3: branch-aware path so two branches of the same repo don't share.
     await asyncio.to_thread(
         wiki_storage.save_file_filters,
         request.owner, request.repo, request.repo_type, request.language,
@@ -572,6 +677,7 @@ async def wiki_generate(request: WikiGenerateRequest):
             "included_dirs": request.included_dirs or "",
             "included_files": request.included_files or "",
         },
+        canonical_branch,  # Phase 3: branch-aware filter dir
     )
 
     return {"job_id": job.job_id, "status": job.status.value.lower()}
@@ -586,33 +692,58 @@ async def wiki_status(job_id: str):
     not from progress.pages_done. progress is used for current_step
     and the progress bar.
 
-    Falls back to the legacy in-memory WikiJob for jobs that predate
-    the new system (e.g. left over in _jobs across the cutover).
+    Migration-only project: there is no legacy in-memory WikiJob
+    fallback — every job lives in JobStore. A missing row is 404.
     """
     store = _get_store()
     job = await store.get_job(job_id)
-
-    # Legacy fallback: jobs created before the cutover live only in
-    # wiki_generator._jobs. Keep returning the old shape for them.
     if job is None:
-        from api.wiki_generator import get_job_status as _legacy
-        legacy = _legacy(job_id)
-        if not legacy:
-            raise HTTPException(status_code=404, detail="Job not found")
-        return _legacy_status_response(legacy)
+        raise HTTPException(status_code=404, detail="Job not found")
 
     progress = JobProgress.from_json(job.progress)
     repo_type, owner, repo, language = parse_repo_key(job.repo_key)
+    # Phase 4: read the branch the job was created with, so disk reads
+    # land in the correct branch-aware storage dir (no silent 4-part
+    # aliasing when job.repo_key is the 5-part form).
+    job_params: dict = {}
+    try:
+        job_params = json.loads(job.params or "{}")
+    except Exception:
+        job_params = {}
+    job_branch = (job_params.get("branch") or "").strip() or None
 
     # Read manifest from disk — wiki_structure is not on PreludeJob.
     from api import wiki_storage
-    manifest = wiki_storage.read_manifest(owner, repo, repo_type, language) or {}
+    from api.job_model import _try_split_5part as _ts5
+    # Defense-in-depth: if job.repo_key is the 5-part form but
+    # params.branch is missing (legacy terminal row, or a bug), recover
+    # the human-readable branch from generation.yaml so we never
+    # silently fall back to the 4-part path.
+    if job_branch is None and _ts5(job.repo_key) is not None:
+        try:
+            job_branch = wiki_storage.branch_for_key(job.repo_key)
+        except Exception:
+            job_branch = None
+        if not job_branch:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"job {job_id} carries 5-part repo_key {job.repo_key!r} "
+                    "but no readable branch — wiki disk reads would alias to "
+                    "the legacy 4-part path. Re-onboard the repo."
+                ),
+            )
+    manifest = (
+        wiki_storage.read_manifest(
+            owner, repo, repo_type, language, job_branch,
+        ) or {}
+    )
     wiki_structure = manifest.get("wiki_structure", {})
 
     completed_pages: dict = {}
     for page in wiki_structure.get("pages", []):
         content = wiki_storage.read_page(
-            owner, repo, repo_type, language, page["id"]
+            owner, repo, repo_type, language, page["id"], job_branch,
         )
         if not content:
             continue
@@ -651,55 +782,24 @@ async def wiki_status(job_id: str):
     }
 
 
-def _legacy_status_response(job) -> dict:
-    """Reproduce the pre-cutover response shape for in-memory WikiJob rows."""
-    return {
-        "job_id": job.job_id,
-        "status": job.status.value,
-        "progress_pct": job.progress_pct,
-        "pages_total": job.pages_total,
-        "pages_completed": job.pages_completed,
-        "current_step": job.current_step,
-        "error": job.error,
-        "wiki_structure": job.wiki_structure,
-        "completed_pages": {
-            pid: {
-                "id": pid,
-                "title": ps.title,
-                "content": ps.content or "",
-                "filePaths": next(
-                    (p.get("filePaths", []) for p in (job.wiki_structure or {})
-                     .get("pages", []) if p["id"] == pid), [],
-                ),
-                "importance": next(
-                    (p.get("importance", "medium") for p in (job.wiki_structure or {})
-                     .get("pages", []) if p["id"] == pid), "medium",
-                ),
-                "relatedPages": next(
-                    (p.get("relatedPages", []) for p in (job.wiki_structure or {})
-                     .get("pages", []) if p["id"] == pid), [],
-                ),
-            }
-            for pid, ps in job.pages.items()
-            if ps.status == "completed" and ps.content
-        },
-    }
+# Phase 4: `_legacy_status_response` removed. Every job lives in
+# JobStore; pre-cutover in-memory WikiJob rows do not exist on
+# supported deployments (migration-only project).
 
 
 @app.delete("/api/wiki/jobs/{job_id}")
 async def wiki_cancel(job_id: str):
-    """Cancel a wiki generation job in any cancellable state."""
+    """Cancel a wiki generation job in any cancellable state.
+
+    Migration-only project: there is no legacy in-memory WikiJob
+    cancel path — missing row is 404.
+    """
     store = _get_store()
     executor = _get_executor()
     job = await store.get_job(job_id)
 
     if job is None:
-        # Fall through to the legacy cancel path for pre-cutover jobs.
-        from api.wiki_generator import cancel_job as _legacy_cancel
-        ok = await _legacy_cancel(job_id)
-        if not ok:
-            raise HTTPException(status_code=404, detail="Job not found")
-        return {"status": "cancelled"}
+        raise HTTPException(status_code=404, detail="Job not found")
 
     if executor is not None:
         ok = await executor.cancel(job_id)
@@ -760,6 +860,129 @@ async def get_job_events(job_id: str, limit: int = 100):
              "payload": e.payload} for e in events]
 
 
+# --- Encrypted secret store (Phase 2 / T1) ------------------------------
+# The raw secret value is NEVER returned by any endpoint. GET only reports
+# whether one is stored; PUT writes ciphertext via the secret store;
+# DELETE removes it. If no encryption key is configured, writes return 503.
+
+class _TokenPutBody(BaseModel):
+    repo_key: str
+    token: str
+
+
+def _require_5part_repo_key(repo_key: str) -> None:
+    """Phase 4 E (no backward compat): every secret endpoint accepts
+    ONLY the branch-aware 5-part `repo_key` shape. A 4-part key would
+    silently orphan the secret slot (the actual jobs use 5-part), so
+    we reject it at the perimeter with 400.
+    """
+    from api.job_model import _try_split_5part
+    if _try_split_5part(repo_key) is None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"repo_key must be the 5-part branch-aware form "
+                f"`type__owner__repo__b-<hex>__lang`; got {repo_key!r}. "
+                "Call /api/branch/canonical to obtain the right key."
+            ),
+        )
+
+
+@app.get("/api/secrets/token")
+async def has_stored_token(repo_key: str):
+    """Returns `{stored: bool}` — never returns the raw token."""
+    _require_5part_repo_key(repo_key)
+    store = _get_store()
+    stored = await store.has_secret(repo_key, "token")
+    return {"stored": stored}
+
+
+@app.put("/api/secrets/token")
+async def put_stored_token(body: _TokenPutBody):
+    """Encrypt + store the token at-rest under repo_key. Fail-closed
+    when no PRELUDE_SECRET_KEY is configured (503). Rejects 4-part
+    keys with 400 — Phase 4 E forbids legacy-shape writes."""
+    _require_5part_repo_key(body.repo_key)
+    from api import secret_store
+    if not secret_store.is_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Token storage is disabled: server has no PRELUDE_SECRET_KEY "
+                "configured. Set one at deploy time."
+            ),
+        )
+    if not body.token:
+        raise HTTPException(status_code=400, detail="token is required")
+    ct = secret_store.encrypt(body.token)
+    store = _get_store()
+    await store.put_secret_ct(body.repo_key, "token", ct)
+    return {"stored": True}
+
+
+@app.delete("/api/secrets/token")
+async def delete_stored_token(repo_key: str):
+    """Remove the stored token for this repo_key. Rejects 4-part keys."""
+    _require_5part_repo_key(repo_key)
+    store = _get_store()
+    removed = await store.delete_secret(repo_key, "token")
+    return {"deleted": removed}
+
+
+# --- Branch canonicalization (Phase 4 E) ----------------------------------
+# The FE needs the same 5-part repo_key the backend uses for jobs, secrets,
+# and schedules — but it CANNOT compute one without canonicalizing the
+# branch (default-branch resolution requires hitting the remote git server,
+# which the FE shouldn't do). This endpoint runs the canonical resolver
+# server-side and returns `{branch, repo_key}` so the FE never constructs
+# the legacy 4-part shape.
+
+class _BranchResolveBody(BaseModel):
+    repo_type: str
+    owner: str
+    repo: str
+    language: str = "en"
+    # Empty / null means "resolve canonical default branch on the
+    # remote / locally"; non-empty is taken as the explicit requested
+    # branch (canonical resolver still validates it exists).
+    branch: Optional[str] = None
+    repo_url: Optional[str] = None
+    local_path: Optional[str] = None
+    # Token is used ONLY for the in-request ls-remote auth; it is NOT
+    # persisted by this endpoint. Use `/api/secrets/token` PUT to persist.
+    token: Optional[str] = None
+
+
+@app.post("/api/branch/canonical")
+async def resolve_branch_canonical(body: _BranchResolveBody):
+    """Resolve the canonical branch + the 5-part repo_key for a repo.
+
+    Phase 4 E: returns the same canonical (branch, 5-part repo_key)
+    pair the backend would compute internally. The FE calls this so
+    every client-side identity matches the server's — no 4-part keys
+    are ever constructed by the browser. Migration-only, no
+    backward-compat — calling without a resolvable branch is a 400.
+    """
+    from api.branch_resolve import (
+        resolve_canonical_branch, BranchResolutionError,
+    )
+    from api.job_model import make_repo_key as _mk
+    try:
+        canonical = resolve_canonical_branch(
+            requested_branch=body.branch,
+            repo_type=body.repo_type,
+            repo_url=body.repo_url,
+            local_path=body.local_path,
+            token=body.token,
+        )
+    except BranchResolutionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    repo_key = _mk(
+        body.repo_type, body.owner, body.repo, body.language, canonical,
+    )
+    return {"branch": canonical, "repo_key": repo_key}
+
+
 @app.post("/api/jobs/{job_id}/cancel")
 async def cancel_job_endpoint(job_id: str):
     return await wiki_cancel(job_id)
@@ -808,6 +1031,11 @@ async def trigger_job(job_type: str, body: _TriggerBody):
             detail=f"job_type {jt.value} has no registered handler.",
         )
 
+    # Phase 4 E (no backward compat): the perimeter rejects legacy
+    # 4-part `repo_key`. Internal callers (scheduler) always pass the
+    # 5-part form post-migration; external callers must too.
+    _require_5part_repo_key(body.repo_key)
+
     store = _get_store()
 
     # Pull saved schedule params if one exists for this (type, repo).
@@ -838,6 +1066,25 @@ async def trigger_job(job_type: str, body: _TriggerBody):
         # Malformed repo_key — let the handler surface the error.
         pass
 
+    # Phase 4 (live demo finding): when the caller passed a 5-part
+    # branch-aware repo_key but no `branch` in body / schedule / history
+    # (e.g. AutoUpdateCard "Run now" with only `{repo_key}` after the
+    # schedule was created without `params.branch`), recover the
+    # human-readable branch from `generation.yaml` so the trigger
+    # doesn't fail with "no resolvable branch". The hashed segment in
+    # the 5-part key is one-way, but generation.yaml carries the raw
+    # name. Best-effort: if recovery fails, the existing branch-check
+    # below still surfaces a clear error.
+    from api.job_model import _try_split_5part as _ts5
+    if _ts5(body.repo_key) is not None:
+        try:
+            from api import wiki_storage as _ws_local
+            recovered = _ws_local.branch_for_key(body.repo_key)
+            if recovered:
+                derived["branch"] = recovered
+        except Exception:
+            pass
+
     # `local_path` (and any other site-specific fields like
     # `excluded_dirs`, `custom_guidance`) are not derivable. Pull
     # them from the most-recent job for this repo_key — that job's
@@ -861,6 +1108,88 @@ async def trigger_job(job_type: str, body: _TriggerBody):
     merged_params = {
         **derived, **history_params, **saved_params, **(body.params or {}),
     }
+    # Phase 3: ensure the canonical branch is present and the effective
+    # repo_key reflects it. If the caller passed body.repo_key as the
+    # legacy 4-part shape and the params resolve a branch, normalize the
+    # repo_key to the 5-part form for downstream create_job.
+    #
+    # Phase 4 E: for STALE_UPDATE the canonical branch is already known
+    # (params.branch from the migrated schedule / history). Skip the
+    # network ls-remote round-trip and just rebuild the 5-part key from
+    # `merged_params['branch']`. For GENERATE_WIKI we still re-resolve
+    # because the user may have flipped branches in the regen modal.
+    from api.job_model import _try_split_5part, make_repo_key as _mk
+    effective_repo_key = body.repo_key
+    if jt == JobType.STALE_UPDATE:
+        sb = (merged_params.get("branch") or "").strip()
+        if not sb:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"STALE_UPDATE for {body.repo_key!r} has no resolvable "
+                    "branch (none in body params, saved schedule, or history). "
+                    "Re-onboard the repo so its branch is recorded."
+                ),
+            )
+        # If body.repo_key is already 5-part, trust it; otherwise rebuild.
+        if _try_split_5part(body.repo_key) is None:
+            try:
+                rt, ow, rp, lg = parse_repo_key(body.repo_key)
+            except ValueError:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Malformed repo_key: {body.repo_key!r}",
+                )
+            effective_repo_key = _mk(rt, ow, rp, lg, sb)
+    if jt == JobType.GENERATE_WIKI:
+        # Phase 3 D3: enforce canonical branch resolution (no
+        # legacy-fallback per the migrate-not-backward-compat directive).
+        from api.branch_resolve import (
+            resolve_canonical_branch, BranchResolutionError,
+        )
+        try:
+            canonical = resolve_canonical_branch(
+                requested_branch=merged_params.get("branch"),
+                repo_type=merged_params.get("repo_type", ""),
+                repo_url=merged_params.get("repo_url"),
+                local_path=merged_params.get("local_path"),
+                token=merged_params.get("token"),
+            )
+        except BranchResolutionError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        merged_params["branch"] = canonical
+        # `_mk` was imported above (top of effective_repo_key block).
+        effective_repo_key = _mk(
+            merged_params.get("repo_type", ""),
+            merged_params.get("owner", ""),
+            merged_params.get("repo", ""),
+            merged_params.get("language", "en"),
+            canonical,
+        )
+    # T1: never persist a token via this path. If one slipped in (body /
+    # schedule / legacy history), encrypt+store under repo_key and strip
+    # from params. Fail-closed if no encryption key is configured.
+    #
+    # Phase 4 E key-shape fix: store under `effective_repo_key` (the
+    # 5-part branch-aware form computed above), NOT `body.repo_key`
+    # which may be the legacy 4-part form. The handler reads back via
+    # `job.repo_key` which is now the 5-part form — storing under the
+    # 4-part form would miss on lookup and force re-prompting.
+    _raw_tok = merged_params.pop("token", None)
+    if _raw_tok:
+        from api import secret_store
+        if not secret_store.is_enabled():
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Token storage is disabled: server has no PRELUDE_SECRET_KEY "
+                    "configured. Set one at deploy time to accept token-bearing "
+                    "jobs. (Tokens are never stored in plaintext.)"
+                ),
+            )
+        await store.put_secret_ct(
+            effective_repo_key, "token", secret_store.encrypt(_raw_tok),
+        )
     if "provider" not in merged_params:
         merged_params["provider"] = os.environ.get(
             "PRELUDE_DEFAULT_PROVIDER", "claude-code-subscription",
@@ -868,9 +1197,12 @@ async def trigger_job(job_type: str, body: _TriggerBody):
 
     # force_rebuild: cancel any active job, purge the cache, then create fresh.
     # Also pop from merged_params in case it leaked in via body.params.
+    # Phase 4 E key-shape fix: cancel/purge under the 5-part
+    # `effective_repo_key`, not the (possibly 4-part) body.repo_key —
+    # the active job to cancel was created under the 5-part key.
     merged_params.pop("force_rebuild", None)
     if body.force_rebuild:
-        for active_job in await store.get_active_jobs(jt, body.repo_key):
+        for active_job in await store.get_active_jobs(jt, effective_repo_key):
             try:
                 await wiki_cancel(active_job.job_id)
             except Exception:
@@ -884,8 +1216,9 @@ async def trigger_job(job_type: str, body: _TriggerBody):
                 pass
         from api.jobs.generate_wiki import _purge_repo_artifacts
         try:
-            rt, ow, rp, lg = parse_repo_key(body.repo_key)
-            _purge_repo_artifacts(rt, ow, rp, lg)
+            rt, ow, rp, lg = parse_repo_key(effective_repo_key)
+            # Phase 3: purge branch-aware path; canonical resolved above.
+            _purge_repo_artifacts(rt, ow, rp, lg, merged_params.get("branch"))
         except Exception:
             pass  # malformed repo_key — let the handler surface the error
 
@@ -899,7 +1232,7 @@ async def trigger_job(job_type: str, body: _TriggerBody):
     try:
         job = await store.create_job(
             job_type=jt,
-            repo_key=body.repo_key,
+            repo_key=effective_repo_key,  # Phase 3: branch-aware
             trigger=TriggerType.MANUAL,
             priority=prio,
             provider=merged_params["provider"],
@@ -911,7 +1244,7 @@ async def trigger_job(job_type: str, body: _TriggerBody):
             detail={
                 "error": "idempotency_conflict",
                 "existing_job_id": exc.existing_job_id,
-                "existing_params": exc.existing_params,
+                "existing_params": _scrub_params_for_response(exc.existing_params or {}),
             },
         )
     return {"job_id": job.job_id, "status": job.status.value.lower()}
@@ -949,7 +1282,11 @@ async def list_schedules():
     return [
         {
             "id": s.id, "job_type": s.job_type.value, "repo_key": s.repo_key,
-            "cron": s.cron, "enabled": s.enabled, "params": s.params,
+            "cron": s.cron, "enabled": s.enabled,
+            "params": _scrub_params_for_response(
+                json.loads(s.params) if isinstance(s.params, str) and s.params
+                else (s.params or {})
+            ),
             "last_fired": s.last_fired,
         }
         for s in rows
@@ -968,7 +1305,9 @@ class _SchedulePatch(_SchedBaseModel):
 async def delete_schedule(job_type: str, repo_key: str):
     """Delete a schedule. 404 if no schedule exists for that
     (job_type, repo_key). Does not cancel in-flight jobs already
-    created by the schedule."""
+    created by the schedule. Phase 4 E: 4-part repo_keys are rejected
+    (the perimeter is hard-cut to 5-part)."""
+    _require_5part_repo_key(repo_key)
     store = _get_store()
     schedules = await store.list_schedules()
     target = next(
@@ -984,6 +1323,12 @@ async def delete_schedule(job_type: str, repo_key: str):
 
 @app.put("/api/schedules/{job_type}/{repo_key}")
 async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
+    # Phase 4 E (no backward compat): schedule writes MUST be branch-
+    # aware. A 4-part legacy `repo_key` here would create a branchless
+    # `job_schedules` row — exactly the kind of row the B2 startup
+    # invariant disables — so reject it at the perimeter.
+    _require_5part_repo_key(repo_key)
+
     # Reject malformed cron at write time. The runtime path catches the
     # same errors and skips the slot, but a silent-success+never-fires
     # outcome is bad UX — the user typing in the UI deserves a 422.
@@ -1126,6 +1471,15 @@ async def list_quota():
     ]
 
 
+# Sensitive params keys that must never be serialized in API responses
+# (defense-in-depth on top of the encrypted-store + strip-on-write path).
+_SENSITIVE_PARAM_KEYS = ("token", "access_token", "password", "secret")
+
+
+def _scrub_params_for_response(p: dict) -> dict:
+    return {k: v for k, v in p.items() if k not in _SENSITIVE_PARAM_KEYS}
+
+
 def _job_to_dict(job) -> dict:
     progress = JobProgress.from_json(job.progress)
     return {
@@ -1146,10 +1500,13 @@ def _job_to_dict(job) -> dict:
         # `params` is the dict the job was created with; the drawer's
         # ParamsSection reads this. Stored as a JSON string on the row
         # to keep the schema simple — surfaced as a parsed dict here
-        # for consumer convenience. May contain repo-specific knobs
-        # (custom_guidance, excluded_dirs, etc.) but no secrets — the
-        # token field is filtered before storage.
-        "params": json.loads(job.params) if job.params else {},
+        # for consumer convenience. Defense-in-depth: scrub `token`
+        # before serializing, so even if a legacy row still has one
+        # (pre-Phase-2 startup migration handles that on init too) it
+        # is never re-emitted by the API.
+        "params": _scrub_params_for_response(
+            json.loads(job.params) if job.params else {}
+        ),
         "progress": {
             "steps_total": progress.steps_total,
             "steps_done": progress.steps_done,
@@ -1275,19 +1632,111 @@ from api.job_model import parse_repo_key as _parse_repo_key
 
 
 def _parse_wiki_key(key: str) -> tuple:
-    """Parse a wiki key — delegates to the canonical parse_repo_key."""
+    """Parse a wiki key — delegates to the canonical parse_repo_key.
+
+    Returns the 4-tuple (repo_type, owner, repo, language) for both legacy
+    4-part and new 5-part keys. For 5-part keys the branch_id is dropped;
+    callers that need branch-aware lookups should use `_parse_wiki_key_branch`.
+    """
     try:
         return _parse_repo_key(key)
     except ValueError:
         raise HTTPException(
             status_code=400,
-            detail=f"Invalid wiki key. Expected 'repo_type__owner__repo__language', got: {key}",
+            detail=f"Invalid wiki key. Expected 'repo_type__owner__repo__language' or 5-part branch-aware key, got: {key}",
         )
+
+
+def _parse_wiki_key_branch(key: str) -> tuple:
+    """Parse a wiki key + recover the human-readable branch from disk.
+
+    Returns (repo_type, owner, repo, language, branch).
+
+    Phase 4 E (no backward compat): the key MUST be the 5-part
+    branch-aware form. A 4-part legacy key is rejected with 400 —
+    there is no silent fallback to the legacy storage path because
+    that would be exactly the aliasing branch-as-identity forbids.
+
+    Fail-closed: if the key is 5-part but the human-readable branch
+    cannot be recovered (missing or unparseable generation.yaml),
+    raise a 404 instead of returning `branch=None`.
+
+    Status mapping:
+      - 4-part key: 400 (forbidden shape).
+      - 5-part key, definitive miss (storage dir / generation.yaml
+        absent, file parses but has no branch field, or file is
+        unparseable YAML): 404.
+      - 5-part key, transient FS error (PermissionError, OSError on
+        the read): 503.
+    """
+    from api.job_model import _try_split_5part
+    from api.wiki_storage import BranchMetadataError
+    rt, ow, rp, lg = _parse_wiki_key(key)
+    if _try_split_5part(key) is None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"wiki key must be the 5-part branch-aware form "
+                f"`type__owner__repo__b-<hex>__lang`; got {key!r}. "
+                "Use /api/branch/canonical or /api/wiki/lookup/list to "
+                "obtain the right key."
+            ),
+        )
+    try:
+        branch = _ws.branch_for_key(key)
+    except BranchMetadataError as e:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"Wiki branch metadata is temporarily unreadable for "
+                f"{key}: {e}. Retry, or check server filesystem health."
+            ),
+        )
+    if not branch:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"Wiki not found or branch metadata missing: {key}. "
+                "Re-onboard the repository to regenerate the wiki for "
+                "the requested branch."
+            ),
+        )
+    return rt, ow, rp, lg, branch
+
+
+@app.get("/api/wiki/lookup/resolve")
+async def wiki_lookup_resolve(
+    repo: str = Query(..., description="Repository name (e.g. 'fortincm')"),
+    branch: str = Query(..., description="Branch name (the wiki's branch identity)"),
+):
+    """Resolve a repo name + branch to a 5-part wiki key.
+
+    Returns the key usable with all /api/wiki/lookup/* endpoints.
+    404 if no wiki has been generated for that repo+branch.
+    409 if multiple keys match (ambiguous).
+    """
+    matches = _ws.find_key_by_repo_branch(repo, branch)
+    if not matches:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No wiki found for repo={repo!r} branch={branch!r}",
+        )
+    if len(matches) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail={"message": "Ambiguous: multiple keys match", "keys": matches},
+        )
+    return {"key": matches[0]}
 
 
 @app.get("/api/wiki/lookup/list")
 async def wiki_lookup_list_all():
-    """List all wikis available on this server."""
+    """List all wikis available on this server.
+
+    Phase 3/4: each branch of a repo is a distinct entry. Entries from
+    branch-aware (5-part) storage dirs carry `branch_id` and `branch`
+    fields; legacy 4-part entries carry `branch_id=null, branch=null`.
+    """
     return {"wikis": _ws.list_all_wikis()}
 
 
@@ -1296,10 +1745,13 @@ async def wiki_lookup_list(key: str):
     """
     Get the wiki index for a specific wiki key.
     Returns the structure (titles, descriptions, page ids, packages) without page content.
-    Key format: repo_type__owner__repo__language (e.g., local__local__fortincm_webservice__en)
+
+    Phase 3/4: key may be the legacy 4-part `repo_type__owner__repo__language`
+    OR the 5-part branch-aware `repo_type__owner__repo__b-<hex>__language`.
+    The 5-part variant resolves to the (repo, branch)-specific storage dir.
     """
-    repo_type, owner, repo, language = _parse_wiki_key(key)
-    manifest = _ws.read_manifest(owner, repo, repo_type, language)
+    repo_type, owner, repo, language, branch = _parse_wiki_key_branch(key)
+    manifest = _ws.read_manifest(owner, repo, repo_type, language, branch)
     if not manifest:
         raise HTTPException(status_code=404, detail=f"Wiki not found: {key}")
     return manifest
@@ -1310,9 +1762,11 @@ async def wiki_lookup_page(key: str, page_id: str):
     """
     Get a single page's markdown content by wiki key and page id.
     Returns raw markdown (text/markdown content type).
+
+    Phase 3/4: branch-aware when the key is the 5-part form.
     """
-    repo_type, owner, repo, language = _parse_wiki_key(key)
-    content = _ws.read_page(owner, repo, repo_type, language, page_id)
+    repo_type, owner, repo, language, branch = _parse_wiki_key_branch(key)
+    content = _ws.read_page(owner, repo, repo_type, language, page_id, branch)
     if content is None:
         raise HTTPException(status_code=404, detail=f"Page not found: {page_id}")
     return PlainTextResponse(content=content, media_type="text/markdown")
@@ -1327,10 +1781,139 @@ async def wiki_lookup_search(
     """
     Search across all page .md files in a wiki.
     Returns a list of matches with snippets, sorted by match count.
+
+    Phase 3/4: branch-aware when the key is the 5-part form.
     """
-    repo_type, owner, repo, language = _parse_wiki_key(key)
-    results = _ws.search_pages(owner, repo, repo_type, language, q, max_results=limit)
+    repo_type, owner, repo, language, branch = _parse_wiki_key_branch(key)
+    results = _ws.search_pages(
+        owner, repo, repo_type, language, q,
+        max_results=limit, branch=branch,
+    )
     return {"query": q, "results": results, "total": len(results)}
+
+
+_SKILL_TEMPLATE_DIR = os.path.join(os.path.dirname(__file__), "skill_template")
+
+
+@app.get("/api/wiki/pages-zip/{key}")
+async def wiki_pages_zip(key: str):
+    """Return a ZIP of all wiki pages mirroring the pages/ layout that sync.sh produces.
+
+    Structure in the ZIP:
+      pages/index.md
+      pages/architecture-overview.md
+      pages/<module>/page-1.md  ...
+    """
+    repo_type, owner, repo, language, branch = _parse_wiki_key_branch(key)
+    storage_dir = _ws.get_storage_dir(owner, repo, repo_type, language, branch)
+
+    buf = io.BytesIO()
+    added = 0
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        # Repo-level pages (flat under pages/)
+        repo_pages_dir = os.path.join(storage_dir, "pages")
+        if os.path.isdir(repo_pages_dir):
+            for fn in sorted(os.listdir(repo_pages_dir)):
+                if fn.endswith(".md"):
+                    fp = os.path.join(repo_pages_dir, fn)
+                    zf.write(fp, arcname=f"pages/{fn}")
+                    added += 1
+
+        # Module pages (pages/<module>/<stem>.md)
+        modules_dir = os.path.join(storage_dir, "modules")
+        if os.path.isdir(modules_dir):
+            for mod in sorted(os.listdir(modules_dir)):
+                mod_pages_dir = os.path.join(modules_dir, mod, "pages")
+                if not os.path.isdir(mod_pages_dir):
+                    continue
+                for fn in sorted(os.listdir(mod_pages_dir)):
+                    if fn.endswith(".md"):
+                        fp = os.path.join(mod_pages_dir, fn)
+                        zf.write(fp, arcname=f"pages/{mod}/{fn}")
+                        added += 1
+
+    if added == 0:
+        raise HTTPException(status_code=404, detail=f"No pages found for key: {key}")
+
+    buf.seek(0)
+    filename = f"{repo}-wiki-pages.zip"
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+@app.get("/api/wiki/skill-package/{key}")
+async def wiki_skill_package(
+    key: str,
+    server_url: str = Query(..., description="Base URL agents will use to reach this server"),
+):
+    """Return a pre-configured skill ZIP for the given wiki key.
+
+    The ZIP contains SKILL.md, config.env (pre-filled), and scripts/sync.sh.
+    server_url should be the origin confirmed by the user in the download modal
+    (pre-filled from window.location.origin on the frontend).
+    """
+    repo_type, owner, repo, language, branch = _parse_wiki_key_branch(key)
+
+    # Parse remaining fields from the 5-part key segments
+    from api.job_model import _try_split_5part
+    p5 = _try_split_5part(key)
+    if p5 is None:
+        raise HTTPException(status_code=400, detail="skill-package requires a 5-part branch-aware key")
+    rt, ow, rp, _bid, lg = p5
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    server_url = server_url.rstrip("/")
+
+    # Render config.env from template
+    config_template_path = os.path.join(_SKILL_TEMPLATE_DIR, "config.env")
+    try:
+        with open(config_template_path, encoding="utf-8") as f:
+            config_content = f.read()
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"skill template missing: {e}")
+
+    config_rendered = (
+        config_content
+        .replace("{{SERVER_URL}}", server_url)
+        .replace("{{KEY}}", key)
+        .replace("{{REPO}}", rp)
+        .replace("{{BRANCH}}", branch or "")
+        .replace("{{OWNER}}", ow)
+        .replace("{{REPO_TYPE}}", rt)
+        .replace("{{LANGUAGE}}", lg)
+        .replace("{{TIMESTAMP}}", timestamp)
+    )
+
+    # Read verbatim files
+    skill_md_path = os.path.join(_SKILL_TEMPLATE_DIR, "SKILL.md")
+    sync_sh_path = os.path.join(_SKILL_TEMPLATE_DIR, "scripts", "sync.sh")
+    try:
+        with open(skill_md_path, encoding="utf-8") as f:
+            skill_md_content = f.read()
+        with open(sync_sh_path, encoding="utf-8") as f:
+            sync_sh_content = f.read()
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"skill template missing: {e}")
+
+    # Build ZIP in memory
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("prelude/SKILL.md", skill_md_content)
+        zf.writestr("prelude/config.env", config_rendered)
+        info = zipfile.ZipInfo("prelude/scripts/sync.sh")
+        info.external_attr = 0o755 << 16  # executable bit
+        zf.writestr(info, sync_sh_content)
+    buf.seek(0)
+
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": "attachment; filename=prelude-skill.zip"},
+    )
+
 
 # --- Wiki Cache Helper Functions ---
 
@@ -1340,55 +1923,48 @@ WIKI_CACHE_DIR = os.path.join(get_prelude_default_root_path(), "wikicache")
 os.makedirs(WIKI_CACHE_DIR, exist_ok=True)
 
 
-def _legacy_json_path(owner: str, repo: str, repo_type: str, language: str) -> str:
-    """Path to an old-format single-JSON cache file (for backward-compat migration)."""
-    filename = f"prelude_cache_{repo_type}_{owner}_{repo}_{language}.json"
-    return os.path.join(WIKI_CACHE_DIR, filename)
-
-
-async def read_wiki_cache(owner: str, repo: str, repo_type: str, language: str) -> Optional[WikiCacheData]:
+async def read_wiki_cache(owner: str, repo: str, repo_type: str, language: str,
+                           branch: Optional[str] = None) -> Optional[WikiCacheData]:
+    """Read wiki cache from the (branch-aware when `branch` given) file
+    storage. Migration-only project: there is no legacy single-JSON
+    fallback — pre-multi-module caches were rewritten by the Phase 5
+    storage migration at startup.
     """
-    Read wiki cache from file-based storage.
-    Falls back to auto-migrating old-format single-JSON caches.
-    """
-    # Try the new file-based format first
-    data = wiki_storage.read_full_wiki(owner, repo, repo_type, language)
-    if data:
-        try:
-            return WikiCacheData(**data)
-        except Exception as e:
-            logger.error(f"Error parsing wiki cache from storage: {e}")
-            return None
-
-    # Fallback: legacy single-JSON file — migrate it to the new format
-    legacy_path = _legacy_json_path(owner, repo, repo_type, language)
-    if os.path.exists(legacy_path):
-        logger.info(f"Migrating legacy cache: {legacy_path}")
-        try:
-            wiki_storage.migrate_legacy_json(legacy_path, owner, repo, repo_type, language)
-            data = wiki_storage.read_full_wiki(owner, repo, repo_type, language)
-            if data:
-                return WikiCacheData(**data)
-        except Exception as e:
-            logger.error(f"Migration failed for {legacy_path}: {e}")
-
-    return None
+    data = wiki_storage.read_full_wiki(owner, repo, repo_type, language, branch)
+    if not data:
+        return None
+    try:
+        return WikiCacheData(**data)
+    except Exception as e:
+        logger.error(f"Error parsing wiki cache from storage: {e}")
+        return None
 
 
 async def save_wiki_cache(data: WikiCacheRequest) -> bool:
-    """Save wiki cache using multi-module storage layout."""
+    """Save wiki cache using multi-module storage layout.
+
+    Phase 3/4: when `data.branch` is set, writes land in the branch-aware
+    5-part storage dir so different branches of the same repo never
+    overwrite each other.
+    """
     import json as _json
     try:
         owner = data.repo.owner
         repo = data.repo.repo
         repo_type = data.repo.type
         lang = data.language
+        branch = (data.branch or "").strip() or None
 
-        storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, lang)
+        storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, lang, branch)
+        init_block: Dict[str, Any] = {
+            "owner": owner, "repo": repo,
+            "repo_type": repo_type, "language": lang,
+        }
+        if branch:
+            init_block["branch"] = branch
         wiki_storage.update_generation_yaml_safe(
             storage_dir,
-            updates={"init": {"owner": owner, "repo": repo,
-                               "repo_type": repo_type, "language": lang}},
+            updates={"init": init_block},
         )
 
         # Use repo name as the module name (single synthetic-root convention)
@@ -1419,24 +1995,41 @@ async def get_cached_wiki(
     owner: str = Query(..., description="Repository owner"),
     repo: str = Query(..., description="Repository name"),
     repo_type: str = Query(..., description="Repository type (e.g., github, gitlab)"),
-    language: str = Query(..., description="Language of the wiki content")
+    language: str = Query(..., description="Language of the wiki content"),
+    branch: str = Query(
+        ...,
+        description=(
+            "Branch identity (Phase 4 E, REQUIRED). The cache lookup is "
+            "branch-aware — main vs 7.6 wikis of the same repo are separate. "
+            "Omitting this is a 400; no legacy 4-part path remains."
+        ),
+    ),
 ):
+    """Retrieves cached wiki data (structure + generated pages) for a
+    (repo, branch) pair. Phase 4 E: branch is required — no legacy
+    4-part cache lookup exists.
     """
-    Retrieves cached wiki data (structure and generated pages) for a repository.
-    """
+    branch_norm = (branch or "").strip()
+    if not branch_norm:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "branch is required (no legacy 4-part lookup). "
+                "Use /api/branch/canonical to resolve the canonical branch first."
+            ),
+        )
     # Language validation
     supported_langs = configs["lang_config"]["supported_languages"]
     if not supported_langs.__contains__(language):
         language = configs["lang_config"]["default"]
 
-    logger.info(f"Attempting to retrieve wiki cache for {owner}/{repo} ({repo_type}), lang: {language}")
-    cached_data = await read_wiki_cache(owner, repo, repo_type, language)
+    logger.info(f"Attempting to retrieve wiki cache for {owner}/{repo} ({repo_type}), branch={branch_norm}, lang: {language}")
+    cached_data = await read_wiki_cache(owner, repo, repo_type, language, branch_norm)
     if cached_data:
         return cached_data
     else:
         # Return 200 with null body if not found, as frontend expects this behavior
-        # Or, raise HTTPException(status_code=404, detail="Wiki cache not found") if preferred
-        logger.info(f"Wiki cache not found for {owner}/{repo} ({repo_type}), lang: {language}")
+        logger.info(f"Wiki cache not found for {owner}/{repo} ({repo_type}), branch={branch_norm}, lang: {language}")
         return None
 
 @app.post("/api/wiki_cache")
@@ -1500,11 +2093,28 @@ async def delete_wiki_cache(
     repo: str = Query(..., description="Repository name"),
     repo_type: str = Query(..., description="Repository type (e.g., github, gitlab)"),
     language: str = Query(..., description="Language of the wiki content"),
+    branch: str = Query(
+        ...,
+        description=(
+            "Phase 4 E (REQUIRED) branch identity. Only the wiki/schedule "
+            "for (repo, branch) is deleted — other branches coexist untouched. "
+            "Omitting this is a 400; no legacy 4-part bare-key delete remains."
+        ),
+    ),
     authorization_code: Optional[str] = Query(None, description="Authorization code")
 ):
+    """Deletes the wiki cache + STALE_UPDATE schedule for a SPECIFIC
+    (repo, branch) pair. Phase 4 E: branch is required.
     """
-    Deletes a specific wiki cache from the file system.
-    """
+    branch_norm = (branch or "").strip()
+    if not branch_norm:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "branch is required (no legacy 4-part delete). "
+                "Use /api/branch/canonical to resolve the canonical branch first."
+            ),
+        )
     # Language validation
     supported_langs = configs["lang_config"]["supported_languages"]
     if not supported_langs.__contains__(language):
@@ -1515,24 +2125,19 @@ async def delete_wiki_cache(
         if not authorization_code or WIKI_AUTH_CODE != authorization_code:
             raise HTTPException(status_code=401, detail="Authorization code is invalid")
 
-    logger.info(f"Attempting to delete wiki cache for {owner}/{repo} ({repo_type}), lang: {language}")
+    logger.info(
+        f"Attempting to delete wiki cache for {owner}/{repo} ({repo_type}), "
+        f"branch={branch_norm}, lang: {language}"
+    )
 
-    # Delete new file-based storage
-    deleted = wiki_storage.delete_wiki(owner, repo, repo_type, language)
-
-    # Also delete legacy single-JSON file if it exists
-    legacy_path = _legacy_json_path(owner, repo, repo_type, language)
-    if os.path.exists(legacy_path):
-        try:
-            os.remove(legacy_path)
-            deleted = True
-        except Exception as e:
-            logger.warning(f"Failed to delete legacy cache: {e}")
+    # Delete file-based storage (branch-aware). Migration-only project:
+    # the legacy single-JSON cache fallback was stripped in Phase 4.
+    deleted = wiki_storage.delete_wiki(owner, repo, repo_type, language, branch_norm)
 
     # Delete any associated STALE_UPDATE schedule so the auto-update
     # job does not fire for a wiki that no longer exists.
     from api.job_model import make_repo_key, JobType
-    repo_key = make_repo_key(repo_type, owner, repo, language)
+    repo_key = make_repo_key(repo_type, owner, repo, language, branch_norm)
     store = _get_store()
     try:
         schedules = await store.list_schedules()
@@ -1612,8 +2217,14 @@ async def get_processed_projects():
         for wiki in wikis:
             try:
                 import yaml as _yaml
+                # Phase 4 E: pass the wiki's branch through so branch-aware
+                # storage dirs resolve correctly. Without this, 5-part wikis
+                # would fall through to the legacy 4-part path and could
+                # be silently dropped from the listing.
+                wiki_branch = wiki.get("branch") or None
                 storage_dir = wiki_storage.get_storage_dir(
-                    wiki["owner"], wiki["repo"], wiki["repo_type"], wiki["language"]
+                    wiki["owner"], wiki["repo"], wiki["repo_type"],
+                    wiki["language"], wiki_branch,
                 )
                 gen_path = os.path.join(storage_dir, "generation.yaml")
                 gen: dict = {}
@@ -1662,6 +2273,10 @@ async def get_processed_projects():
                         repo_type=wiki["repo_type"],
                         submittedAt=int(stats.st_mtime * 1000),
                         language=wiki["language"],
+                        # Phase 4 E: human-readable branch on every entry
+                        # so the UI can round-trip identity (link, delete,
+                        # filter). list_all_wikis already includes it.
+                        branch=wiki_branch,
                         title=repo_name,
                         description=gen.get("description") or wiki["repo"],
                         git=gen.get("git"),

@@ -21,7 +21,8 @@ from api.job_model import JobType, make_repo_key
 pytestmark = pytest.mark.integration
 
 
-REPO_KEY = make_repo_key("local", "alice", "myrepo", "en")
+# Phase 4 E (no backward compat): PUT /api/schedules requires 5-part.
+REPO_KEY = make_repo_key("local", "alice", "myrepo", "en", "main")
 
 
 @pytest.fixture

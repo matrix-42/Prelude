@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useState, useEffect, useRef, useMemo } from 'react';
-import { useParams, useSearchParams } from 'next/navigation';
+import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { FaArrowLeft, FaSync, FaDownload, FaArrowRight, FaArrowUp, FaTimes } from 'react-icons/fa';
 import ThemeToggle from '@/components/theme-toggle';
@@ -47,13 +47,32 @@ export default function SlidesPage() {
   // Get route parameters and search params
   const params = useParams();
   const searchParams = useSearchParams();
+  const router = useRouter();
 
   // Extract owner and repo from route params
   const owner = params.owner as string;
   const repo = params.repo as string;
 
-  // Extract tokens from search params
-  const token = searchParams.get('token') || '';
+  // Phase 2: tokens are no longer carried in the browser at rest. Same
+  // note as workshop — private-repo slides calls are a known limitation
+  // until the upstream API resolves token from /api/secrets/token.
+  const token = '';
+  // Defensive scrub: drop any stale ?token= from the address bar.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('token')) {
+      url.searchParams.delete('token');
+      window.history.replaceState({}, '', url.toString());
+    }
+  }, []);
+  // Token-free query string for back-link construction.
+  const backLinkSearch = (() => {
+    if (typeof window === 'undefined') return '';
+    const u = new URL(window.location.href);
+    u.searchParams.delete('token');
+    return u.search;
+  })();
   const repoType = searchParams.get('type') || 'github';
   const localPath = searchParams.get('local_path') ? decodeURIComponent(searchParams.get('local_path') || '') : undefined;
   const repoUrl = searchParams.get('repo_url') ? decodeURIComponent(searchParams.get('repo_url') || '') : undefined;
@@ -119,14 +138,81 @@ export default function SlidesPage() {
 
   const [cachedWikiContent, setCachedWikiContent] = useState<WikiCacheData | null>(null);
 
-  // Function to fetch cached wiki content
+  // Phase 4 E (codex round 4): /api/wiki_cache requires `branch`. If
+  // the URL lacks `?branch=` (stale bookmark), canonicalize the
+  // default and REWRITE the URL so all downstream effects see the
+  // branch synchronously on the next render — the page's existing
+  // one-shot load effect would otherwise miss the cache on the first
+  // (branchless) run and never retry.
+  const branchParam = searchParams.get('branch') || '';
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (branchParam) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const r = await fetch('/api/branch/canonical', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            repo_type: repoInfo.type,
+            owner: repoInfo.owner,
+            repo: repoInfo.repo,
+            language,
+            branch: null,
+            repo_url: repoInfo.type === 'local' ? null : repoUrl ?? null,
+            local_path: repoInfo.type === 'local' ? (repoInfo.localPath ?? null) : null,
+            token: null,
+          }),
+        });
+        if (cancelled) return;
+        if (r.ok) {
+          const j = await r.json();
+          if (j?.branch) {
+            const sp = new URLSearchParams(searchParams?.toString() ?? '');
+            sp.set('branch', j.branch);
+            router.replace(`${window.location.pathname}?${sp.toString()}`);
+            return;
+          }
+          setError(
+            'Server returned no canonical branch. Append `?branch=<name>` ' +
+            'to the URL or re-onboard the repo.',
+          );
+          setIsLoading(false);
+        } else {
+          const body = await r.json().catch(() => ({}));
+          setError(
+            body?.detail ||
+            `Could not resolve a default branch (status ${r.status}).`,
+          );
+          setIsLoading(false);
+        }
+      } catch {
+        if (cancelled) return;
+        // codex round 4 finding #1: don't hang on the loading state
+        // if canonicalization fails — surface an explicit error.
+        setError(
+          'Could not resolve a default branch. Append `?branch=<name>` ' +
+          'to the URL or re-onboard the repo.',
+        );
+        setIsLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [branchParam, repoInfo, language, repoUrl]);
+
+  // Function to fetch cached wiki content. Gated on a resolved branch
+  // — without `branch` the backend returns 400 under the hard cutover.
   const fetchCachedWikiContent = useCallback(async () => {
+    if (!branchParam) return null;
     try {
       const params = new URLSearchParams({
         owner: repoInfo.owner,
         repo: repoInfo.repo,
         repo_type: repoInfo.type,
         language: language,
+        branch: branchParam,
       });
       const response = await fetch(`/api/wiki_cache?${params.toString()}`);
 
@@ -149,7 +235,7 @@ export default function SlidesPage() {
       console.error('Error loading from server cache:', error);
       return null;
     }
-  }, [repoInfo.owner, repoInfo.repo, repoInfo.type, language]);
+  }, [repoInfo.owner, repoInfo.repo, repoInfo.type, language, branchParam]);
 
   // Generate slides content
   const generateSlidesContent = useCallback(async () => {
@@ -1179,7 +1265,7 @@ Please return ONLY the HTML with no markdown formatting or code blocks. Just the
           <div className="container mx-auto px-4 py-3 flex items-center justify-between">
             <div className="flex items-center space-x-4">
               <Link
-                href={`/${owner}/${repo}${window.location.search}`}
+                href={`/${owner}/${repo}${backLinkSearch}`}
                 className="flex items-center text-[var(--foreground)] hover:text-[var(--accent-primary)] transition-colors"
               >
                 <FaArrowLeft className="mr-2" />

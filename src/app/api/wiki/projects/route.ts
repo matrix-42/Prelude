@@ -18,14 +18,18 @@ interface ApiProcessedProject {
   repo_type: string;
   submittedAt: number;
   language: string;
+  branch?: string | null;  // Phase 4 E: branch identity round-trips here
   auto_update?: AutoUpdateStatus | null;
 }
-// Payload for deleting a project cache
+// Payload for deleting a project cache. Phase 4 E (no backward compat):
+// `branch` is REQUIRED — the backend rejects DELETE /api/wiki_cache
+// without it (400). Callers must obtain the branch from the listing.
 interface DeleteProjectCachePayload {
   owner: string;
   repo: string;
   repo_type: string;
   language: string;
+  branch: string;
 }
 
 /** Type guard to validate DeleteProjectCachePayload at runtime */
@@ -36,7 +40,8 @@ function isDeleteProjectCachePayload(obj: unknown): obj is DeleteProjectCachePay
     'owner' in obj && typeof (obj as Record<string, unknown>).owner === 'string' && ((obj as Record<string, unknown>).owner as string).trim() !== '' &&
     'repo' in obj && typeof (obj as Record<string, unknown>).repo === 'string' && ((obj as Record<string, unknown>).repo as string).trim() !== '' &&
     'repo_type' in obj && typeof (obj as Record<string, unknown>).repo_type === 'string' && ((obj as Record<string, unknown>).repo_type as string).trim() !== '' &&
-    'language' in obj && typeof (obj as Record<string, unknown>).language === 'string' && ((obj as Record<string, unknown>).language as string).trim() !== ''
+    'language' in obj && typeof (obj as Record<string, unknown>).language === 'string' && ((obj as Record<string, unknown>).language as string).trim() !== '' &&
+    'branch' in obj && typeof (obj as Record<string, unknown>).branch === 'string' && ((obj as Record<string, unknown>).branch as string).trim() !== ''
   );
 }
 
@@ -89,8 +94,9 @@ export async function DELETE(request: Request) {
         { status: 400 }
       );
     }
-    const { owner, repo, repo_type, language } = body;
-    const params = new URLSearchParams({ owner, repo, repo_type, language });
+    const { owner, repo, repo_type, language, branch } = body;
+    // Phase 4 E: branch is required by the backend; forward it.
+    const params = new URLSearchParams({ owner, repo, repo_type, language, branch });
     const response = await fetch(`${CACHE_API_ENDPOINT}?${params}`, {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },

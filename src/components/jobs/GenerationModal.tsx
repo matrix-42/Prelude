@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { FaSave, FaTimes, FaUndo } from 'react-icons/fa';
 import Markdown from '@/components/Markdown';
 import TokenInput from '@/components/TokenInput';
@@ -77,12 +77,21 @@ interface GenerationModalProps {
   onSaveGuidance: () => Promise<void>;
   // Token / auth / branch (non-local repos)
   showTokenInput: boolean;
+  /** Phase 2: a token is already stored encrypted server-side for this
+   *  repo. Shown to the user as a masked sentinel; leaving the field
+   *  blank reuses the stored token. */
+  hasStoredToken?: boolean;
+  onClearStoredToken?: () => void;
   repositoryType?: 'github' | 'gitlab' | 'bitbucket';
   branch?: string;
   onBranchChange?: (v: string) => void;
   authRequired: boolean;
   authCode: string;        setAuthCode: (v: string) => void;
   isAuthLoading: boolean;
+  /** Auto-focus one of the modal's inputs when it opens. Set to
+   *  'branch' by the home page's "Onboard another branch" collision
+   *  fork so the user's cursor lands directly in the branch field. */
+  focusOnOpen?: 'branch';
   // Primary action — filter values passed explicitly to avoid React stale-state race
   onGenerate: (token?: string, filters?: {
     excludedDirs: string; excludedFiles: string;
@@ -101,11 +110,26 @@ export function GenerationModal({
   guidanceText, setGuidanceText,
   guidanceFileText, guidanceUsed, guidancePath,
   guidanceBusy, onSaveGuidance,
-  showTokenInput, repositoryType = 'github',
+  showTokenInput, hasStoredToken = false, onClearStoredToken,
+  repositoryType = 'github',
   branch = '', onBranchChange,
   authRequired, authCode, setAuthCode, isAuthLoading,
+  focusOnOpen,
   onGenerate,
 }: GenerationModalProps) {
+  // Ref → branch input. When focusOnOpen='branch', we focus this
+  // element on the first frame after isOpen flips true.
+  const branchInputRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (!isOpen) return;
+    if (focusOnOpen !== 'branch') return;
+    // Defer to the next tick so the input is mounted in the DOM.
+    const id = window.setTimeout(() => {
+      branchInputRef.current?.focus();
+      branchInputRef.current?.select();
+    }, 50);
+    return () => window.clearTimeout(id);
+  }, [isOpen, focusOnOpen]);
   const [tab, setTab] = useState<Tab>('edit');
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -384,26 +408,41 @@ export function GenerationModal({
             )}
           </div>
 
-          {/* ── Branch / Token / Auth (non-local repos only) ── */}
+          {/* ── Branch (ALWAYS shown — branch is part of wiki identity) ── */}
+          {/* Phase 4: branch input is no longer hidden when no token is
+              needed. Each (repo, branch) pair is a distinct wiki, so
+              the user must always be able to choose a different branch
+              to onboard the same repo on a new branch. */}
+          <div className="px-5 py-4 border-b border-[var(--border-color)]">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)] mb-3">
+              Branch
+            </h4>
+            <div className="flex items-center gap-3">
+              <label htmlFor="gen-branch" className="text-sm text-[var(--foreground)] whitespace-nowrap">Branch</label>
+              <input
+                id="gen-branch"
+                ref={branchInputRef}
+                type="text"
+                value={branch}
+                onChange={(e) => onBranchChange?.(e.target.value)}
+                placeholder="default"
+                disabled={busy || isRegen}
+                className="input-japanese w-40 px-3 py-1.5 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono disabled:opacity-50 disabled:cursor-not-allowed"
+              />
+              <span className="text-xs text-[var(--muted)]">
+                {isRegen
+                  ? 'Branch is fixed for this wiki — create a new wiki to target a different branch.'
+                  : "Leave empty for the repo’s default branch. Different branches = separate wikis."}
+              </span>
+            </div>
+          </div>
+
+          {/* ── Token / Auth (non-local repos only) ── */}
           {(showTokenInput || authRequired || isAuthLoading) && (
             <div className="px-5 py-4 border-b border-[var(--border-color)]">
               <h4 className="text-xs font-semibold uppercase tracking-wide text-[var(--muted)] mb-3">
                 Access
               </h4>
-              {showTokenInput && (
-                <div className="flex items-center gap-3 mb-3">
-                  <label htmlFor="gen-branch" className="text-sm text-[var(--foreground)] whitespace-nowrap">Branch</label>
-                  <input
-                    id="gen-branch"
-                    type="text"
-                    value={branch}
-                    onChange={(e) => onBranchChange?.(e.target.value)}
-                    placeholder="default"
-                    className="input-japanese w-40 px-3 py-1.5 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
-                  />
-                  <span className="text-xs text-[var(--muted)]">Leave empty for remote default</span>
-                </div>
-              )}
               {showTokenInput && !localToken && (
                 <div className="mb-3 px-3 py-2 rounded-md bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs">
                   A personal access token is required for private repositories. Enter it below, or leave empty for public repos.
@@ -418,6 +457,8 @@ export function GenerationModal({
                   showTokenSection={showTokenSection}
                   onToggleTokenSection={() => setShowTokenSection(!showTokenSection)}
                   allowPlatformChange={false}
+                  hasStoredToken={hasStoredToken}
+                  onClearStoredToken={onClearStoredToken}
                 />
               )}
               {isAuthLoading && (

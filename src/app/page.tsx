@@ -128,6 +128,95 @@ export default function Home() {
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [selectedLanguage, setSelectedLanguage] = useState<string>(language);
+  // Existing-wiki detection: when the user-typed URL resolves to an
+  // already-onboarded (repo, default-branch) pair, surface a "fork"
+  // affordance with TWO actions: open the existing wiki, OR onboard
+  // another branch (navigates with `?intent=generate` so the regen
+  // modal opens with focus in the Branch field). Per codex review:
+  // collision is a FORK, not a rejection — we don't disable the
+  // main Generate button; we just stop auto-navigation and surface
+  // the two paths.
+  const [existingWiki, setExistingWiki] = useState<{
+    owner: string;
+    repo: string;
+    repoType: string;
+    branch: string;
+    repoUrl: string | null;
+    localPath: string | null;
+  } | null>(null);
+  const existingProbeRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    // Debounce so we don't probe on every keystroke.
+    if (existingProbeRef.current) clearTimeout(existingProbeRef.current);
+    setExistingWiki(null);
+    const input = repositoryInput.trim();
+    if (!input) return;
+    const parsed = parseRepositoryInput(input);
+    if (!parsed) return;
+    existingProbeRef.current = setTimeout(async () => {
+      try {
+        // Step 1: resolve canonical branch + 5-part repo_key.
+        const apiType = (parsed.type === 'local' ? 'local' : selectedPlatform) || 'github';
+        const probe = await fetch('/api/branch/canonical', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            repo_type: apiType,
+            owner: parsed.owner,
+            repo: parsed.repo,
+            language: selectedLanguage,
+            branch: null,  // probe the DEFAULT only
+            repo_url: parsed.localPath ? null : input,
+            local_path: parsed.localPath || null,
+            token: accessToken || null,
+          }),
+        });
+        if (!probe.ok) return; // private repo / unreachable — no notice
+        const { branch: defBranch } = await probe.json();
+        if (!defBranch) return;
+        // Step 2: does a wiki exist for that (repo, default branch)?
+        const sp = new URLSearchParams({
+          owner: parsed.owner, repo: parsed.repo,
+          repo_type: apiType, language: selectedLanguage,
+          branch: defBranch,
+        });
+        const cache = await fetch(`/api/wiki_cache?${sp.toString()}`);
+        if (!cache.ok) return;
+        const body = await cache.json();
+        if (body && body.wiki_structure) {
+          setExistingWiki({
+            owner: parsed.owner, repo: parsed.repo, repoType: apiType,
+            branch: defBranch,
+            repoUrl: parsed.localPath ? null : input,
+            localPath: parsed.localPath || null,
+          });
+        }
+      } catch { /* network — no notice */ }
+    }, 400);
+    return () => {
+      if (existingProbeRef.current) clearTimeout(existingProbeRef.current);
+    };
+    // Inputs that change the (repo, default-branch) identity probe.
+  }, [repositoryInput, selectedPlatform, selectedLanguage, accessToken]);
+
+  /** Build the URL to view the existing wiki (no modal, just open it). */
+  const collisionForkHref = (): string => {
+    if (!existingWiki) return '/';
+    const p = new URLSearchParams({
+      type: existingWiki.repoType,
+      language: selectedLanguage,
+      branch: existingWiki.branch,
+    });
+    if (existingWiki.repoUrl) p.set('repo_url', encodeURIComponent(existingWiki.repoUrl));
+    if (existingWiki.localPath) p.set('local_path', encodeURIComponent(existingWiki.localPath));
+    return `/${existingWiki.owner}/${existingWiki.repo}?${p.toString()}`;
+  };
+  // When the user clicks "Onboard another branch", reveal an inline
+  // branch input rather than navigating to the existing wiki's page.
+  // The new branch is a brand-new wiki, so it should look like fresh
+  // onboarding — never surface the existing-branch wiki content.
+  const [pivotBranch, setPivotBranch] = useState<string>('');
+  const [pivotMode, setPivotMode] = useState<boolean>(false);
 
   // Authentication state
   const [authRequired, setAuthRequired] = useState<boolean>(false);
@@ -240,6 +329,13 @@ export default function Home() {
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
 
+    // The collision fork affordance is rendered inline; we don't need
+    // to block submit here. The Generate button stays enabled — if
+    // the user wants to bypass the fork buttons and submit, that's
+    // valid (e.g., they cleared the URL and re-typed). The
+    // handleGenerateWiki body re-checks existence and surfaces the
+    // fork again if the new submit hits an existing wiki.
+
     // Parse repository input to validate
     const parsedRepo = parseRepositoryInput(repositoryInput);
 
@@ -278,7 +374,11 @@ export default function Home() {
     return true;
   };
 
-  const handleGenerateWiki = async () => {
+  const handleGenerateWiki = async (branchOverrideArg?: string) => {
+    // `branchOverrideArg` lets callers (e.g. the collision-fork's
+    // pivot-branch Continue button) pass a freshly-typed branch
+    // without waiting for React to flush a setBranch state update.
+    const explicitBranch = (branchOverrideArg ?? branch).trim();
 
     // Check authorization code
     const validation = await validateAuthCode();
@@ -308,16 +408,123 @@ export default function Home() {
 
     const { owner, repo, type, localPath } = parsedRepo;
 
-    // Store tokens in query params if they exist
+    // T1/T3: the access token MUST NOT travel in the URL (URL params leak
+    // via history / Referer / server logs) AND MUST NOT be persisted in
+    // browser storage (sessionStorage is plaintext-at-rest). Instead, POST
+    // it directly to the server-side encrypted secret store BEFORE
+    // navigating; the repo page reads /api/secrets/token to learn it's
+    // stored and renders a masked sentinel. The browser never holds the
+    // raw value beyond this submit.
+    //
+    // Phase 4 E (no backward compat): both the canonical branch resolution
+    // AND the 5-part `repo_key` come from the SERVER via
+    // `POST /api/branch/canonical`. The browser never constructs a 4-part
+    // legacy `repo_key`. If branch resolution fails (e.g. private remote
+    // without a token), surface the error and stop — no silent default.
     const params = new URLSearchParams();
-    if (branch.trim()) {
-      params.append('branch', branch.trim());
+    const apiType = (type === 'local' ? type : selectedPlatform) || 'github';
+    let canonicalBranch = '';
+    let canonicalRepoKey = '';
+    try {
+      const r = await fetch('/api/branch/canonical', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repo_type: apiType,
+          owner,
+          repo,
+          language: selectedLanguage,
+          branch: explicitBranch || null,
+          repo_url: localPath ? null : repositoryInput,
+          local_path: localPath || null,
+          token: accessToken || null,
+        }),
+      });
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        setError(
+          j?.detail ||
+          `Could not resolve the branch for this repository (status ${r.status}).`,
+        );
+        setIsSubmitting(false);
+        return;
+      }
+      const j = await r.json();
+      canonicalBranch = (j?.branch || '').trim();
+      canonicalRepoKey = (j?.repo_key || '').trim();
+      if (!canonicalBranch || !canonicalRepoKey) {
+        setError('Branch resolution returned an incomplete response.');
+        setIsSubmitting(false);
+        return;
+      }
+    } catch {
+      setError('Could not reach the server to resolve the branch.');
+      setIsSubmitting(false);
+      return;
     }
+
+    // Hard guard: after canonical resolve, ALWAYS check if a wiki for
+    // (repo, canonicalBranch) is already on disk. The debounced
+    // typing-time detection effect can silently bail when the
+    // canonical probe fails (private repo, no token), so the user
+    // might click Generate without seeing the notice. Re-checking
+    // here means clicking Generate NEVER navigates to an existing
+    // wiki — instead, surface the notice and stop. The user can
+    // open the existing wiki via the Projects list and use the regen
+    // modal's Branch field to onboard a different branch.
+    try {
+      const sp = new URLSearchParams({
+        owner, repo, repo_type: apiType,
+        language: selectedLanguage, branch: canonicalBranch,
+      });
+      const cache = await fetch(`/api/wiki_cache?${sp.toString()}`);
+      if (cache.ok) {
+        const body = await cache.json();
+        if (body && body.wiki_structure) {
+          // Hydrate the collision-fork affordance with the resolved
+          // canonical so the user has the two-action notice
+          // regardless of whether the debounced typing-time probe
+          // had fired (it bails on private/unreachable remotes).
+          setExistingWiki({
+            owner, repo, repoType: apiType,
+            branch: canonicalBranch,
+            repoUrl: localPath ? null : repositoryInput,
+            localPath: localPath || null,
+          });
+          setIsSubmitting(false);
+          return;  // STOP — surface the fork, no auto-navigation
+        }
+      }
+    } catch { /* network — let the navigation proceed */ }
+
+    // Carry the canonical branch in the URL so the repo page's branch
+    // identity matches the server-side wiki identity from the start.
+    params.append('branch', canonicalBranch);
     if (accessToken) {
-      params.append('token', accessToken);
+      try {
+        const r = await fetch('/api/secrets/token', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ repo_key: canonicalRepoKey, token: accessToken }),
+        });
+        if (!r.ok) {
+          // Most likely 503: server has no PRELUDE_SECRET_KEY configured.
+          const j = await r.json().catch(() => ({}));
+          setError(
+            j?.detail ||
+            'Token storage is disabled on the server. Ask the operator to set PRELUDE_SECRET_KEY at deploy time.',
+          );
+          setIsSubmitting(false);
+          return;
+        }
+      } catch {
+        setError('Could not reach the server to store the access token.');
+        setIsSubmitting(false);
+        return;
+      }
     }
     // Always include the type parameter
-    params.append('type', (type == 'local' ? type : selectedPlatform) || 'github');
+    params.append('type', apiType);
     // Add local path if it exists
     if (localPath) {
       params.append('local_path', encodeURIComponent(localPath));
@@ -343,6 +550,11 @@ export default function Home() {
 
     // Add language parameter
     params.append('language', selectedLanguage);
+    // No intent=generate flag — the home page's Generate flow always
+    // lands on either (a) a fresh-onboard page if no wiki exists for
+    // this (repo, branch), or (b) the collision-fork affordance
+    // surfaces upstream (typing-time detection / submit-time guard)
+    // so the user never auto-navigates onto an existing wiki's view.
 
     const queryString = params.toString() ? `?${params.toString()}` : '';
 
@@ -412,6 +624,89 @@ export default function Home() {
                 {isSubmitting ? t('common.processing') : t('common.generateWiki')}
               </button>
             </div>
+            {/* Collision fork — when the typed URL resolves to a
+                (repo, canonical-branch) pair that's already onboarded,
+                surface BOTH paths the user might want: view the
+                existing wiki, OR onboard a different branch (which
+                opens the regen modal with the Branch field focused).
+                Branches are independent wikis, so this is a fork in
+                the flow, not a rejection (per codex review). */}
+            {existingWiki && !error && (
+              <div className="rounded-lg border border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/5 px-4 py-3 mt-1">
+                <div className="text-sm text-[var(--foreground)] mb-2">
+                  <span className="font-semibold">{existingWiki.owner}/{existingWiki.repo}</span>
+                  {' '}on branch <span className="font-mono">&ldquo;{existingWiki.branch}&rdquo;</span> is already onboarded.
+                  <span className="text-[var(--muted)]"> Branches are separate wikis.</span>
+                </div>
+                {!pivotMode ? (
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <button
+                      type="button"
+                      onClick={() => router.push(collisionForkHref())}
+                      className="btn-japanese-secondary px-3 py-1.5 text-sm rounded-md"
+                    >
+                      Open existing wiki
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPivotMode(true)}
+                      className="btn-japanese px-3 py-1.5 text-sm rounded-md"
+                    >
+                      Onboard another branch
+                    </button>
+                  </div>
+                ) : (
+                  /* Pivot mode: inline branch input. On submit we
+                     navigate to /owner/repo?branch=<new> WITHOUT
+                     intent=generate so the repo page treats it as a
+                     fresh onboarding for a brand-new (repo, branch).
+                     The existing branch's wiki is never surfaced. */
+                  <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
+                    <label htmlFor="home-pivot-branch" className="text-xs text-[var(--muted)] whitespace-nowrap">
+                      New branch name:
+                    </label>
+                    <input
+                      id="home-pivot-branch"
+                      type="text"
+                      autoFocus
+                      value={pivotBranch}
+                      onChange={(e) => setPivotBranch(e.target.value)}
+                      placeholder="e.g. develop, release/7.6"
+                      className="input-japanese flex-1 px-3 py-1.5 text-sm border-[var(--border-color)] rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && pivotBranch.trim()) {
+                          e.preventDefault();
+                          // Pass the typed branch explicitly so the
+                          // canonical resolve hits THIS branch, not
+                          // the stale `branch` state. The existing-
+                          // wiki re-check inside handleGenerateWiki
+                          // will not match (different branch_id →
+                          // no wiki), so navigation proceeds with
+                          // the new branch and the repo page handles
+                          // it as a fresh onboard.
+                          handleGenerateWiki(pivotBranch.trim());
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={!pivotBranch.trim() || isSubmitting}
+                      onClick={() => handleGenerateWiki(pivotBranch.trim())}
+                      className="btn-japanese px-3 py-1.5 text-sm rounded-md disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {isSubmitting ? t('common.processing') : 'Generate'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setPivotMode(false); setPivotBranch(''); }}
+                      className="text-xs text-[var(--muted)] hover:text-[var(--foreground)] px-2"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </form>
 
           {/* Configuration Modal */}

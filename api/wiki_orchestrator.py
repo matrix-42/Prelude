@@ -371,7 +371,8 @@ async def run_multi_module_wiki(
     job.pages_completed = 0
 
     wiki_root = Path(wiki_storage.get_storage_dir(
-        request.owner, request.repo, request.repo_type, request.language
+        request.owner, request.repo, request.repo_type, request.language,
+        request.branch,  # Phase 3: branch-aware storage dir
     ))
 
     # Seed generation.yaml with discovery plan defaults if not already present.

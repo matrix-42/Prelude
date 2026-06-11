@@ -22,6 +22,11 @@ Files changed (relative to repo root):
 
 These wiki pages reference at least one file that changed. Use this as a starting point — candidates are a hint, not a constraint.
 
+**This list has known poor recall:** many pages have missing or incomplete
+source metadata, so absence from this list is WEAK evidence that a page is
+unaffected. Do not anchor on it — judge the commit log and changed-file set
+on their own merits.
+
 {candidate_block}
 
 # Your task
@@ -43,6 +48,12 @@ source files changed. It is not a constraint. You may:
 Do NOT update pages for purely cosmetic diffs (formatting, comment rewords, renames
 that don't change documented behaviour). The reader should only notice a page changed
 if the change is meaningful.
+
+**Coverage check (required):** before finalizing, group the commit log into its
+major themes (e.g. protocol fixes, UI changes, integration work, infra). For each
+theme, name the wiki page(s) that document that area — or note that none exists.
+Any named page whose documented behaviour the theme changes belongs in `to_update`,
+whether or not it was a candidate.
 
 **Step 3 — Output JSON.**
 Priority 1 = most urgent (the change is large or central). Priority 5 = nice-to-have.

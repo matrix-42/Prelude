@@ -388,3 +388,32 @@ def test_pull_never_raises(tmp_path):
     nonexistent = str(tmp_path / "does_not_exist")
     result = git_pull(nonexistent)
     assert result is False
+
+
+# ---------------------------------------------------------------------------
+# first_parent (added 2026-06-10 with the stale-update commit-cap removal)
+# ---------------------------------------------------------------------------
+
+def test_commits_since_first_parent_excludes_feature_branch_commits(repo):
+    """`first_parent=True` walks only the mainline: the merge commit and
+    direct pushes, NOT the individual commits inside a --no-ff merged
+    feature branch (FortiNAC: 73k reachable vs 202 mainline)."""
+    base = _write_and_commit(repo, {"a.txt": "base\n"}, "base")
+    _git(repo, "checkout", "-q", "-b", "feat")
+    _write_and_commit(repo, {"f1.txt": "1\n"}, "feat 1")
+    _write_and_commit(repo, {"f2.txt": "2\n"}, "feat 2")
+    _git(repo, "checkout", "-q", "main")
+    _write_and_commit(repo, {"d.txt": "direct\n"}, "direct on main")
+    _git(repo, "merge", "-q", "--no-ff", "-m", "merge feat", "feat")
+
+    full = commits_since(str(repo), since=base)
+    fp = commits_since(str(repo), since=base, first_parent=True)
+
+    full_subjects = {c.subject for c in full}
+    fp_subjects = {c.subject for c in fp}
+    # full walk sees everything
+    assert {"feat 1", "feat 2", "direct on main", "merge feat"} <= full_subjects
+    # first-parent sees mainline only
+    assert fp_subjects == {"direct on main", "merge feat"}
+    # ordering still oldest-first
+    assert [c.subject for c in fp] == ["direct on main", "merge feat"]

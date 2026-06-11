@@ -54,9 +54,19 @@ def clear_storage_dir_override(key: str) -> None:
     _STORAGE_DIR_OVERRIDES.pop(key, None)
 
 
-def make_wiki_key(repo_type: str, owner: str, repo: str, language: str) -> str:
-    """Single canonical encoder for the {type}__{owner}__{repo}__{language} key."""
-    return f"{repo_type}__{owner}__{repo}__{language}"
+def make_wiki_key(
+    repo_type: str, owner: str, repo: str, language: str,
+    branch: Optional[str] = None,
+) -> str:
+    """Canonical encoder for the wiki storage key. Branch-aware when
+    `branch` is provided (5-part: `type__owner__repo__branchId__lang`),
+    falling back to the legacy 4-part shape for unmigrated callers.
+
+    Two wikis of the same repo on different branches get DISTINCT keys
+    (and therefore distinct storage directories) so they coexist
+    without overwriting each other (Phase 3 / branch-as-identity)."""
+    from api.job_model import make_repo_key as _make
+    return _make(repo_type, owner, repo, language, branch)
 
 
 def make_module_key(parent_repo_type: str, owner: str, parent_repo: str,
@@ -65,9 +75,27 @@ def make_module_key(parent_repo_type: str, owner: str, parent_repo: str,
     return make_wiki_key("local", owner, f"{parent_repo}_{module_name}", language)
 
 
-def get_storage_dir(owner: str, repo: str, repo_type: str, language: str) -> str:
-    """Return the directory path for a wiki's storage."""
-    key = make_wiki_key(repo_type, owner, repo, language)
+def get_storage_dir(
+    owner: str, repo: str, repo_type: str, language: str,
+    branch: Optional[str] = None,
+) -> str:
+    """Return the directory path for a wiki's storage.
+
+    Phase 3: when `branch` is provided, the directory is keyed by the
+    branch-aware 5-part key — main and 7.6 of the same repo coexist as
+    separate dirs. Pre-Phase-3 callers (no branch) get the legacy
+    4-part path; Phase 5 migrates them.
+    """
+    key = make_wiki_key(repo_type, owner, repo, language, branch)
+    return get_storage_dir_by_key(key)
+
+
+def get_storage_dir_by_key(key: str) -> str:
+    """Return the storage dir for an already-constructed wiki key.
+
+    Used by callers that hold the full 5-part key but cannot recover the
+    raw branch name (e.g. the lookup endpoints whose URL embeds the
+    repo_key directly, including the hashed `b-<hex>` segment)."""
     override = _STORAGE_DIR_OVERRIDES.get(key)
     if override is not None:
         return override
@@ -76,17 +104,122 @@ def get_storage_dir(owner: str, repo: str, repo_type: str, language: str) -> str
     return os.path.join(cache_root, key)
 
 
-def get_manifest_path(owner: str, repo: str, repo_type: str, language: str) -> str:
-    return os.path.join(get_storage_dir(owner, repo, repo_type, language), "manifest.json")
+class BranchMetadataError(RuntimeError):
+    """Raised by `branch_for_key` when a 5-part key's branch metadata is
+    unreadable due to a transient/operational error (e.g. permission
+    denied, unreadable directory) as opposed to a definitive
+    missing/malformed metadata file. Lookup endpoints map this to 5xx
+    instead of 404 so users don't see transient FS issues as
+    'wiki not found'."""
 
 
-def get_pages_dir(owner: str, repo: str, repo_type: str, language: str) -> str:
-    return os.path.join(get_storage_dir(owner, repo, repo_type, language), "pages")
+def branch_for_key(key: str) -> Optional[str]:
+    """Recover the human-readable branch name for a 5-part wiki key by
+    reading the on-disk `generation.yaml`.
+
+    Returns:
+      - The branch name for a 5-part key whose generation.yaml is
+        present, parses, and carries `init.branch` or `git.branch`.
+      - None for a legacy 4-part key (encodes no branch).
+      - None for a 5-part key whose storage dir is missing, whose
+        `generation.yaml` is absent, malformed (YAMLError), or has
+        no branch field. These are *definitive* "this wiki was never
+        created here / is not branch-aware" signals — callers should
+        map them to 404 for 5-part keys.
+
+    Raises:
+      - `BranchMetadataError` for an OS-level error reading the file
+        (PermissionError, OSError other than ENOENT). These are
+        transient/operational failures — callers should map to 5xx.
+
+    Used by lookup endpoints: the key segment is a HASH of the branch,
+    so we cannot reverse it, but `init.branch` (or `git.branch`) in
+    the storage dir's generation.yaml is the authoritative source.
+    """
+    from api.job_model import _try_split_5part, branch_id as _bid
+    split = _try_split_5part(key)
+    if split is None:
+        return None
+    _key_branch_id = split[3]  # the b-<hex> segment from the key itself
+    storage_dir = get_storage_dir_by_key(key)
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+    # NOTE: deliberately do NOT pre-check with os.path.isfile(). Its
+    # underlying stat(2) returns False on BOTH "file doesn't exist"
+    # and "I couldn't stat it" (PermissionError on parent dir, etc.),
+    # which would collapse a transient FS fault into a definitive
+    # miss (404) instead of surfacing as BranchMetadataError (503).
+    # Open the file directly and let the kernel tell us which it is.
+    import yaml as _yaml
+    try:
+        with open(gen_path, encoding="utf-8") as _f:
+            raw = _f.read()
+    except FileNotFoundError:
+        return None  # definitive: file truly absent
+    except IsADirectoryError:
+        return None  # definitive: name occupied by a directory
+    except NotADirectoryError:
+        return None  # definitive: a parent component is not a dir
+    except OSError as e:
+        # PermissionError and other operational OSErrors — bubble up.
+        # Callers should map to 5xx, not 404. We do NOT want the
+        # silent alias OR a misleading "wiki not found".
+        raise BranchMetadataError(
+            f"could not read generation.yaml for key {key!r}: {e}"
+        ) from e
+    try:
+        gen = _yaml.safe_load(raw) or {}
+    except _yaml.YAMLError:
+        # Definitive: file is unparseable — treat as missing branch.
+        # Suppress the parser detail so we don't leak file contents.
+        return None
+    if not isinstance(gen, dict):
+        return None
+    branch = (
+        (gen.get("init") or {}).get("branch")
+        or (gen.get("git") or {}).get("branch")
+        or None
+    )
+    if branch is None:
+        return None
+    # Defensive: ensure we return a real non-empty string
+    if not isinstance(branch, str) or not branch.strip():
+        return None
+    # CRITICAL: cross-check that the recovered branch actually hashes
+    # back to the 5-part key's branch-id segment. Without this, a
+    # corrupted or maliciously-swapped generation.yaml could claim
+    # `branch: B` inside the `branch_id(A)` directory and silently
+    # redirect lookups for A → B. The 5-part key is the authoritative
+    # branch-identity contract; the on-disk metadata only RECOVERS
+    # the human-readable name. Mismatch is a definitive miss.
+    try:
+        if _bid(branch) != _key_branch_id:
+            return None
+    except ValueError:
+        # branch_id() rejects empty input; we already filtered above
+        return None
+    return branch
 
 
-def get_page_path(owner: str, repo: str, repo_type: str, language: str, page_id: str) -> str:
+def get_manifest_path(
+    owner: str, repo: str, repo_type: str, language: str,
+    branch: Optional[str] = None,
+) -> str:
+    return os.path.join(get_storage_dir(owner, repo, repo_type, language, branch), "manifest.json")
+
+
+def get_pages_dir(
+    owner: str, repo: str, repo_type: str, language: str,
+    branch: Optional[str] = None,
+) -> str:
+    return os.path.join(get_storage_dir(owner, repo, repo_type, language, branch), "pages")
+
+
+def get_page_path(
+    owner: str, repo: str, repo_type: str, language: str, page_id: str,
+    branch: Optional[str] = None,
+) -> str:
     safe_id = _safe_filename(page_id)
-    return os.path.join(get_pages_dir(owner, repo, repo_type, language), f"{safe_id}.md")
+    return os.path.join(get_pages_dir(owner, repo, repo_type, language, branch), f"{safe_id}.md")
 
 
 def _safe_filename(name: str) -> str:
@@ -352,6 +485,7 @@ def patch_manifest_file_filters(
 def save_file_filters(
     owner: str, repo: str, repo_type: str, language: str,
     file_filters: Dict[str, Any],
+    branch: Optional[str] = None,
 ) -> None:
     """Persist file_filters to generation.yaml immediately (pre-completion).
 
@@ -360,23 +494,32 @@ def save_file_filters(
     authoritative store for generation config; manifest.json is output
     metadata and is only updated at job completion.
 
+    Phase 3: branch-aware — filters land in the (repo, branch) wiki dir
+    so two branches of the same repo don't share file_filters.
+
     Creates the wiki directory and a minimal generation.yaml if neither exists.
     """
-    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
     update_generation_yaml_safe(storage_dir, {"file_filters": file_filters})
     logger.debug(f"Saved file_filters to {os.path.join(storage_dir, 'generation.yaml')}")
 
 
 def load_file_filters(
     owner: str, repo: str, repo_type: str, language: str,
+    branch: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Read file_filters from generation.yaml."""
+    """Read file_filters from generation.yaml.
+
+    Phase 4 fix: branch-aware. Without `branch`, this would read from
+    the legacy 4-part storage dir and return None for branch-aware
+    wikis, leaving the regen modal's file-filter inputs blank.
+    """
     try:
         import yaml as _yaml
     except ImportError:
         return None
 
-    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
     gen_path = os.path.join(storage_dir, "generation.yaml")
     if os.path.isfile(gen_path):
         try:
@@ -401,7 +544,10 @@ def save_page(
     logger.debug(f"Saved page: {page_path}")
 
 
-def read_manifest(owner: str, repo: str, repo_type: str, language: str) -> Optional[Dict[str, Any]]:
+def read_manifest(
+    owner: str, repo: str, repo_type: str, language: str,
+    branch: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """Return a manifest suitable for /api/wiki/lookup/list and wiki_status.
 
     Synthesises a manifest enumerating every page ID (including module index
@@ -412,8 +558,11 @@ def read_manifest(owner: str, repo: str, repo_type: str, language: str) -> Optio
     For each module, prefers the authoritative page list from the module's
     manifest.json (which carries filePaths, importance, relatedPages metadata).
     Falls back to a file-scan when no manifest.json exists yet.
+
+    Phase 3/4: when `branch` is provided, looks at the 5-part branch-aware
+    storage dir; without it, falls back to legacy 4-part.
     """
-    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
     gen_path = os.path.join(storage_dir, "generation.yaml")
     try:
         import yaml as _yaml
@@ -475,10 +624,52 @@ def read_manifest(owner: str, repo: str, repo_type: str, language: str) -> Optio
                         pages.append({"id": f"{mod}__{stem}", "title": title})
 
     repo_name = gen.get("init", {}).get("repo", owner)
+    generated_at = (gen.get("git") or {}).get("generated_at")
     return {
         "wiki_structure": {"id": repo_name, "title": repo_name, "pages": pages},
         "multi_module": True,
+        "generated_at": generated_at,
     }
+
+
+def find_key_by_repo_branch(repo: str, branch: str) -> list:
+    """Scan wikicache for 5-part keys whose repo name and branch both match.
+
+    Returns a list of matching keys — normally 0 or 1. Callers should treat
+    len > 1 as an ambiguous result (409) and len == 0 as not found (404).
+    """
+    import yaml as _yaml
+    from api.job_model import _try_split_5part
+
+    cache_root = os.path.join(get_prelude_root(), "wikicache")
+    if not os.path.isdir(cache_root):
+        return []
+
+    matches = []
+    for entry in os.listdir(cache_root):
+        full = os.path.join(cache_root, entry)
+        if not os.path.isdir(full):
+            continue
+        p5 = _try_split_5part(entry)
+        if p5 is None:
+            continue
+        _rt, _ow, rp, _bid, _lg = p5
+        if rp != repo:
+            continue
+        gen_path = os.path.join(full, "generation.yaml")
+        try:
+            with open(gen_path, encoding="utf-8") as f:
+                gen = _yaml.safe_load(f) or {}
+            branch_name = (
+                (gen.get("init") or {}).get("branch")
+                or (gen.get("git") or {}).get("branch")
+            )
+            if branch_name == branch:
+                matches.append(entry)
+        except Exception:
+            continue
+
+    return matches
 
 
 def _resolve_multi_page_path(storage_dir: str, page_id: str) -> Optional[str]:
@@ -499,9 +690,14 @@ def _resolve_multi_page_path(storage_dir: str, page_id: str) -> Optional[str]:
     return os.path.join(storage_dir, "pages", f"{page_id}.md")
 
 
-def read_page(owner: str, repo: str, repo_type: str, language: str, page_id: str) -> Optional[str]:
-    """Read a single page's markdown content. Returns None if not found."""
-    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+def read_page(
+    owner: str, repo: str, repo_type: str, language: str, page_id: str,
+    branch: Optional[str] = None,
+) -> Optional[str]:
+    """Read a single page's markdown content. Returns None if not found.
+
+    Phase 3/4: branch-aware when `branch` is provided."""
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
     path = _resolve_multi_page_path(storage_dir, page_id)
 
     if path is None or not os.path.exists(path):
@@ -528,14 +724,17 @@ def list_completed_page_ids(owner: str, repo: str, repo_type: str, language: str
 
 def read_page_sources(
     owner: str, repo: str, repo_type: str, language: str,
+    branch: Optional[str] = None,
 ) -> Dict[str, List[str]]:
     """Map `page_id → [source_file, ...]` for every page recorded on disk.
 
     Reads per-module manifest.json files (namespaced as `<mod>__<page_id>`)
     and the optional repo-level manifest.json (namespaced as `__repo__<page_id>`).
     Source paths are returned verbatim from the manifest.
+
+    Phase 3/4: branch-aware when `branch` is provided.
     """
-    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
     out: Dict[str, List[str]] = {}
 
     def _consume(manifest: Dict[str, Any], prefix: str) -> None:
@@ -591,7 +790,10 @@ def pages_affected_by(
     }
 
 
-def read_full_wiki_multi(owner: str, repo: str, repo_type: str, language: str) -> Optional[Dict[str, Any]]:
+def read_full_wiki_multi(
+    owner: str, repo: str, repo_type: str, language: str,
+    branch: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """
     Assemble a multi-module wiki into the WikiCacheData shape.
 
@@ -601,13 +803,16 @@ def read_full_wiki_multi(owner: str, repo: str, repo_type: str, language: str) -
 
     Page ID namespace: "{module_name}__{page_id}" to avoid collisions.
     Repo-level pages use prefix "__repo__".
+
+    Phase 3: when `branch` is provided, looks at the 5-part branch-aware
+    storage dir; without it, falls back to legacy 4-part.
     """
     try:
         import yaml
     except ImportError:
         return None
 
-    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
     gen_path = os.path.join(storage_dir, "generation.yaml")
     if not os.path.isfile(gen_path):
         return None
@@ -765,19 +970,30 @@ def read_full_wiki_multi(owner: str, repo: str, repo_type: str, language: str) -
         "git": gen.get("git"),
         "guidance_used": guidance_used,
         "multi_module": True,
-        "file_filters": load_file_filters(owner, repo, repo_type, language),
+        "file_filters": load_file_filters(owner, repo, repo_type, language, branch),
     }
 
 
-def read_full_wiki(owner: str, repo: str, repo_type: str, language: str) -> Optional[Dict[str, Any]]:
-    """Assemble the full wiki into the WikiCacheData shape."""
-    return read_full_wiki_multi(owner, repo, repo_type, language)
+def read_full_wiki(
+    owner: str, repo: str, repo_type: str, language: str,
+    branch: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Assemble the full wiki into the WikiCacheData shape. Branch-aware
+    when `branch` is provided (Phase 3 / branch-as-identity)."""
+    return read_full_wiki_multi(owner, repo, repo_type, language, branch)
 
 
-def delete_wiki(owner: str, repo: str, repo_type: str, language: str) -> bool:
-    """Delete the entire wiki storage directory."""
+def delete_wiki(
+    owner: str, repo: str, repo_type: str, language: str,
+    branch: Optional[str] = None,
+) -> bool:
+    """Delete the entire wiki storage directory.
+
+    Phase 3/4: branch-aware — when `branch` is provided, only the
+    5-part branch-keyed dir is deleted; other branches of the same
+    repo are untouched."""
     import shutil
-    storage_dir = get_storage_dir(owner, repo, repo_type, language)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
     if not os.path.exists(storage_dir):
         return False
     try:
@@ -840,13 +1056,21 @@ def archive_wiki(owner: str, repo: str, repo_type: str, language: str) -> Option
 def search_pages(
     owner: str, repo: str, repo_type: str, language: str,
     query: str, max_results: int = 20,
+    branch: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Simple grep search across all page .md files. Returns matching pages with snippets."""
-    pages_dir = get_pages_dir(owner, repo, repo_type, language)
+    """Simple grep search across all page .md files. Returns matching pages with snippets.
+
+    Phase 3/4: branch-aware when `branch` is provided.
+    """
+    # Branch-aware path resolution. The pages dir lives at storage/pages but
+    # multi-module wikis store under storage/modules/<m>/pages; search needs
+    # both. We point storage_dir at the branch-aware root and walk from there.
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
+    pages_dir = os.path.join(storage_dir, "pages")
     if not os.path.isdir(pages_dir):
         return []
 
-    manifest = read_manifest(owner, repo, repo_type, language) or {}
+    manifest = read_manifest(owner, repo, repo_type, language, branch) or {}
     structure_pages = {p["id"]: p for p in manifest.get("wiki_structure", {}).get("pages", [])}
 
     query_lower = query.lower()
@@ -882,12 +1106,26 @@ def search_pages(
     return results[:max_results]
 
 
-def list_all_wikis() -> List[Dict[str, str]]:
-    """List all wiki storage directories on disk."""
+def list_all_wikis() -> List[Dict[str, Any]]:
+    """List all wiki storage directories on disk.
+
+    Phase 4: enumerates BOTH 5-part branch-aware dirs and legacy 4-part
+    dirs (one entry per `(repo, branch)` pair). For 5-part dirs the
+    human-readable `branch` is recovered from `generation.yaml` when
+    present, else null. Legacy 4-part dirs carry `branch=null` — these
+    are post-migration orphans (the storage migration renames real
+    4-part dirs to 5-part at startup). The FE handles branchless
+    entries gracefully: it refuses to call `DELETE /api/wiki_cache`
+    without a branch (and surfaces a clear error to the user), and
+    navigation falls back to resolving the canonical default for the
+    repo. Archives (`.archive-*`) are skipped.
+    """
+    from api.job_model import _try_split_5part
+
     cache_root = os.path.join(get_prelude_root(), "wikicache")
     if not os.path.isdir(cache_root):
         return []
-    wikis = []
+    wikis: List[Dict[str, Any]] = []
     for entry in os.listdir(cache_root):
         full = os.path.join(cache_root, entry)
         if not os.path.isdir(full):
@@ -896,11 +1134,47 @@ def list_all_wikis() -> List[Dict[str, str]]:
         has_generation = os.path.exists(os.path.join(full, "generation.yaml"))
         if not (has_manifest or has_generation):
             continue
-        # Parse the directory name: {repo_type}__{owner}__{repo}__{language}
+
+        # 5-part branch-aware key: {type}__{owner}__{repo}__b-<hex>__{lang}
+        p5 = _try_split_5part(entry)
+        if p5 is not None:
+            rt, ow, rp, bid, lg = p5
+            if "." in lg:  # skip archive/backup dirs
+                continue
+            # Recover the human-readable branch from generation.yaml when present.
+            branch_name: Optional[str] = None
+            try:
+                import yaml as _yaml
+                gen_path = os.path.join(full, "generation.yaml")
+                if os.path.isfile(gen_path):
+                    with open(gen_path, encoding="utf-8") as _f:
+                        gen = _yaml.safe_load(_f) or {}
+                    branch_name = (
+                        (gen.get("init") or {}).get("branch")
+                        or (gen.get("git") or {}).get("branch")
+                    )
+            except Exception:
+                pass
+            wikis.append({
+                "key": entry,
+                "repo_type": rt,
+                "owner": ow,
+                "repo": rp,
+                "language": lg,
+                "branch_id": bid,
+                "branch": branch_name,
+                "multi_module": True,
+            })
+            continue
+
+        # Legacy 4-part: {repo_type}__{owner}__{repo}__{language}.
+        # Phase 5 migration renames these to 5-part at startup; any
+        # 4-part dir surviving here is an orphan. Surface it with
+        # `branch=null` so the FE can refuse delete/navigate gracefully
+        # and the operator sees the orphan in the listing.
         parts = entry.split("__", 3)
         if len(parts) >= 4:
             lang = parts[3]
-            # Skip archive/backup directories (e.g. "en.archive-20260417-032851")
             if "." in lang:
                 continue
             wikis.append({
@@ -909,48 +1183,164 @@ def list_all_wikis() -> List[Dict[str, str]]:
                 "owner": parts[1],
                 "repo": parts[2],
                 "language": lang,
+                "branch_id": None,
+                "branch": None,
                 "multi_module": True,
             })
     return wikis
 
 
-def migrate_legacy_json(
-    legacy_path: str,
-    owner: str,
-    repo: str,
-    repo_type: str,
-    language: str,
-) -> Optional[Dict[str, Any]]:
+def migrate_legacy_repo_dirs() -> Dict[str, Any]:
+    """Rename legacy 4-part wikicache dirs to the 5-part branch-aware form
+    by reading the actual branch from each dir's `generation.yaml`.
+
+    Phase 5 / branch-as-identity. The project is dev-only — we prefer
+    migration over runtime backward compat. Procedure per legacy dir:
+
+    1. Skip if the name already parses as the 5-part `b-<hex>` form.
+    2. Read `generation.yaml`; extract branch from `init.branch` then
+       `git.branch`. If neither is present (or YAML is unreadable),
+       log a warning and leave the dir alone — operator must decide.
+    3. Compute the new 5-part key and rename. If the target already
+       exists (collision), log + skip.
+    4. Idempotent: re-running finds zero legacy dirs and returns.
+
+    Returns a structured report: {renamed: int, skipped: int, warned: int,
+    details: [...]}.  Safe to call from lifespan startup before the
+    scheduler/executor tasks are spawned.
     """
-    Migrate an old-format JSON cache file to the new directory layout.
-    Caller provides the identity (owner/repo/type/language) since filenames
-    can't be unambiguously parsed when the repo name contains underscores.
-    Returns the parsed legacy data if migration succeeded, else None.
-    """
-    if not os.path.exists(legacy_path):
-        return None
+    from api.job_model import _try_split_5part, make_repo_key
+
+    report: Dict[str, Any] = {"renamed": 0, "skipped": 0, "warned": 0, "details": []}
+    cache_root = os.path.join(get_prelude_root(), "wikicache")
+    if not os.path.isdir(cache_root):
+        return report
+
     try:
-        with open(legacy_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-    except Exception as e:
-        logger.error(f"Failed to read legacy cache {legacy_path}: {e}")
-        return None
+        import yaml as _yaml
+    except ImportError:
+        logger.warning("migrate_legacy_repo_dirs: PyYAML missing; skipping")
+        return report
 
-    structure = data.get("wiki_structure", {})
-    generated = data.get("generated_pages", {})
+    for entry in list(os.listdir(cache_root)):
+        full = os.path.join(cache_root, entry)
+        if not os.path.isdir(full):
+            continue
+        # Skip archives + already-5-part dirs.
+        if _try_split_5part(entry) is not None:
+            continue
+        # Legacy 4-part: {type}__{owner}__{repo}__{lang}
+        parts = entry.split("__", 3)
+        if len(parts) != 4:
+            continue
+        rt, ow, rp, lg = parts
+        if "." in lg:  # archive dirs like "en.archive-..."
+            continue
 
-    save_manifest(
-        owner, repo, repo_type, language,
-        wiki_structure=structure,
-        repo_info=data.get("repo"),
-        provider=data.get("provider"),
-        model=data.get("model"),
-    )
+        gen_path = os.path.join(full, "generation.yaml")
+        if not os.path.isfile(gen_path):
+            report["warned"] += 1
+            report["details"].append({"dir": entry, "reason": "no generation.yaml"})
+            logger.warning(
+                f"migrate_legacy_repo_dirs: {entry} has no generation.yaml — leaving as-is"
+            )
+            continue
 
-    for page_id, page_data in generated.items():
-        content = page_data.get("content", "") if isinstance(page_data, dict) else ""
-        if content:
-            save_page(owner, repo, repo_type, language, page_id, content)
+        try:
+            with open(gen_path, encoding="utf-8") as _f:
+                gen = _yaml.safe_load(_f) or {}
+        except Exception as e:
+            report["warned"] += 1
+            report["details"].append({"dir": entry, "reason": f"yaml error: {e}"})
+            logger.warning(f"migrate_legacy_repo_dirs: bad yaml in {gen_path}: {e}")
+            continue
 
-    logger.info(f"Migrated {len(generated)} pages from {os.path.basename(legacy_path)}")
-    return data
+        branch = (
+            ((gen.get("init") or {}).get("branch"))
+            or ((gen.get("git") or {}).get("branch"))
+            or None
+        )
+        if not branch:
+            # Phase 4 migration recovery: pre-Phase-3 wikis predate branch
+            # identity, so `generation.yaml` has no `init.branch` /
+            # `git.branch`. Try to recover from the on-disk source:
+            #   1. For local repos with `init.repo_path` still present
+            #      AND a valid `.git` dir, read HEAD via git.
+            #   2. Otherwise fall back to "main" — the only sensible
+            #      default that lets the wiki surface in the UI. A
+            #      wrong default just means the operator re-onboards;
+            #      the alternative (leaving it 4-part) hides the wiki
+            #      entirely because the FE only queries 5-part keys.
+            recovered = None
+            init_path = (gen.get("init") or {}).get("repo_path")
+            if init_path and os.path.isdir(os.path.join(init_path, ".git")):
+                try:
+                    import subprocess as _sp
+                    r = _sp.run(
+                        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                        cwd=init_path, capture_output=True, text=True,
+                        timeout=5,
+                    )
+                    if r.returncode == 0:
+                        cand = r.stdout.strip()
+                        if cand and cand != "HEAD":
+                            recovered = cand
+                except Exception:
+                    pass
+            branch = recovered or "main"
+            # Persist the recovered branch into the existing
+            # generation.yaml BEFORE the rename so downstream
+            # `branch_for_key` reads it back consistently.
+            try:
+                update_generation_yaml_safe(
+                    full, {"init": {**(gen.get("init") or {}), "branch": branch}},
+                )
+            except Exception as e:
+                logger.warning(
+                    f"migrate_legacy_repo_dirs: could not persist recovered "
+                    f"branch into {gen_path}: {e}"
+                )
+            logger.warning(
+                f"migrate_legacy_repo_dirs: {entry} had no branch in "
+                f"generation.yaml; recovered branch={branch!r} via "
+                f"{'local HEAD' if recovered else 'fallback to main'} "
+                "and migrating. Re-onboard to set a more accurate branch "
+                "if this isn't right."
+            )
+
+        new_key = make_repo_key(rt, ow, rp, lg, branch)
+        new_full = os.path.join(cache_root, new_key)
+        if os.path.exists(new_full):
+            report["skipped"] += 1
+            report["details"].append({
+                "dir": entry, "target": new_key,
+                "reason": "target already exists",
+            })
+            logger.warning(
+                f"migrate_legacy_repo_dirs: target {new_key} already exists — "
+                f"skipping rename of {entry}"
+            )
+            continue
+
+        try:
+            os.rename(full, new_full)
+            report["renamed"] += 1
+            report["details"].append({
+                "dir": entry, "target": new_key, "branch": branch,
+            })
+            logger.info(
+                f"migrate_legacy_repo_dirs: renamed {entry} -> {new_key} (branch={branch!r})"
+            )
+        except Exception as e:
+            report["warned"] += 1
+            report["details"].append({"dir": entry, "reason": f"rename failed: {e}"})
+            logger.error(f"migrate_legacy_repo_dirs: rename failed {entry}: {e}")
+
+    return report
+
+
+# Phase 4: `migrate_legacy_json` (pre-multi-module single-JSON cache
+# migration) removed per "no backward compat" — that legacy was for a
+# pre-branch storage format that no longer exists on supported
+# deployments. The branch-aware migrators (`migrate_legacy_repo_dirs`
+# and `migrate_legacy_repo_keys`) are the only migration paths.

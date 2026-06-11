@@ -19,6 +19,11 @@ OWNER = "alice"
 REPO = "myrepo"
 REPO_TYPE = "local"
 LANG = "en"
+# These tests target the low-level wiki_storage helpers, which still
+# accept 4-part keys for migration callers. `list_all_wikis` surfaces
+# both 4-part and 5-part dirs (with branch=null for the former); the
+# tests assert the classification logic, not the FE delete flow.
+BRANCH = "main"
 
 
 def _storage_dir() -> str:

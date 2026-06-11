@@ -30,7 +30,9 @@ from api.job_model import (
 pytestmark = pytest.mark.integration
 
 
-REPO = make_repo_key("local", "alice", "myrepo", "en")
+# Phase 4 E (no backward compat): HTTP-API integration tests carry a
+# 5-part branch-aware repo_key because the perimeter rejects 4-part.
+REPO = make_repo_key("local", "alice", "myrepo", "en", "main")
 PROVIDER = "claude-code-subscription"
 PARAMS_BASE = {
     "owner": "alice",
@@ -39,6 +41,8 @@ PARAMS_BASE = {
     "language": "en",
     "local_path": "/tmp/x",
     "provider": PROVIDER,
+    # Phase 3: branch is part of wiki identity.
+    "branch": "main",
 }
 
 

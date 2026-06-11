@@ -113,6 +113,17 @@ CREATE TABLE IF NOT EXISTS server_state (
     last_stopped_at TEXT
 );
 INSERT OR IGNORE INTO server_state (id, shutdown_clean) VALUES (1, 0);
+
+-- Encrypted-at-rest secrets per repo (Phase 2 / T1). `value_ct` is the
+-- Fernet ciphertext (bytes); plaintext NEVER appears in this DB. `name`
+-- is currently always 'token' but generic for future secrets.
+CREATE TABLE IF NOT EXISTS repo_secrets (
+    repo_key   TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    value_ct   BLOB NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (repo_key, name)
+);
 """
 
 
@@ -959,6 +970,358 @@ class JobStore:
                 "WHERE id=1",
                 (ts,),
             )
+
+    # ------------------------------------------------------------------
+    # Encrypted secrets (Phase 2 / T1) — see api/secret_store.py
+    # ------------------------------------------------------------------
+
+    async def put_secret_ct(
+        self, repo_key: str, name: str, ciphertext: bytes,
+    ) -> None:
+        await self._run(self._put_secret_ct_sync, repo_key, name, ciphertext)
+
+    def _put_secret_ct_sync(
+        self, repo_key: str, name: str, ciphertext: bytes,
+    ) -> None:
+        ts = now_aware().isoformat()
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO repo_secrets (repo_key, name, value_ct, updated_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(repo_key, name) DO UPDATE SET "
+                "value_ct=excluded.value_ct, updated_at=excluded.updated_at",
+                (repo_key, name, ciphertext, ts),
+            )
+
+    async def get_secret_ct(
+        self, repo_key: str, name: str,
+    ) -> Optional[bytes]:
+        return await self._run(self._get_secret_ct_sync, repo_key, name)
+
+    def _get_secret_ct_sync(
+        self, repo_key: str, name: str,
+    ) -> Optional[bytes]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT value_ct FROM repo_secrets WHERE repo_key=? AND name=?",
+                (repo_key, name),
+            ).fetchone()
+        return bytes(row["value_ct"]) if row else None
+
+    async def delete_secret(self, repo_key: str, name: str) -> bool:
+        return await self._run(self._delete_secret_sync, repo_key, name)
+
+    def _delete_secret_sync(self, repo_key: str, name: str) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute(
+                "DELETE FROM repo_secrets WHERE repo_key=? AND name=?",
+                (repo_key, name),
+            )
+            return cur.rowcount > 0
+
+    async def has_secret(self, repo_key: str, name: str) -> bool:
+        return await self._run(self._has_secret_sync, repo_key, name)
+
+    def _has_secret_sync(self, repo_key: str, name: str) -> bool:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM repo_secrets WHERE repo_key=? AND name=?",
+                (repo_key, name),
+            ).fetchone()
+        return row is not None
+
+    async def scrub_legacy_tokens(self) -> dict:
+        """One-shot cleanup of any pre-Phase-2 plaintext tokens lingering in
+        `jobs.params` or `job_schedules.params`. Strips the `token` key from
+        the JSON (preserves all other params). Dev-only project: legacy
+        tokens are NOT migrated into the encrypted store — the user re-enters
+        them via the masked field, which then writes to `repo_secrets`.
+        Idempotent: safe to call on every startup. Returns counts."""
+        return await self._run(self._scrub_legacy_tokens_sync)
+
+    async def migrate_legacy_repo_keys(self) -> dict:
+        """Phase 5 / branch-as-identity. Rebuild any legacy 4-part
+        `repo_key` rows in `jobs` and `job_schedules` into the 5-part
+        branch-aware form by reading the matching `params.branch`.
+
+        Schedules contract (Phase 4 B2): a legacy schedule that cannot
+        be migrated (no `branch` param, malformed params, UNIQUE
+        collision with an already-migrated row) is **disabled** so the
+        scheduler will not fire it. A branchless STALE_UPDATE would
+        bypass the Phase 4 drift invariant. Disabled rows are kept on
+        disk for forensics; the operator must re-onboard manually.
+
+        Idempotent."""
+        return await self._run(self._migrate_legacy_repo_keys_sync)
+
+    def _migrate_legacy_repo_keys_sync(self) -> dict:
+        """Migration-only (no backward compat). Two invariants enforced
+        at the end:
+          1. NO enabled `job_schedules` row may remain in the 4-part shape.
+          2. NO active (PENDING/RUNNING/RATE_LIMITED) `jobs` row may
+             remain in the 4-part shape — a branchless active job would
+             bypass the Phase 4 branch-drift invariant when it resumes.
+        Violations of either invariant raise RuntimeError so startup
+        fails loudly rather than silently running with legacy data.
+        Terminal (COMPLETED/FAILED/CANCELLED) 4-part job rows that
+        cannot be migrated are left in place for forensics — they are
+        immutable and cannot fire.
+        """
+        from api.job_model import _try_split_5part, make_repo_key
+        # Active statuses copied from JobStatus enum (literal so the
+        # migration query doesn't depend on import order).
+        _ACTIVE_STATUSES = ("PENDING", "RUNNING", "RATE_LIMITED")
+        jobs_n = 0
+        jobs_active_unmigratable: list[tuple[str, str, str]] = []
+        sched_n = 0
+        warned_n = 0
+        sched_disabled_n = 0
+        with self._conn() as conn:
+            # ---- jobs ----
+            for jid, rk, raw, status in conn.execute(
+                "SELECT job_id, repo_key, params, status FROM jobs"
+            ).fetchall():
+                if _try_split_5part(rk) is not None:
+                    continue  # already migrated
+                try:
+                    p = json.loads(raw or "{}")
+                except Exception:
+                    warned_n += 1
+                    if status in _ACTIVE_STATUSES:
+                        jobs_active_unmigratable.append(
+                            (jid, rk, "params unparseable"),
+                        )
+                    continue
+                br = (p.get("branch") or "").strip() if isinstance(p, dict) else ""
+                if not br:
+                    warned_n += 1
+                    if status in _ACTIVE_STATUSES:
+                        jobs_active_unmigratable.append(
+                            (jid, rk, "no params.branch"),
+                        )
+                    continue
+                parts = rk.split("__", 3)
+                if len(parts) != 4:
+                    warned_n += 1
+                    if status in _ACTIVE_STATUSES:
+                        jobs_active_unmigratable.append(
+                            (jid, rk, "malformed legacy repo_key"),
+                        )
+                    continue
+                rt, ow, rp, lg = parts
+                new_key = make_repo_key(rt, ow, rp, lg, br)
+                if new_key == rk:
+                    continue
+                conn.execute(
+                    "UPDATE jobs SET repo_key=? WHERE job_id=?",
+                    (new_key, jid),
+                )
+                jobs_n += 1
+
+            # ---- schedules ----
+            def _disable_schedule(
+                conn_,
+                sid_: int,
+                rk_: str,
+                enabled_: int,
+                reason: str,
+            ) -> int:
+                """Disable a schedule row by id; return 1 if state changed,
+                else 0. Logs the reason regardless."""
+                changed = 0
+                if enabled_:
+                    conn_.execute(
+                        "UPDATE job_schedules SET enabled=0 WHERE id=?",
+                        (sid_,),
+                    )
+                    changed = 1
+                logger.warning(
+                    f"schedule {sid_} (repo_key={rk_!r}) disabled by "
+                    f"branch-aware migration: {reason}"
+                )
+                return changed
+
+            for sid, rk, raw, enabled in conn.execute(
+                "SELECT id, repo_key, params, enabled FROM job_schedules"
+            ).fetchall():
+                if _try_split_5part(rk) is not None:
+                    continue
+                try:
+                    p = json.loads(raw or "{}")
+                except Exception:
+                    sched_disabled_n += _disable_schedule(
+                        conn, sid, rk, enabled, "params unparseable",
+                    )
+                    warned_n += 1
+                    continue
+                br = (p.get("branch") or "").strip() if isinstance(p, dict) else ""
+                if not br:
+                    # A branchless schedule would create branchless
+                    # STALE_UPDATE jobs that bypass the drift guard.
+                    # Disable so the scheduler skips it.
+                    sched_disabled_n += _disable_schedule(
+                        conn, sid, rk, enabled,
+                        "no params.branch — re-onboard the repo",
+                    )
+                    warned_n += 1
+                    continue
+                parts = rk.split("__", 3)
+                if len(parts) != 4:
+                    sched_disabled_n += _disable_schedule(
+                        conn, sid, rk, enabled, "malformed legacy repo_key",
+                    )
+                    warned_n += 1
+                    continue
+                rt, ow, rp, lg = parts
+                new_key = make_repo_key(rt, ow, rp, lg, br)
+                if new_key == rk:
+                    continue
+                # Avoid UNIQUE(job_type, repo_key) collisions when an
+                # entry already exists under the new key. The legacy
+                # row is the loser — disable it so it can't fire and
+                # leave the already-migrated row authoritative.
+                row = conn.execute(
+                    "SELECT id FROM job_schedules WHERE job_type=(SELECT job_type FROM job_schedules WHERE id=?) AND repo_key=? AND id<>?",
+                    (sid, new_key, sid),
+                ).fetchone()
+                if row is not None:
+                    sched_disabled_n += _disable_schedule(
+                        conn, sid, rk, enabled,
+                        f"UNIQUE collision with existing branch-aware "
+                        f"schedule id={row[0]} on repo_key={new_key!r}",
+                    )
+                    warned_n += 1
+                    continue
+                conn.execute(
+                    "UPDATE job_schedules SET repo_key=? WHERE id=?",
+                    (new_key, sid),
+                )
+                sched_n += 1
+
+            # Phase 4 B2 invariant check #1: after migration, NO enabled
+            # schedule may remain in the 4-part shape. If one slipped
+            # through (race? bug?), fail fast — better a noisy startup
+            # error than a silent branchless STALE_UPDATE firing later.
+            stragglers = conn.execute(
+                "SELECT id, job_type, repo_key FROM job_schedules "
+                "WHERE enabled=1"
+            ).fetchall()
+            bad = [
+                (sid, jt, rk)
+                for (sid, jt, rk) in stragglers
+                if _try_split_5part(rk) is None
+            ]
+            if bad:
+                # Belt-and-suspenders: disable them too, then raise so
+                # the operator sees this at startup.
+                for sid, jt, rk in bad:
+                    conn.execute(
+                        "UPDATE job_schedules SET enabled=0 WHERE id=?",
+                        (sid,),
+                    )
+                    sched_disabled_n += 1
+                    logger.error(
+                        f"BUG: schedule {sid} ({jt}, repo_key={rk!r}) "
+                        f"remained 4-part + enabled after migration; "
+                        f"disabled defensively"
+                    )
+                raise RuntimeError(
+                    f"branch-aware migration left {len(bad)} enabled 4-part "
+                    f"schedule(s): {bad!r}. Investigate before re-enabling."
+                )
+
+            # Phase 4 B2 invariant check #2 (active jobs): NO active
+            # (PENDING/RUNNING/RATE_LIMITED) job may remain in the
+            # 4-part shape. Any active row that couldn't be migrated
+            # (no params.branch, unparseable, malformed) would resume
+            # without a branch and bypass the drift invariant in
+            # stale_update.py. Fail startup so the operator either
+            # cancels the job or backfills params.branch and restarts.
+            #
+            # The collected `jobs_active_unmigratable` was filled in
+            # the per-row loop above; cross-check against the DB so we
+            # also catch rows whose status FLIPPED to active between
+            # the loop and this check (unlikely under single-writer
+            # startup but cheap to confirm).
+            active_4part = conn.execute(
+                "SELECT job_id, repo_key, status FROM jobs WHERE status IN "
+                f"({','.join('?' * len(_ACTIVE_STATUSES))})",
+                _ACTIVE_STATUSES,
+            ).fetchall()
+            still_4part = [
+                (jid, rk, status)
+                for (jid, rk, status) in active_4part
+                if _try_split_5part(rk) is None
+            ]
+            if still_4part or jobs_active_unmigratable:
+                # Log each offender; raise RuntimeError so startup fails.
+                for jid, rk, status in still_4part:
+                    logger.error(
+                        f"BUG: active job {jid} (status={status}, "
+                        f"repo_key={rk!r}) remained 4-part after "
+                        f"branch-aware migration; startup will fail"
+                    )
+                for jid, rk, reason in jobs_active_unmigratable:
+                    logger.error(
+                        f"active job {jid} (repo_key={rk!r}) "
+                        f"un-migratable: {reason}"
+                    )
+                offenders = [
+                    f"{jid} ({rk}, {status})"
+                    for (jid, rk, status) in still_4part
+                ]
+                offenders += [
+                    f"{jid} ({rk}, unmigratable: {reason})"
+                    for (jid, rk, reason) in jobs_active_unmigratable
+                ]
+                raise RuntimeError(
+                    f"branch-aware migration left {len(offenders)} active 4-part "
+                    f"job(s) running without a canonical branch: {offenders!r}. "
+                    f"Cancel or backfill params.branch before restarting."
+                )
+        return {
+            "jobs_repo_key_migrated": jobs_n,
+            "schedules_repo_key_migrated": sched_n,
+            "schedules_disabled_unmigratable": sched_disabled_n,
+            "warned": warned_n,
+        }
+
+    def _scrub_legacy_tokens_sync(self) -> dict:
+        keys_to_strip = ("token", "access_token", "password", "secret")
+        jobs_n = 0
+        sched_n = 0
+        with self._conn() as conn:
+            for jid, raw in conn.execute(
+                "SELECT job_id, params FROM jobs WHERE params LIKE '%token%'"
+            ).fetchall():
+                try:
+                    p = json.loads(raw or "{}")
+                except Exception:
+                    continue
+                if any(k in p for k in keys_to_strip):
+                    for k in keys_to_strip:
+                        p.pop(k, None)
+                    conn.execute(
+                        "UPDATE jobs SET params=? WHERE job_id=?",
+                        (json.dumps(p), jid),
+                    )
+                    jobs_n += 1
+            for sid, raw in conn.execute(
+                "SELECT id, params FROM job_schedules WHERE params LIKE '%token%'"
+            ).fetchall():
+                try:
+                    p = json.loads(raw or "{}")
+                except Exception:
+                    continue
+                if any(k in p for k in keys_to_strip):
+                    for k in keys_to_strip:
+                        p.pop(k, None)
+                    conn.execute(
+                        "UPDATE job_schedules SET params=? WHERE id=?",
+                        (json.dumps(p), sid),
+                    )
+                    sched_n += 1
+        return {"jobs_scrubbed": jobs_n, "schedules_scrubbed": sched_n}
 
     # ------------------------------------------------------------------
     # Schedules

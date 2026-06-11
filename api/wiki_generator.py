@@ -125,6 +125,7 @@ class WikiJob(BaseModel):
     provider: str = "claude-code-subscription"
     model: Optional[str] = None
     language: str = "en"
+    branch: Optional[str] = None  # canonical resolved branch (Phase 3 identity)
     tier: str = "large"
     created_at: float = 0.0
     updated_at: float = 0.0
@@ -189,7 +190,8 @@ def _save_manifest(job: WikiJob, request: Optional[WikiGenerateRequest] = None):
     # sub-wiki (called with INSIDE_MULTI_MODULE=True by the orchestrator).
     try:
         storage_dir = wiki_storage.get_storage_dir(
-            job.owner, job.repo, job.repo_type, job.language
+            job.owner, job.repo, job.repo_type, job.language,
+            getattr(job, "branch", None),
         )
         wiki_storage.update_generation_yaml_safe(
             storage_dir,
@@ -624,7 +626,9 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             composed_prompt = append_guidance(structure_prompt, job.guidance)
             # Extra-strong reminder appended on retry — claude-code-subscription
             # occasionally thinks it's "continuing" a prior response and skips
-            # the opening <wiki_structure> tag entirely.
+            # the opening <wiki_structure> tag entirely. (The XML parser has
+            # recovery logic for that case but the retry is cheaper when we
+            # spot the symptom up front.)
             retry_reminder = (
                 "\n\n---\n\n"
                 "IMPORTANT: This is a fresh, standalone response. There is no "
@@ -655,7 +659,8 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                 # Save raw response for debug — overwritten each attempt.
                 try:
                     debug_dir = os.path.join(
-                        get_storage_dir(job.owner, job.repo, job.repo_type, job.language), "debug"
+                        get_storage_dir(job.owner, job.repo, job.repo_type, job.language,
+                                        getattr(job, "branch", None)), "debug"
                     )
                     os.makedirs(debug_dir, exist_ok=True)
                     with open(os.path.join(debug_dir, "structure_response.xml"), "w", encoding="utf-8") as _f:
@@ -663,9 +668,16 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                 except Exception as _e:
                     logger.debug(f"[{job_id}] Failed to save structure response: {_e}")
 
-                # Cheap up-front sanity check — if the response body doesn't
-                # contain an opening <wiki_structure> tag at all, the LLM
-                # truncated the front and retry is the right move.
+                # Reject head-truncated responses — the parser's
+                # "recovery" path would silently produce a partial wiki
+                # (lost title, sections, first N pages). A degraded
+                # wiki masquerading as complete is worse UX than a
+                # clean retry. We RETRY until we get a complete
+                # response, and only fail the job if MAX_ATTEMPTS
+                # exhaust. The recovery path in parse_wiki_structure_xml
+                # remains as defense-in-depth for the all-other-
+                # attempts-truncated case, but we prefer not to fall
+                # back to it.
                 stripped = xml_response.strip()
                 if stripped.startswith("```"):
                     stripped = re.sub(r'^```\w*\n?', '', stripped)

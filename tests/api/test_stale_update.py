@@ -516,8 +516,44 @@ async def test_handle_resume_skips_already_completed_pages(
 # DEFAULT_MAX_PAGES constant
 # ---------------------------------------------------------------------------
 
-def test_default_max_pages_is_10():
-    assert DEFAULT_MAX_PAGES == 10
+def test_default_max_pages_is_30():
+    assert DEFAULT_MAX_PAGES == 30
+
+
+def test_shrink_guard_rejects_halved_page():
+    """An update that shrinks a page >50% is rejected (original kept).
+    Live finding: the cross-module updater full_rewrote the repo index to
+    ONLY the new module's section (41.7KB → 2.3KB), destroying 7 sections."""
+    from api.jobs.stale_update import _shrink_guard
+    existing = "x" * 1000
+    # >50% shrink → rejected, original returned
+    assert _shrink_guard("j", "p", existing, "y" * 400) == existing
+    # modest shrink (legit deletion) → accepted
+    assert _shrink_guard("j", "p", existing, "y" * 600) == "y" * 600
+    # growth → accepted
+    assert _shrink_guard("j", "p", existing, "y" * 1500) == "y" * 1500
+
+
+def test_sources_to_repo_relative_prefixes_module_pages():
+    """Module pages store MODULE-relative filePaths; they must be prefixed
+    with the module subdir to intersect repo-relative git diffs. Without
+    this, multi-module per-page diffs are always empty and the updater
+    emits "no edits" for everything (the FortiNAC 7.6 live finding)."""
+    from api.jobs.stale_update import _sources_to_repo_relative
+    # module page → prefixed with "<module>/"
+    assert _sources_to_repo_relative(
+        "lib__page-5", ["redis/src/main/java/Foo.java"],
+    ) == ["lib/redis/src/main/java/Foo.java"]
+    # module name may contain a hyphen (split on first "__" only)
+    assert _sources_to_repo_relative(
+        "nacos-cli__page-9", ["src/Main.java"],
+    ) == ["nacos-cli/src/Main.java"]
+    # repo-level synthesis pages are already repo-relative — untouched
+    assert _sources_to_repo_relative(
+        "__repo__index", ["common/src/A.java"],
+    ) == ["common/src/A.java"]
+    # un-namespaced (flat wiki) id — left as-is
+    assert _sources_to_repo_relative("page-1", ["a/b.java"]) == ["a/b.java"]
 
 
 # ---------------------------------------------------------------------------
@@ -529,7 +565,7 @@ async def test_pull_called_before_baseline(repo, store, monkeypatch):
     import api.git_log as git_log_mod
     pull_calls = []
 
-    def fake_pull(path):
+    def fake_pull(path, *, token=None, repo_type="github"):
         pull_calls.append(path)
         return True
 
@@ -556,7 +592,7 @@ async def test_pull_called_before_baseline(repo, store, monkeypatch):
 async def test_pull_failure_does_not_block_run(repo, store, monkeypatch):
     """pull() returning False must not prevent the handler from proceeding."""
     import api.jobs.stale_update as su
-    monkeypatch.setattr(su, "_git_pull", lambda path: False)
+    monkeypatch.setattr(su, "_git_pull", lambda path, **_kw: False)
 
     base = _commit(repo, {"src/auth.py": "old\n"}, "init")
     _seed_wiki(
@@ -741,3 +777,215 @@ async def test_max_pages_param_from_job(repo, store, monkeypatch):
 
     # 1 selector + 2 updaters = 3 total (not 4 which would happen with max_pages=3)
     assert len(calls) == 3
+
+
+# ---------------------------------------------------------------------------
+# 2026-06-10 fixes: edit retry, page containment, git refresh, fallback diff
+# ---------------------------------------------------------------------------
+
+async def test_edit_error_retries_once_with_actual_headings(repo, store, monkeypatch):
+    """#7: a bad heading_path triggers ONE retry whose prompt carries the
+    page's real heading list; the corrected second response applies."""
+    base = _commit(repo, {"src/a.py": "old\n"}, "init")
+    _seed_wiki(base, {"a": ["src/a.py"]},
+               {"a": "# A\n\n## Real Section\n\nbody\n"})
+    _commit(repo, {"src/a.py": "new\n"}, "change a")
+
+    selector = json.dumps({"to_update": [{"page_id": "a", "priority": 1,
+                                          "reason": "a changed"}],
+                           "summary": "s"})
+    bad = json.dumps({"mode": "edits", "edits": [
+        {"op": "replace_section_body",
+         "heading_path": ["No Such Heading"], "new_body": "x"}],
+        "summary": "s"})
+    good = json.dumps({"mode": "edits", "edits": [
+        {"op": "replace_section_body",
+         "heading_path": ["Real Section"], "new_body": "updated body"}],
+        "summary": "s"})
+    calls = _stub_llm(monkeypatch, [selector, bad, good])
+
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await handle_stale_update(await store.get_job(job.job_id), store)
+
+    assert len(calls) == 3  # selector + attempt 1 + retry
+    retry_prompt = calls[2]["prompt"]
+    assert "PREVIOUS ATTEMPT FAILED" in retry_prompt
+    assert "## Real Section" in retry_prompt  # actual heading inventory
+    content = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "a")
+    assert "updated body" in content
+
+
+async def test_content_error_is_page_scoped_not_job_fatal(repo, store, monkeypatch):
+    """#8a: a content error on one page (unparseable LLM output) leaves
+    that page unchanged and the run continues to the next page."""
+    base = _commit(repo, {"src/a.py": "a0\n", "src/b.py": "b0\n"}, "init")
+    _seed_wiki(base,
+               {"a": ["src/a.py"], "b": ["src/b.py"]},
+               {"a": "# A\n\n## S\n\noriginal a\n",
+                "b": "# B\n\n## S\n\noriginal b\n"})
+    _commit(repo, {"src/a.py": "a1\n", "src/b.py": "b1\n"}, "change both")
+
+    selector = json.dumps({"to_update": [
+        {"page_id": "a", "priority": 1, "reason": "r"},
+        {"page_id": "b", "priority": 2, "reason": "r"}],
+        "summary": "s"})
+    garbage = "this is not json at all {{{"
+    good = json.dumps({"mode": "edits", "edits": [
+        {"op": "replace_section_body", "heading_path": ["S"],
+         "new_body": "updated b"}], "summary": "s"})
+    _stub_llm(monkeypatch, [selector, garbage, good])
+
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    # Must NOT raise — the bad page is contained.
+    await handle_stale_update(await store.get_job(job.job_id), store)
+
+    assert "original a" in wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "a")
+    assert "updated b" in wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "b")
+
+
+async def test_rate_limit_error_still_bubbles_job_level(repo, store, monkeypatch):
+    """#8b: RateLimitError must NOT be contained per-page — it pauses the
+    whole run (executor → RATE_LIMITED → auto-resume)."""
+    from api.job_model import RateLimitError
+    from api import wiki_llm
+
+    base = _commit(repo, {"src/a.py": "a0\n"}, "init")
+    _seed_wiki(base, {"a": ["src/a.py"]}, {"a": "# A\n\n## S\n\nbody\n"})
+    _commit(repo, {"src/a.py": "a1\n"}, "change")
+
+    selector = json.dumps({"to_update": [{"page_id": "a", "priority": 1,
+                                          "reason": "r"}], "summary": "s"})
+    state = {"n": 0}
+
+    async def fake_call_llm(provider, model, prompt, cwd=None, effort=None):
+        state["n"] += 1
+        if state["n"] == 1:
+            return selector
+        raise RateLimitError(provider=provider, retry_at=None,
+                             scope="provider", message="quota")
+
+    monkeypatch.setattr(wiki_llm, "call_llm", fake_call_llm)
+
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    with pytest.raises(RateLimitError):
+        await handle_stale_update(await store.get_job(job.job_id), store)
+
+
+def test_record_stale_run_refreshes_git_block(repo, monkeypatch, tmp_path):
+    """#10: with repo_path given, _record_stale_run refreshes the
+    generation.yaml `git:` block (commit info + generated_at) so the
+    home-page card and sync signature advance with the baseline."""
+    import yaml
+    from api.jobs.stale_update import _record_stale_run
+    from api import git_info as gi_mod
+
+    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    fake_git = {"branch": "main", "commit_sha": "f" * 40,
+                "commit_short": "f" * 10, "commit_subject": "fresh subject",
+                "commit_author": "Fresh Author", "commit_date": "2026-06-10T12:00:00-07:00",
+                "dirty": False, "remote_url": None,
+                "generated_at": "2026-06-10T19:00:00-07:00",
+                "generator_version": "prelude-1.0.0"}
+    monkeypatch.setattr(gi_mod, "capture_git_info", lambda p, **kw: fake_git)
+
+    _record_stale_run(REPO_TYPE, OWNER, REPO, LANG, "f" * 40, None,
+                      repo_path=str(repo))
+
+    sd = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    gen = yaml.safe_load(open(f"{sd}/generation.yaml"))
+    assert gen["git"]["commit_sha"] == "f" * 40
+    assert gen["git"]["commit_subject"] == "fresh subject"
+    assert gen["git"]["generated_at"] == "2026-06-10T19:00:00-07:00"
+    assert gen["stale_update_state"]["last_run_commit"] == "f" * 40
+
+
+def test_page_diff_with_fallback_module_scope_and_repo_pages(repo):
+    """#6: empty/non-matching page sources → module-scoped fallback diff
+    with an explanatory scope; __repo__ pages get no fallback."""
+    from api.jobs.stale_update import _page_diff_with_fallback
+
+    base = _commit(repo, {"mod/x.py": "x0\n", "other/y.py": "y0\n"}, "init")
+    _commit(repo, {"mod/x.py": "x1\n"}, "change mod")
+    changed = ["mod/x.py"]
+
+    # module page with EMPTY sources → fallback to module diff
+    diff, scope = _page_diff_with_fallback(str(repo), base, "mod__p1", [], changed)
+    assert "x.py" in diff
+    assert scope.startswith("MODULE-scoped fallback")
+
+    # module page whose sources match → primary path
+    diff2, scope2 = _page_diff_with_fallback(str(repo), base, "mod__p1",
+                                             ["mod/x.py"], changed)
+    assert "x.py" in diff2
+    assert scope2 == "this page's source files"
+
+    # __repo__ page with empty sources → no fallback, investigate note
+    diff3, scope3 = _page_diff_with_fallback(str(repo), base, "__repo__index",
+                                             [], changed)
+    assert diff3 == ""
+    assert "investigate" in scope3
+
+
+def test_format_commit_log_char_backstop_keeps_newest_with_note():
+    """#4b: the formatted commit log is bounded by chars (not a count cap);
+    oldest lines drop first and the omission is stated explicitly."""
+    from api.jobs.stale_update import _format_commit_log
+
+    class C:
+        def __init__(self, i):
+            self.short_sha = f"{i:07x}"
+            self.author = "a"
+            self.subject = "x" * 60
+
+    commits = [C(i) for i in range(5000)]
+    out = _format_commit_log(commits, max_chars=10_000)
+    assert len(out) <= 10_000 + 100  # note line on top
+    assert out.splitlines()[0].startswith("(…")
+    assert "earlier commits omitted" in out
+    # newest commit survived; oldest did not
+    assert f"{4999:07x}" in out
+    assert f"{0:07x}" not in out
+    # small logs pass through untouched
+    small = _format_commit_log(commits[:3])
+    assert "omitted" not in small
+
+
+def test_selector_prompt_carries_deanchor_and_coverage_markers():
+    """#5: the selector template warns about candidate-list recall and
+    requires the theme coverage check (the de-anchoring fix)."""
+    from api import wiki_prompts
+    t = wiki_prompts.load("stale_update_selector")
+    assert "poor recall" in t
+    assert "Coverage check" in t
+    assert "hint, not a constraint" in t
+
+
+async def test_updater_prompt_carries_reason_and_diff_scope(repo, store, monkeypatch):
+    """#6b: the selector's per-page reason and the diff scope label are
+    forwarded into the updater prompt (previously parsed then dropped)."""
+    base = _commit(repo, {"src/a.py": "a0\n"}, "init")
+    _seed_wiki(base, {"a": ["src/a.py"]}, {"a": "# A\n\n## S\n\nbody\n"})
+    _commit(repo, {"src/a.py": "a1\n"}, "change")
+
+    # NOTE: the real selector echoes the NAMESPACED ids it sees in its
+    # candidate block — read_page_sources prefixes flat-wiki pages as
+    # `__repo__<id>`. A bare "a" here would miss the source index and
+    # silently exercise the empty-diff path (as the older stub tests do).
+    selector = json.dumps({"to_update": [
+        {"page_id": "__repo__a", "priority": 1,
+         "reason": "the gizmo API gained a frobnicate method"}],
+        "summary": "s"})
+    noop = json.dumps({"mode": "edits", "edits": [], "summary": "current"})
+    calls = _stub_llm(monkeypatch, [selector, noop])
+
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await handle_stale_update(await store.get_job(job.job_id), store)
+
+    updater_prompt = calls[1]["prompt"]
+    assert "the gizmo API gained a frobnicate method" in updater_prompt
+    assert "this page's source files" in updater_prompt  # diff_scope label
+
