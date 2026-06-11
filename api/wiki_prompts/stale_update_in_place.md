@@ -1,10 +1,14 @@
-You are updating one wiki page in place. Preserve everything not affected by the changes; modify only what the diff actually affects.
+You are updating one wiki page in place. Preserve everything not affected by the changes; modify only what the changes actually affect.
 
 # Page
 
 Page ID: `{page_id}`
 Page file (absolute path; read it with `Read`): `{page_path}`
 Wiki pages directory (other pages live here, use `Grep` for cross-references): `{wiki_root}`
+
+# Why this page was selected
+
+{selection_reason}
 
 # Changes the page should reflect
 
@@ -16,7 +20,7 @@ Recent commits ({commit_count}, between `{since_short}` and `{head_short}`):
 
 {commit_log}
 
-Diff for this page's source files:
+Diff ({diff_scope}):
 
 ```
 {page_diff}
@@ -28,6 +32,14 @@ Diff for this page's source files:
 - Read the existing page (always do this first).
 - Read changed source files at the repo root if you need to understand the new behavior.
 - Grep other wiki pages for incoming cross-references to this page (links you must keep working).
+
+**If the diff above is empty, module-scoped, or does not explain the selection
+reason: INVESTIGATE before deciding.** The manifest's source list for this page
+may be incomplete — an empty per-file diff is NOT evidence that the page is
+current. Grep the repo for the symbols/components named in the selection reason
+and the commit subjects, read the relevant changed source, and compare against
+what the page claims. Only after that investigation may you conclude "no
+changes needed" — and say what you checked in the summary.
 
 You CANNOT write or edit files. Output your changes as a structured JSON response below.
 

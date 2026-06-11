@@ -1707,7 +1707,7 @@ def _parse_wiki_key_branch(key: str) -> tuple:
 @app.get("/api/wiki/lookup/resolve")
 async def wiki_lookup_resolve(
     repo: str = Query(..., description="Repository name (e.g. 'fortincm')"),
-    branch: str = Query(..., description="Branch name (e.g. 'main')"),
+    branch: str = Query(..., description="Branch name (the wiki's branch identity)"),
 ):
     """Resolve a repo name + branch to a 5-part wiki key.
 

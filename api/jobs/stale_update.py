@@ -39,6 +39,8 @@ from api.job_model import (
     JobProgress,
     JobType,
     PreludeJob,
+    RateLimitError,
+    RetryableError,
     now_aware,
     parse_repo_key,
 )
@@ -49,10 +51,90 @@ from api.wiki_markdown import EditError, apply_edits
 logger = logging.getLogger(__name__)
 
 
-DEFAULT_MAX_PAGES = 10
+DEFAULT_MAX_PAGES = 30
 DEFAULT_MAX_CROSS_MODULE_PAGES = 5
-SELECTOR_COMMIT_LIMIT = 50         # cap commit list shown to selector
+COMMIT_LOG_MAX_CHARS = 100_000     # char backstop on the formatted commit log
 DIFF_MAX_CHARS_PER_PAGE = 50_000   # cap diff per updater call
+SHRINK_GUARD_RATIO = 0.5           # reject updates that halve a page
+
+
+def _shrink_guard(job_id: str, page_id: str, existing_md: str, new_md: str) -> str:
+    """Reject an update that shrinks a page below SHRINK_GUARD_RATIO of its
+    previous size — keep the original and warn.
+
+    Live finding (job 630616b6): the cross-module updater full_rewrote the
+    repo index down to ONLY the new module's section (41.7KB → 2.3KB, all 7
+    existing module sections destroyed). Legitimate deletions (an obsolete
+    API section) never halve a page; a >50% shrink is near-certainly the
+    LLM emitting a fragment instead of the page. Mirrors the Phase 6
+    revise_page guard (which keeps the original on >20% shrink).
+    """
+    if len(new_md) < SHRINK_GUARD_RATIO * len(existing_md):
+        logger.warning(
+            f"[{job_id}] page {page_id}: update shrank page "
+            f"{len(existing_md)} → {len(new_md)} bytes (>"
+            f"{int((1 - SHRINK_GUARD_RATIO) * 100)}% loss); rejecting — "
+            "keeping existing content"
+        )
+        return existing_md
+    return new_md
+
+
+def _page_diff_with_fallback(
+    repo_path: str, since_sha: str, page_id: str,
+    page_sources: list, changed: list,
+) -> tuple:
+    """Return (page_diff, diff_scope) for the updater.
+
+    Primary: diff restricted to the page's manifest filePaths. When that
+    yields nothing (103/115 FortiNAC pages have EMPTY filePaths — the
+    selector can pick them but a sources-only diff starves the updater of
+    evidence), fall back to the diff of all changed files under the page's
+    MODULE, so the updater sees real evidence instead of silently emitting
+    "no edits". `__repo__` pages have no module — they get no fallback diff
+    and rely on the selection reason + agentic investigation.
+    """
+    page_diff = diff_for_files(
+        repo_path, since=since_sha, files=page_sources,
+        max_chars=DIFF_MAX_CHARS_PER_PAGE,
+    ) if page_sources else ""
+    if page_diff.strip():
+        return page_diff, "this page's source files"
+    if page_id.startswith("__repo__") or "__" not in page_id:
+        return "", "no per-file diff available — investigate with tools"
+    mod = page_id.split("__", 1)[0]
+    mod_files = [f for f in changed if f.startswith(f"{mod}/")]
+    if not mod_files:
+        return "", "no per-file diff available — investigate with tools"
+    mod_diff = diff_for_files(
+        repo_path, since=since_sha, files=mod_files,
+        max_chars=DIFF_MAX_CHARS_PER_PAGE,
+    )
+    return mod_diff, (
+        f"MODULE-scoped fallback: all {len(mod_files)} changed files under "
+        f"`{mod}/` (this page's own source list matched nothing — only part "
+        "of this diff may concern this page)"
+    )
+
+
+def _sources_to_repo_relative(page_id: str, sources: list) -> list:
+    """Map a page's stored source paths to repo-root-relative paths.
+
+    Multi-module generation records each page's `filePaths` relative to its
+    MODULE root (the module subdir == module name, per
+    wiki_modules.discover_modules where ``path == child dir name``). But
+    git diffs are repo-root-relative, so a module page's sources never
+    intersect the changed-file set without the module prefix — which made
+    every per-page diff empty and the updater emit "no edits" on
+    multi-module wikis. Repo-level (``__repo__…``) pages already carry
+    repo-relative paths and are left untouched.
+    """
+    if page_id.startswith("__repo__"):
+        return list(sources)
+    mod = page_id.split("__", 1)[0]
+    if not mod or mod == page_id:   # un-namespaced (flat wiki) — leave as-is
+        return list(sources)
+    return [f"{mod}/{s}" for s in sources]
 
 
 # ---------------------------------------------------------------------------
@@ -123,13 +205,35 @@ def _baseline_commit(repo_type, owner, repo, language, branch=None) -> str | Non
     return None
 
 
-def _record_stale_run(repo_type, owner, repo, language, head: str, branch=None) -> None:
-    """Phase 3/4: branch-aware — records baseline in the (repo, branch) dir."""
+def _record_stale_run(
+    repo_type, owner, repo, language, head: str, branch=None,
+    repo_path: str | None = None,
+) -> None:
+    """Phase 3/4: branch-aware — records baseline in the (repo, branch) dir.
+
+    Also refreshes the `git:` block (commit sha/subject/author/date +
+    generated_at) when `repo_path` is given: after a stale run the wiki
+    content covers HEAD, so the displayed commit info (home page card)
+    and the `generated_at` sync signature (skill clients re-pull on
+    change) must advance with the baseline. Live finding: without this,
+    the home page kept showing the May-18 commit after a run that
+    absorbed 3 weeks of commits.
+    """
     storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language, branch)
     wiki_storage.save_wiki_state(storage_dir, {
         "last_run_commit": head,
         "last_run_at": now_aware().isoformat(),
     })
+    if repo_path:
+        try:
+            from api.git_info import capture_git_info
+            gi = capture_git_info(repo_path)
+            if gi:
+                wiki_storage.update_generation_yaml_safe(storage_dir, {"git": gi})
+        except Exception as e:
+            logger.warning(
+                f"_record_stale_run: git-info refresh failed (non-fatal): {e}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -166,13 +270,29 @@ def _parse_llm_json(text: str) -> dict:
 # Selector LLM call
 # ---------------------------------------------------------------------------
 
-def _format_commit_log(commits) -> str:
-    """One-line-per-commit format suitable for prompt context."""
+def _format_commit_log(commits, max_chars: int = COMMIT_LOG_MAX_CHARS) -> str:
+    """One-line-per-commit format suitable for prompt context.
+
+    Char backstop (not a count cap): if the formatted log exceeds
+    `max_chars`, the OLDEST lines are dropped and the omission is stated
+    explicitly — never silent — so the selector knows its view is partial.
+    """
     if not commits:
         return "(no commits)"
-    return "\n".join(
-        f"- {c.short_sha} {c.author}: {c.subject}" for c in commits
-    )
+    lines = [f"- {c.short_sha} {c.author}: {c.subject}" for c in commits]
+    text = "\n".join(lines)
+    if len(text) <= max_chars:
+        return text
+    kept: list[str] = []
+    size = 0
+    for line in reversed(lines):          # keep the newest commits
+        size += len(line) + 1
+        if size > max_chars:
+            break
+        kept.append(line)
+    kept.reverse()
+    omitted = len(lines) - len(kept)
+    return f"(… {omitted} earlier commits omitted for size …)\n" + "\n".join(kept)
 
 
 def _format_changed_files(files: list[str], cap: int = 200) -> str:
@@ -373,9 +493,18 @@ async def _update_page_in_place(
     wiki_root: str,
     since_sha: str,
     head: str,
+    selection_reason: str = "",
+    diff_scope: str = "this page's source files",
 ) -> str:
     """Call the updater LLM and return the new markdown. Raises on
-    unrecoverable LLM output."""
+    unrecoverable LLM output.
+
+    `selection_reason` is the selector's per-page justification — forwarded
+    so the updater can investigate agentically when the file-scoped diff is
+    empty (manifest filePaths are incomplete on many pages). `diff_scope`
+    tells the LLM what the supplied diff covers (page sources vs module
+    fallback vs nothing).
+    """
     from api.wiki_llm import call_llm
     from api import wiki_prompts
 
@@ -390,36 +519,68 @@ async def _update_page_in_place(
         since_short=(since_sha[:8] if since_sha else "?"),
         head_short=(head[:8] if head else "?"),
         commit_log=_format_commit_log(commits),
-        page_diff=page_diff or "(no diff content for this page's sources)",
+        page_diff=page_diff or "(no diff content — investigate with tools)",
+        selection_reason=selection_reason or "(no reason recorded)",
+        diff_scope=diff_scope,
     )
 
-    raw = await call_llm(
-        provider=job.provider, model=params.get("model"),
-        prompt=prompt, cwd=repo_path, effort="medium",
-    )
-    parsed = _parse_llm_json(raw)
-    mode = parsed.get("mode")
+    # Up to 2 attempts: when apply_edits rejects the first attempt's
+    # heading_path (LLM referenced a heading that doesn't exist), retry
+    # ONCE with the error + the page's actual heading list appended.
+    # Live finding (job 0dbec164): one mis-addressed edit on page 19/21
+    # raised straight through and failed the whole job terminally.
+    last_edit_error: EditError | None = None
+    for attempt in (1, 2):
+        attempt_prompt = prompt
+        if last_edit_error is not None:
+            headings = re.findall(r"^#{1,6} .+$", existing_md, flags=re.M)
+            attempt_prompt = (
+                f"{prompt}\n\n# PREVIOUS ATTEMPT FAILED\n\n"
+                f"Your previous edits did not apply: {last_edit_error}\n\n"
+                "The page's ACTUAL headings are:\n"
+                + "\n".join(f"- {h}" for h in headings)
+                + "\n\nRe-emit the corrected JSON (same output contract). "
+                "Every heading_path entry must match the actual headings "
+                "above EXACTLY (without the leading #s)."
+            )
+        raw = await call_llm(
+            provider=job.provider, model=params.get("model"),
+            prompt=attempt_prompt, cwd=repo_path, effort="medium",
+        )
+        parsed = _parse_llm_json(raw)
+        mode = parsed.get("mode")
 
-    if mode == "full_rewrite":
-        content = parsed.get("content")
-        if not isinstance(content, str) or not content.strip():
-            raise RuntimeError("full_rewrite missing or empty `content`")
-        return content
+        if mode == "full_rewrite":
+            content = parsed.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise RuntimeError("full_rewrite missing or empty `content`")
+            return content
 
-    if mode == "edits":
-        edits = parsed.get("edits") or []
-        if not isinstance(edits, list):
-            raise RuntimeError(f"edits is not a list: {edits!r}")
-        if not edits:
-            # No-op — page didn't actually need updating per the LLM.
-            logger.info(f"[{job.job_id}] page {page_id}: no edits emitted, leaving unchanged")
-            return existing_md
-        try:
-            return apply_edits(existing_md, edits)
-        except EditError as e:
-            raise RuntimeError(f"edit application failed: {e}") from e
+        if mode == "edits":
+            edits = parsed.get("edits") or []
+            if not isinstance(edits, list):
+                raise RuntimeError(f"edits is not a list: {edits!r}")
+            if not edits:
+                # No-op — page didn't actually need updating per the LLM.
+                logger.info(f"[{job.job_id}] page {page_id}: no edits emitted, leaving unchanged")
+                return existing_md
+            try:
+                return apply_edits(existing_md, edits)
+            except EditError as e:
+                last_edit_error = e
+                if attempt == 1:
+                    logger.warning(
+                        f"[{job.job_id}] page {page_id}: edits failed to apply "
+                        f"({e}); retrying with heading list"
+                    )
+                    continue
+                raise RuntimeError(
+                    f"edit application failed after retry: {e}"
+                ) from e
 
-    raise RuntimeError(f"unknown updater mode: {mode!r}")
+        raise RuntimeError(f"unknown updater mode: {mode!r}")
+
+    raise RuntimeError("unreachable")  # loop always returns or raises
 
 
 # ---------------------------------------------------------------------------
@@ -546,19 +707,30 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
 
     if not changed:
         logger.info(f"[{job.job_id}] no file diff between {since_sha[:8]}..{head[:8]}")
-        _record_stale_run(repo_type, owner, repo, language, head, expected_branch)
+        _record_stale_run(repo_type, owner, repo, language, head, expected_branch, repo_path=repo_path)
         return
 
     page_sources_index = wiki_storage.read_page_sources(
         owner, repo, repo_type, language, expected_branch,
     )
+    # Stored source paths are MODULE-relative; git's changed-file set is
+    # repo-relative. Reconcile so per-page diffs (and candidate matching
+    # below) actually intersect the change set on multi-module wikis.
+    page_sources_index = {
+        pid: _sources_to_repo_relative(pid, srcs)
+        for pid, srcs in page_sources_index.items()
+    }
     candidate_pages = {
         pid: srcs for pid, srcs in page_sources_index.items()
         if any(s in changed for s in srcs)
     }
 
+    # No count cap: the selector sees the whole window. first_parent keeps
+    # the list meaningful on merge-based repos (mainline merges + direct
+    # pushes; not the thousands of commits inside merged feature branches).
+    # _format_commit_log applies a char backstop for pathological windows.
     commits = commits_since(
-        repo_path, since=since_sha, limit=SELECTOR_COMMIT_LIMIT,
+        repo_path, since=since_sha, first_parent=True,
     )
 
     # ----- Selector phase (LLM) -----
@@ -588,7 +760,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
 
     if not selected:
         logger.info(f"[{job.job_id}] selector returned 0 pages; nothing to update")
-        _record_stale_run(repo_type, owner, repo, language, head, expected_branch)
+        _record_stale_run(repo_type, owner, repo, language, head, expected_branch, repo_path=repo_path)
         await store.update_progress(job.job_id, JobProgress(
             steps_total=4, steps_done=4,
             current_step="no pages required updating",
@@ -611,9 +783,8 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             continue
 
         page_sources = page_sources_index.get(page_id, [])
-        page_diff = diff_for_files(
-            repo_path, since=since_sha, files=page_sources,
-            max_chars=DIFF_MAX_CHARS_PER_PAGE,
+        page_diff, diff_scope = _page_diff_with_fallback(
+            repo_path, since_sha, page_id, page_sources, changed,
         )
 
         page_path = wiki_storage._resolve_multi_page_path(storage_dir, page_id)
@@ -625,16 +796,31 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             pages_done=list(pages_completed),
         ))
 
-        new_md = await _update_page_in_place(
-            job=job, page_id=page_id, page_path=str(page_path),
-            existing_md=existing_md, page_sources=page_sources,
-            page_diff=page_diff, commits=commits, repo_path=repo_path,
-            wiki_root=storage_dir, since_sha=since_sha, head=head,
-        )
-        # Write directly to the resolved path so read_page/save_page stay in sync.
-        os.makedirs(os.path.dirname(str(page_path)), exist_ok=True)
-        with open(str(page_path), "w", encoding="utf-8") as _f:
-            _f.write(new_md)
+        try:
+            new_md = await _update_page_in_place(
+                job=job, page_id=page_id, page_path=str(page_path),
+                existing_md=existing_md, page_sources=page_sources,
+                page_diff=page_diff, commits=commits, repo_path=repo_path,
+                wiki_root=storage_dir, since_sha=since_sha, head=head,
+                selection_reason=str(entry.get("reason") or ""),
+                diff_scope=diff_scope,
+            )
+            new_md = _shrink_guard(job.job_id, page_id, existing_md, new_md)
+            # Write directly to the resolved path so read_page/save_page stay in sync.
+            os.makedirs(os.path.dirname(str(page_path)), exist_ok=True)
+            with open(str(page_path), "w", encoding="utf-8") as _f:
+                _f.write(new_md)
+        except (RateLimitError, RetryableError):
+            raise  # job-level: pause/back off the whole run
+        except Exception as e:
+            # Page-scoped containment: a content error on ONE page (bad
+            # heading_path, malformed JSON, …) must cost that page, not
+            # the job. Live finding: job 0dbec164 died terminally at page
+            # 19/21 on a single mis-addressed edit.
+            logger.warning(
+                f"[{job.job_id}] page {page_id} update failed; leaving "
+                f"unchanged and continuing: {e}"
+            )
         pages_completed.append(page_id)
         await store.update_resume_context(job.job_id, {
             "phase": "updating",
@@ -689,9 +875,8 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
 
         page_path = wiki_storage._resolve_multi_page_path(storage_dir, page_id)
         page_sources = page_sources_index.get(page_id, [])
-        page_diff = diff_for_files(
-            repo_path, since=since_sha, files=page_sources,
-            max_chars=DIFF_MAX_CHARS_PER_PAGE,
+        page_diff, diff_scope = _page_diff_with_fallback(
+            repo_path, since_sha, page_id, page_sources, changed,
         )
 
         await store.update_progress(job.job_id, JobProgress(
@@ -702,15 +887,27 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             pages_done=list(pages_completed) + cross_completed,
         ))
 
-        new_md = await _update_page_in_place(
-            job=job, page_id=page_id, page_path=str(page_path),
-            existing_md=existing_md, page_sources=page_sources,
-            page_diff=page_diff, commits=commits, repo_path=repo_path,
-            wiki_root=storage_dir, since_sha=since_sha, head=head,
-        )
-        os.makedirs(os.path.dirname(str(page_path)), exist_ok=True)
-        with open(str(page_path), "w", encoding="utf-8") as _f:
-            _f.write(new_md)
+        try:
+            new_md = await _update_page_in_place(
+                job=job, page_id=page_id, page_path=str(page_path),
+                existing_md=existing_md, page_sources=page_sources,
+                page_diff=page_diff, commits=commits, repo_path=repo_path,
+                wiki_root=storage_dir, since_sha=since_sha, head=head,
+                selection_reason=str(entry.get("reason") or ""),
+                diff_scope=diff_scope,
+            )
+            new_md = _shrink_guard(job.job_id, page_id, existing_md, new_md)
+            os.makedirs(os.path.dirname(str(page_path)), exist_ok=True)
+            with open(str(page_path), "w", encoding="utf-8") as _f:
+                _f.write(new_md)
+        except (RateLimitError, RetryableError):
+            raise  # job-level: pause/back off the whole run
+        except Exception as e:
+            # Page-scoped containment — same rationale as the module loop.
+            logger.warning(
+                f"[{job.job_id}] cross-module page {page_id} update failed; "
+                f"leaving unchanged and continuing: {e}"
+            )
         cross_completed.append(page_id)
         await store.update_resume_context(job.job_id, {
             "phase": "cross_module",
@@ -724,7 +921,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
 
     # ----- Done. Record new baseline. -----
     all_completed = len(pages_completed) + len(cross_completed)
-    _record_stale_run(repo_type, owner, repo, language, head, expected_branch)
+    _record_stale_run(repo_type, owner, repo, language, head, expected_branch, repo_path=repo_path)
     await store.update_progress(job.job_id, JobProgress(
         steps_total=5, steps_done=5,
         current_step=f"updated {all_completed} pages",

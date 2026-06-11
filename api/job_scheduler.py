@@ -32,30 +32,44 @@ logger = logging.getLogger(__name__)
 def _enrich_scheduled_params(repo_key: str, params: dict) -> dict:
     """Fill in fields that the schedule row doesn't store but the job handler needs.
 
-    Recovers repo_path (stored as local_path in job params) from generation.yaml
-    → init.repo_path for both local repos and cloned github/gitlab repos.
+    Recovers `local_path` (handler param; = init.repo_path) and `branch`
+    from the wiki's generation.yaml, for both local repos and cloned
+    github/gitlab repos.
+
+    Branch-aware: the storage dir is resolved from the FULL repo_key via
+    get_storage_dir_by_key — including the 5-part `b-<hex>` branch
+    segment — so a scheduled STALE_UPDATE for branch 7.6 reads the 7.6
+    wiki's generation.yaml. The previous version re-derived a 4-part key
+    (dropping the branch_id) and read the wrong/absent legacy dir, so
+    `local_path`/`branch` came back None and the handler failed its
+    "requires local_path" precondition before the pull.
     """
-    if params.get("local_path"):
-        return params
-    try:
-        from api.job_model import parse_repo_key
-        rt, ow, rp, lg = parse_repo_key(repo_key)
-    except (ValueError, Exception):
+    have_path = bool(params.get("local_path"))
+    have_branch = bool(params.get("branch"))
+    if have_path and have_branch:
         return params
     try:
         import yaml as _yaml
         import api.wiki_storage as _ws
-        _sd = _ws.get_storage_dir(ow, rp, rt, lg)
-        _gp = os.path.join(_sd, "generation.yaml")
-        if os.path.isfile(_gp):
-            with open(_gp, encoding="utf-8") as _f:
-                _gen = _yaml.safe_load(_f) or {}
-            _repo_path = (_gen.get("init") or {}).get("repo_path")
-            if _repo_path:
-                params = {**params, "local_path": _repo_path}
+        _gp = os.path.join(_ws.get_storage_dir_by_key(repo_key), "generation.yaml")
+        if not os.path.isfile(_gp):
+            return params
+        with open(_gp, encoding="utf-8") as _f:
+            _gen = _yaml.safe_load(_f) or {}
     except Exception:
-        pass
-    return params
+        return params
+    _init = _gen.get("init") or {}
+    _git = _gen.get("git") or {}
+    out = dict(params)
+    if not have_path:
+        _repo_path = _init.get("repo_path")
+        if _repo_path:
+            out["local_path"] = _repo_path
+    if not have_branch:
+        _branch = _init.get("branch") or _git.get("branch")
+        if _branch:
+            out["branch"] = _branch
+    return out
 
 
 def _env_int(name: str, default: int) -> int:

@@ -131,6 +131,7 @@ def changed_files_since(
 
 def commits_since(
     repo_path: str, since: str, *, limit: Optional[int] = None,
+    first_parent: bool = False,
 ) -> list[CommitRecord]:
     """Commits between `since` (exclusive) and HEAD (inclusive), oldest first.
 
@@ -139,6 +140,12 @@ def commits_since(
     `limit` caps the result count when set; the list is truncated from
     the *newest* end so callers can still see the most recent commits
     even when a long-tail of history exists.
+
+    `first_parent=True` walks only the mainline (`git log --first-parent`):
+    merge commits and direct pushes on the branch, hiding the individual
+    commits inside merged feature branches. On merge-based repos this
+    collapses the noise to the meaningful changelog (e.g. FortiNAC 7.6:
+    73k reachable commits → 202 mainline merges for the same window).
     """
     if not since:
         raise ValueError("commits_since requires a non-empty `since`")
@@ -148,7 +155,10 @@ def commits_since(
     SEP = "\x1f"      # field separator
     REC = "\x1e"      # record separator
     fmt = f"%H{SEP}%h{SEP}%an{SEP}%aI{SEP}%s{REC}"
-    args = ["log", "--reverse", f"--format={fmt}", f"{since}..HEAD"]
+    args = ["log", "--reverse", f"--format={fmt}"]
+    if first_parent:
+        args.append("--first-parent")
+    args.append(f"{since}..HEAD")
     raw = _run_git(repo_path, *args)
     out: list[CommitRecord] = []
     for chunk in raw.split(REC):

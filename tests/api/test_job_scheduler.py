@@ -49,6 +49,54 @@ def scheduler(store):
 
 
 # ---------------------------------------------------------------------------
+# _enrich_scheduled_params — branch-aware recovery (regression)
+# ---------------------------------------------------------------------------
+
+def test_enrich_scheduled_params_recovers_local_path_and_branch_5part(tmp_path):
+    """A scheduled STALE_UPDATE row carries only the 5-part repo_key; the
+    enricher must read the BRANCH-AWARE storage dir to recover both
+    `local_path` and `branch` from generation.yaml.
+
+    Regression: the old version re-derived a 4-part key (dropping the
+    `b-<hex>` branch_id) and read the legacy dir, which has no
+    generation.yaml — so `local_path` came back None and the handler
+    failed its "requires local_path" precondition before the pull.
+    """
+    import api.wiki_storage as ws
+    from api.job_model import _try_split_5part
+    from api.job_scheduler import _enrich_scheduled_params
+
+    key = ws.make_wiki_key("github", "fortinac", "FortiNAC", "en", "7.6")
+    assert _try_split_5part(key) is not None  # genuinely branch-aware
+
+    sd = tmp_path / "wiki"
+    sd.mkdir()
+    (sd / "generation.yaml").write_text(
+        "init:\n"
+        "  repo_path: /clones/fortinac-7.6\n"
+        "  branch: '7.6'\n",
+        encoding="utf-8",
+    )
+    ws.set_storage_dir_override(key, str(sd))
+    try:
+        out = _enrich_scheduled_params(key, {})
+    finally:
+        ws._STORAGE_DIR_OVERRIDES.pop(key, None)
+
+    assert out["local_path"] == "/clones/fortinac-7.6"
+    assert out["branch"] == "7.6"
+
+
+def test_enrich_scheduled_params_noop_when_already_complete():
+    """Both fields present → returned unchanged, no disk lookup needed."""
+    from api.job_scheduler import _enrich_scheduled_params
+    params = {"local_path": "/x", "branch": "main"}
+    assert _enrich_scheduled_params(
+        "github__o__r__b-deadbeefdeadbeef__en", params,
+    ) == params
+
+
+# ---------------------------------------------------------------------------
 # Rate-limit promotion
 # ---------------------------------------------------------------------------
 
