@@ -79,6 +79,9 @@ certs/
 # scratch plans, API tokens). Never commit — everything under .claude/ is the
 # developer's local state.
 .claude/
+# Per-machine Claude memory: infra/IPs/SSH targets/absolute paths. Auto-loaded
+# locally like CLAUDE.md, but never committed (CLAUDE.md stays portable).
+CLAUDE.local.md
 
 # Project-specific scratch: local test runs, design notes, validation reports.
 # Not useful to public consumers; kept local.

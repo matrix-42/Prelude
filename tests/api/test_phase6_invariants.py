@@ -291,8 +291,9 @@ async def test_stale_update_branch_drift_fails_fast(monkeypatch, tmp_path):
     pull_called = {"n": 0}
 
     def _bad_pull(*a, **kw):
+        from api.git_log import PullStatus
         pull_called["n"] += 1
-        return False
+        return PullStatus.FAILED
     monkeypatch.setattr(su, "_git_pull", _bad_pull)
 
     repo_key = make_repo_key("local", "alice", "myrepo", "en", "main")
@@ -353,8 +354,9 @@ async def test_stale_update_no_drift_proceeds_past_branch_check(
     pull_called = {"n": 0}
 
     def _ok_pull(*a, **kw):
+        from api.git_log import PullStatus
         pull_called["n"] += 1
-        return True
+        return PullStatus.OK
     monkeypatch.setattr(su, "_git_pull", _ok_pull)
 
     # Force the function to abort after the drift guard + pull, so we

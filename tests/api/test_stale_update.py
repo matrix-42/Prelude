@@ -18,11 +18,13 @@ import subprocess
 import pytest
 
 from api import wiki_storage
+from api.git_log import PullStatus
 from api.job_model import (
     JobStatus,
     JobType,
     Priority,
     PreludeJob,
+    RetryableError,
     TriggerType,
     make_repo_key,
 )
@@ -567,7 +569,7 @@ async def test_pull_called_before_baseline(repo, store, monkeypatch):
 
     def fake_pull(path, *, token=None, repo_type="github"):
         pull_calls.append(path)
-        return True
+        return PullStatus.OK
 
     monkeypatch.setattr(git_log_mod, "pull", fake_pull)
     # Also patch import alias in stale_update module.
@@ -590,9 +592,10 @@ async def test_pull_called_before_baseline(repo, store, monkeypatch):
 
 
 async def test_pull_failure_does_not_block_run(repo, store, monkeypatch):
-    """pull() returning False must not prevent the handler from proceeding."""
+    """A FAILED pull must not block the run when there ARE new local commits
+    (HEAD != baseline) — we still update what's on disk."""
     import api.jobs.stale_update as su
-    monkeypatch.setattr(su, "_git_pull", lambda path, **_kw: False)
+    monkeypatch.setattr(su, "_git_pull", lambda path, **_kw: PullStatus.FAILED)
 
     base = _commit(repo, {"src/auth.py": "old\n"}, "init")
     _seed_wiki(
@@ -621,6 +624,47 @@ async def test_pull_failure_does_not_block_run(repo, store, monkeypatch):
     # Despite pull failing, the page update should have completed.
     content = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "auth")
     assert "new content." in content
+
+
+async def test_pull_failed_and_no_new_commits_raises_retryable(repo, store, monkeypatch):
+    """Regression guard for the 6-day silent-staleness bug: when the pull FAILS
+    (network/VPN down) and HEAD is still at baseline, the handler must NOT report
+    a clean 'up to date' — it cannot prove the repo is current. It must raise
+    RetryableError so the failure surfaces and retries instead of silently
+    advancing the cycle."""
+    import api.jobs.stale_update as su
+    monkeypatch.setattr(su, "_git_pull", lambda path, **_kw: PullStatus.FAILED)
+
+    # HEAD == baseline (no new local commits), and the pull can't reach the remote.
+    sha = _commit(repo, {"src/auth.py": "x\n"}, "init")
+    _seed_wiki(baseline_sha=sha,
+               pages_with_sources={"auth": ["src/auth.py"]},
+               pages_with_content={"auth": "# Auth\n\nbody\n"})
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    _stub_llm(monkeypatch, [])
+
+    with pytest.raises(RetryableError):
+        await handle_stale_update(await store.get_job(job.job_id), store)
+
+
+async def test_pull_skipped_no_new_commits_reports_up_to_date(repo, store, monkeypatch):
+    """Counterpart: a SKIPPED pull (no remote / dirty / diverged — remote WAS
+    reachable, just nothing to fast-forward) with HEAD == baseline is a genuine
+    'up to date' and must complete cleanly, NOT raise."""
+    import api.jobs.stale_update as su
+    monkeypatch.setattr(su, "_git_pull", lambda path, **_kw: PullStatus.SKIPPED)
+
+    sha = _commit(repo, {"src/auth.py": "x\n"}, "init")
+    _seed_wiki(baseline_sha=sha,
+               pages_with_sources={"auth": ["src/auth.py"]},
+               pages_with_content={"auth": "# Auth\n\nbody\n"})
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    _stub_llm(monkeypatch, [])
+
+    # Must not raise; completes as a clean no-op.
+    await handle_stale_update(await store.get_job(job.job_id), store)
 
 
 # ---------------------------------------------------------------------------

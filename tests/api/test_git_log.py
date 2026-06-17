@@ -209,6 +209,7 @@ def test_changed_files_since_raises_on_unknown_revision(repo):
 # ---------------------------------------------------------------------------
 
 from api.git_log import pull as git_pull  # noqa: E402
+from api.git_log import PullStatus  # noqa: E402
 
 
 pytestmark_unit = pytest.mark.unit
@@ -274,15 +275,16 @@ def _commit_to_origin(origin, clone_dir, files: dict[str, str], message: str) ->
     return sha
 
 
-def test_pull_no_remote_returns_false(repo):
-    """Repo has no remote configured — git pull fails; pull() returns False."""
+def test_pull_no_remote_returns_skipped(repo):
+    """No remote configured — git pull fails, but it's a local condition, not a
+    transport failure, so pull() returns SKIPPED (not FAILED)."""
     _write_and_commit(repo, {"a.txt": "x\n"}, "init")
     result = git_pull(str(repo))
-    assert result is False
+    assert result == PullStatus.SKIPPED
 
 
-def test_pull_ff_success_returns_true(tmp_path, bare_origin, cloned_repo):
-    """Clone B can fast-forward from origin after a new commit — pull() returns True."""
+def test_pull_ff_success_returns_ok(tmp_path, bare_origin, cloned_repo):
+    """Clone B can fast-forward from origin after a new commit — pull() returns OK."""
     # First commit goes to origin via clone, then we reset clone to simulate being behind.
     _commit_to_origin(bare_origin, cloned_repo, {"a.txt": "first\n"}, "first commit")
     # Now create a *second* clone to push a new commit to origin from.
@@ -318,11 +320,12 @@ def test_pull_ff_success_returns_true(tmp_path, bare_origin, cloned_repo):
     )
     # cloned_repo is behind; fast-forward pull should succeed.
     result = git_pull(str(cloned_repo))
-    assert result is True
+    assert result == PullStatus.OK
 
 
-def test_pull_dirty_tree_returns_false(tmp_path, bare_origin, cloned_repo):
-    """Uncommitted local changes prevent fast-forward pull — pull() returns False."""
+def test_pull_dirty_tree_returns_skipped(tmp_path, bare_origin, cloned_repo):
+    """Uncommitted local changes prevent fast-forward pull — local condition, so
+    pull() returns SKIPPED (not a transport FAILED)."""
     # Push one commit so origin has content.
     _commit_to_origin(bare_origin, cloned_repo, {"a.txt": "first\n"}, "first")
     # Push another commit from a second pusher.
@@ -347,11 +350,16 @@ def test_pull_dirty_tree_returns_false(tmp_path, bare_origin, cloned_repo):
     # Make the clone dirty (same file, different content).
     (cloned_repo / "a.txt").write_text("local dirty change\n", encoding="utf-8")
     result = git_pull(str(cloned_repo))
-    assert result is False
+    assert result == PullStatus.SKIPPED
 
 
-def test_pull_network_error_returns_false(tmp_path):
-    """Using a bogus remote URL makes pull fail — pull() returns False."""
+def test_pull_network_error_returns_failed_and_is_time_bounded(tmp_path):
+    """A blackhole remote (RFC 5737 TEST-NET) makes the fetch hang. pull() must
+    return FAILED *and* honour its timeout — this is the regression guard for
+    the live bug where subprocess.run(timeout=30) let a hung grandchild drag
+    the wall-clock to ~15 min. We use a short timeout and assert the call
+    returns well within it + slack (not minutes)."""
+    import time as _time
     repo_dir = tmp_path / "local"
     repo_dir.mkdir()
     subprocess.run(
@@ -379,15 +387,19 @@ def test_pull_network_error_returns_false(tmp_path):
         ["git", "remote", "add", "origin", "git://192.0.2.1/no-such-repo.git"],
         cwd=repo_dir, capture_output=True, text=True, check=True,
     )
-    result = git_pull(str(repo_dir))
-    assert result is False
+    t0 = _time.monotonic()
+    result = git_pull(str(repo_dir), timeout=8)
+    elapsed = _time.monotonic() - t0
+    assert result == PullStatus.FAILED
+    # Bounded by timeout (8s) + kill/reap slack — emphatically NOT 15 minutes.
+    assert elapsed < 25, f"pull() took {elapsed:.1f}s — timeout not enforced"
 
 
 def test_pull_never_raises(tmp_path):
-    """Calling pull() on a non-existent path must return False, not raise."""
+    """Calling pull() on a non-existent path must return FAILED, not raise."""
     nonexistent = str(tmp_path / "does_not_exist")
     result = git_pull(nonexistent)
-    assert result is False
+    assert result == PullStatus.FAILED
 
 
 # ---------------------------------------------------------------------------

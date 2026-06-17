@@ -28,6 +28,7 @@ from typing import Any
 from api import wiki_storage
 from api.git_log import (
     GitError,
+    PullStatus,
     changed_files_since,
     commits_since,
     diff_for_files,
@@ -655,9 +656,32 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         if ct:
             from api import secret_store
             token = secret_store.decrypt(ct)
-    pulled = _git_pull(repo_path, token=token, repo_type=repo_type)
-    if not pulled:
-        logger.debug(f"[{job.job_id}] git pull skipped or failed — continuing with local HEAD")
+    try:
+        head_before_pull = head_sha(repo_path)
+    except GitError:
+        head_before_pull = None
+    pull_status = _git_pull(repo_path, token=token, repo_type=repo_type)
+    try:
+        head_after_pull = head_sha(repo_path)
+    except GitError:
+        head_after_pull = None
+    moved = (
+        f"{(head_before_pull or '?')[:8]} -> {(head_after_pull or '?')[:8]}"
+        if head_before_pull != head_after_pull
+        else f"{(head_after_pull or '?')[:8]} (unchanged)"
+    )
+    # INFO-level so every run is observable: this is the line whose absence let
+    # a failing pull masquerade as "up to date" for 6 days. Token presence is
+    # logged as a bool only — never the token itself.
+    logger.info(
+        f"[{job.job_id}] git pull {pull_status.value} | repo_type={repo_type} | "
+        f"token={'yes' if token else 'no'} | HEAD {moved}"
+    )
+    if pull_status == PullStatus.FAILED:
+        logger.warning(
+            f"[{job.job_id}] git pull FAILED (network/auth/timeout) — local HEAD "
+            f"may be stale; will not report a clean up-to-date if nothing changed"
+        )
 
     storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language, expected_branch)
 
@@ -691,6 +715,20 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         raise RuntimeError(f"failed to resolve HEAD: {e}") from e
 
     if since_sha == head:
+        if pull_status == PullStatus.FAILED:
+            # The remote was never contacted, so HEAD == baseline does NOT prove
+            # "no new commits" — it may just be a stale local clone (live finding:
+            # a backend that couldn't reach the git host silently reported
+            # up-to-date for 6 days while real commits piled up on the branch).
+            # Surface as retryable so the scheduler retries and ultimately FAILs
+            # visibly instead of swallowing the whole change window.
+            msg = (
+                f"git pull failed and HEAD is still at baseline {since_sha[:8]} — "
+                f"cannot confirm the repo is up to date (likely network/auth). "
+                f"Refusing to report a false up-to-date; will retry."
+            )
+            logger.warning(f"[{job.job_id}] {msg}")
+            raise RetryableError(msg)
         logger.info(f"[{job.job_id}] up to date (HEAD == baseline {since_sha[:8]})")
         await store.update_progress(job.job_id, JobProgress(
             steps_total=1, steps_done=1,
