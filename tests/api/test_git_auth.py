@@ -122,6 +122,24 @@ def stub_subprocess(monkeypatch):
     # Patch both modules — they each `import subprocess` and call .run.
     monkeypatch.setattr(wiki_fetch.subprocess, "run", fake_run)
     monkeypatch.setattr(git_log.subprocess, "run", fake_run)
+
+    # git_log.pull uses subprocess.Popen (bounded-timeout, process-group kill).
+    class _FakePopen:
+        def __init__(self):
+            self.pid = 4242
+            self.returncode = 0
+
+        def communicate(self, timeout=None):
+            return ("", "")
+
+    def fake_popen(argv, *args, **kwargs):
+        calls.append({
+            "argv": list(argv), "env": kwargs.get("env"),
+            "cwd": kwargs.get("cwd"), "check": kwargs.get("check"),
+        })
+        return _FakePopen()
+
+    monkeypatch.setattr(git_log.subprocess, "Popen", fake_popen)
     return calls
 
 
@@ -238,8 +256,8 @@ def test_pull_with_token_injects_credential_helper_and_env(
     repo_dir.mkdir()
 
     ok = git_log.pull(str(repo_dir), token=secret, repo_type="gitlab")
-    # Stub returns returncode == 0 → pull() returns True.
-    assert ok is True
+    # Stub returncode == 0 → pull() returns PullStatus.OK.
+    assert ok == git_log.PullStatus.OK
 
     assert len(stub_subprocess) == 1, (
         f"expected exactly one subprocess.run call, got {stub_subprocess!r}"
@@ -276,7 +294,7 @@ def test_pull_without_token_uses_plain_git(tmp_path, stub_subprocess):
     repo_dir.mkdir()
 
     ok = git_log.pull(str(repo_dir))   # no token, default repo_type
-    assert ok is True
+    assert ok == git_log.PullStatus.OK
 
     assert len(stub_subprocess) == 1
     call = stub_subprocess[0]
@@ -291,7 +309,7 @@ def test_pull_with_empty_token_string_skips_auth(tmp_path, stub_subprocess):
     repo_dir.mkdir()
 
     ok = git_log.pull(str(repo_dir), token="", repo_type="github")
-    assert ok is True
+    assert ok == git_log.PullStatus.OK
 
     assert len(stub_subprocess) == 1
     call = stub_subprocess[0]
