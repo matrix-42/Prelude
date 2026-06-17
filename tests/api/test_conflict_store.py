@@ -427,18 +427,22 @@ async def test_new_report_writes_received_event(store, db_path):
     assert payload["page_id"] == PAGE
 
 
-async def test_dedup_writes_deduped_event(store, db_path):
+async def test_dedup_does_not_write_event(store, db_path):
+    """A repeated report bumps the single row's seen_count but writes NO new
+    event — otherwise reposting the same fingerprint would grow
+    wiki_conflict_events unboundedly (review finding). Only the initial
+    'received' event exists; the count lives on the row."""
     a, _ = await store.report_conflict(
         repo_key=REPO, page_id=PAGE, wiki_claim="claim", source_ref="ref",
     )
-    await store.report_conflict(
-        repo_key=REPO, page_id=PAGE, wiki_claim="claim", source_ref="ref",
-    )
+    for _ in range(3):
+        a2, was_new = await store.report_conflict(
+            repo_key=REPO, page_id=PAGE, wiki_claim="claim", source_ref="ref",
+        )
+        assert was_new is False
     evs = _events(db_path, a.id)
-    kinds = [e["kind"] for e in evs]
-    assert kinds == ["received", "deduped"]
-    deduped_payload = json.loads(evs[1]["payload"])
-    assert deduped_payload["seen_count"] == 2
+    assert [e["kind"] for e in evs] == ["received"]  # no 'deduped' events
+    assert a2.seen_count == 4  # 1 new + 3 repeats, tracked on the row
 
 
 # ===========================================================================

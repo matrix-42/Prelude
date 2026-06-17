@@ -102,7 +102,7 @@ def _age_processing_started(db_path, conflict_id, *, seconds_ago: int):
         conn.close()
 
 
-async def _make_pending(store, *, repo=REPO, page="page/one", claim="claim",
+async def _make_pending(store, *, repo=REPO, page="page-one", claim="claim",
                         ref="ref"):
     c, _ = await store.report_conflict(
         repo_key=repo, page_id=page, wiki_claim=claim, source_ref=ref,
@@ -239,9 +239,9 @@ async def test_recover_leaves_fresh_lease_untouched(store, db_path):
 
 
 async def test_recover_counts_only_processing_rows(store, db_path):
-    fresh = await _make_pending(store, page="page/fresh", claim="cf", ref="rf")
-    stale = await _make_pending(store, page="page/stale", claim="cs", ref="rs")
-    pend = await _make_pending(store, page="page/pend", claim="cp", ref="rp")
+    fresh = await _make_pending(store, page="page-fresh", claim="cf", ref="rf")
+    stale = await _make_pending(store, page="page-stale", claim="cs", ref="rs")
+    pend = await _make_pending(store, page="page-pend", claim="cp", ref="rp")
 
     await store.claim_conflict(fresh.id, job_id="j-fresh")
     await store.claim_conflict(stale.id, job_id="j-stale")
@@ -310,8 +310,8 @@ async def _make_reconcile_job(store):
 # Sanity: confirm the write/read round-trip the handler depends on.
 async def test_page_roundtrip_via_resolve_and_read():
     sd = _storage_dir()
-    _write_page(sd, "page/rt", "# Hello\n\nbody\n")
-    assert _read_page("page/rt") == "# Hello\n\nbody\n"
+    _write_page(sd, "page-rt", "# Hello\n\nbody\n")
+    assert _read_page("page-rt") == "# Hello\n\nbody\n"
 
 
 ORIGINAL_MD = (
@@ -331,10 +331,10 @@ async def test_fix_edits_applies_and_resolves_fixed(store, db_path, monkeypatch,
     import api.jobs.conflict_reconcile as cr
 
     sd = _storage_dir()
-    _write_page(sd, "page/one", ORIGINAL_MD)
+    _write_page(sd, "page-one", ORIGINAL_MD)
     _patch_ctx(monkeypatch, _ctx(sd))
 
-    c = await _make_pending(store, page="page/one")
+    c = await _make_pending(store, page="page-one")
     llm_stub.set_response(json.dumps({
         "verdict": "fix", "reason": "body wrong", "mode": "edits",
         "edits": [{"op": "replace_section_body",
@@ -344,7 +344,7 @@ async def test_fix_edits_applies_and_resolves_fixed(store, db_path, monkeypatch,
     job = await _make_reconcile_job(store)
     await cr.handle_conflict_reconcile(job, store)
 
-    assert "CORRECTED" in _read_page("page/one")
+    assert "CORRECTED" in _read_page("page-one")
     updated = await store.get_conflict(c.id)
     assert updated.status == ConflictStatus.RESOLVED_FIXED
     res = json.loads(updated.resolution)
@@ -361,10 +361,10 @@ async def test_no_discrepancy_dismissed_already_correct_page_unchanged(
     import api.jobs.conflict_reconcile as cr
 
     sd = _storage_dir()
-    _write_page(sd, "page/one", ORIGINAL_MD)
+    _write_page(sd, "page-one", ORIGINAL_MD)
     _patch_ctx(monkeypatch, _ctx(sd))
 
-    c = await _make_pending(store, page="page/one")
+    c = await _make_pending(store, page="page-one")
     llm_stub.set_response(json.dumps({
         "verdict": "no_discrepancy", "reason": "page agrees with source",
     }))
@@ -372,7 +372,7 @@ async def test_no_discrepancy_dismissed_already_correct_page_unchanged(
     job = await _make_reconcile_job(store)
     await cr.handle_conflict_reconcile(job, store)
 
-    assert _read_page("page/one") == ORIGINAL_MD
+    assert _read_page("page-one") == ORIGINAL_MD
     assert (await store.get_conflict(c.id)).status \
         == ConflictStatus.DISMISSED_ALREADY_CORRECT
 
@@ -384,10 +384,10 @@ async def test_source_unavailable_dismissed_false_alarm(
     import api.jobs.conflict_reconcile as cr
 
     sd = _storage_dir()
-    _write_page(sd, "page/one", ORIGINAL_MD)
+    _write_page(sd, "page-one", ORIGINAL_MD)
     _patch_ctx(monkeypatch, _ctx(sd))
 
-    c = await _make_pending(store, page="page/one")
+    c = await _make_pending(store, page="page-one")
     llm_stub.set_response(json.dumps({
         "verdict": "source_unavailable", "reason": "cannot read source",
     }))
@@ -395,7 +395,7 @@ async def test_source_unavailable_dismissed_false_alarm(
     job = await _make_reconcile_job(store)
     await cr.handle_conflict_reconcile(job, store)
 
-    assert _read_page("page/one") == ORIGINAL_MD
+    assert _read_page("page-one") == ORIGINAL_MD
     assert (await store.get_conflict(c.id)).status \
         == ConflictStatus.DISMISSED_FALSE_ALARM
 
@@ -405,10 +405,10 @@ async def test_verdict_page_missing_dismissed_invalid(
     import api.jobs.conflict_reconcile as cr
 
     sd = _storage_dir()
-    _write_page(sd, "page/one", ORIGINAL_MD)
+    _write_page(sd, "page-one", ORIGINAL_MD)
     _patch_ctx(monkeypatch, _ctx(sd))
 
-    c = await _make_pending(store, page="page/one")
+    c = await _make_pending(store, page="page-one")
     llm_stub.set_response(json.dumps({
         "verdict": "page_missing", "reason": "page content empty",
     }))
@@ -427,10 +427,10 @@ async def test_fix_edits_empty_list_treated_as_already_correct(
     import api.jobs.conflict_reconcile as cr
 
     sd = _storage_dir()
-    _write_page(sd, "page/one", ORIGINAL_MD)
+    _write_page(sd, "page-one", ORIGINAL_MD)
     _patch_ctx(monkeypatch, _ctx(sd))
 
-    c = await _make_pending(store, page="page/one")
+    c = await _make_pending(store, page="page-one")
     llm_stub.set_response(json.dumps({
         "verdict": "fix", "reason": "nothing to do", "mode": "edits",
         "edits": [],
@@ -439,7 +439,7 @@ async def test_fix_edits_empty_list_treated_as_already_correct(
     job = await _make_reconcile_job(store)
     await cr.handle_conflict_reconcile(job, store)
 
-    assert _read_page("page/one") == ORIGINAL_MD
+    assert _read_page("page-one") == ORIGINAL_MD
     assert (await store.get_conflict(c.id)).status \
         == ConflictStatus.DISMISSED_ALREADY_CORRECT
 
@@ -451,10 +451,10 @@ async def test_full_rewrite_shrink_rejected_page_unchanged(
     import api.jobs.conflict_reconcile as cr
 
     sd = _storage_dir()
-    _write_page(sd, "page/one", ORIGINAL_MD)
+    _write_page(sd, "page-one", ORIGINAL_MD)
     _patch_ctx(monkeypatch, _ctx(sd))
 
-    c = await _make_pending(store, page="page/one")
+    c = await _make_pending(store, page="page-one")
     # Far shorter than the original (>50% shrink) -> guard rejects it.
     llm_stub.set_response(json.dumps({
         "verdict": "fix", "reason": "rewrite", "mode": "full_rewrite",
@@ -464,7 +464,7 @@ async def test_full_rewrite_shrink_rejected_page_unchanged(
     job = await _make_reconcile_job(store)
     await cr.handle_conflict_reconcile(job, store)
 
-    assert _read_page("page/one") == ORIGINAL_MD  # unchanged
+    assert _read_page("page-one") == ORIGINAL_MD  # unchanged
     assert (await store.get_conflict(c.id)).status \
         == ConflictStatus.DISMISSED_ALREADY_CORRECT
 
@@ -474,10 +474,10 @@ async def test_full_rewrite_similar_length_replaces_page(
     import api.jobs.conflict_reconcile as cr
 
     sd = _storage_dir()
-    _write_page(sd, "page/one", ORIGINAL_MD)
+    _write_page(sd, "page-one", ORIGINAL_MD)
     _patch_ctx(monkeypatch, _ctx(sd))
 
-    c = await _make_pending(store, page="page/one")
+    c = await _make_pending(store, page="page-one")
     # Similar length (well above the 50% shrink floor) and distinct content.
     new_content = (
         "# Overview\n\n"
@@ -495,7 +495,7 @@ async def test_full_rewrite_similar_length_replaces_page(
     job = await _make_reconcile_job(store)
     await cr.handle_conflict_reconcile(job, store)
 
-    assert _read_page("page/one") == new_content
+    assert _read_page("page-one") == new_content
     assert (await store.get_conflict(c.id)).status \
         == ConflictStatus.RESOLVED_FIXED
 
@@ -511,7 +511,7 @@ async def test_missing_page_dismissed_invalid_without_llm(
     os.makedirs(sd, exist_ok=True)
     _patch_ctx(monkeypatch, _ctx(sd))
 
-    c = await _make_pending(store, page="page/ghost")
+    c = await _make_pending(store, page="page-ghost")
     # Arm a response; it must NOT be consumed (deterministic dismissal).
     llm_stub.set_response(json.dumps({"verdict": "no_discrepancy",
                                       "reason": "unused"}))
@@ -534,10 +534,10 @@ async def test_rate_limit_reraises_and_releases_lease(
     import api.jobs.conflict_reconcile as cr
 
     sd = _storage_dir()
-    _write_page(sd, "page/one", ORIGINAL_MD)
+    _write_page(sd, "page-one", ORIGINAL_MD)
     _patch_ctx(monkeypatch, _ctx(sd))
 
-    c = await _make_pending(store, page="page/one")
+    c = await _make_pending(store, page="page-one")
     llm_stub.raise_on_call(RateLimitError(provider=PROVIDER))
 
     job = await _make_reconcile_job(store)
@@ -558,12 +558,12 @@ async def test_per_conflict_error_does_not_fail_job(
     import api.jobs.conflict_reconcile as cr
 
     sd = _storage_dir()
-    _write_page(sd, "page/boom", ORIGINAL_MD)
-    _write_page(sd, "page/ok", ORIGINAL_MD)
+    _write_page(sd, "page-boom", ORIGINAL_MD)
+    _write_page(sd, "page-ok", ORIGINAL_MD)
     _patch_ctx(monkeypatch, _ctx(sd))
 
-    boom = await _make_pending(store, page="page/boom", claim="b", ref="rb")
-    ok = await _make_pending(store, page="page/ok", claim="o", ref="ro")
+    boom = await _make_pending(store, page="page-boom", claim="b", ref="rb")
+    ok = await _make_pending(store, page="page-ok", claim="o", ref="ro")
 
     # First LLM call explodes (generic), second returns a valid verdict.
     calls = {"n": 0}
@@ -604,13 +604,13 @@ async def test_per_run_cap_limits_llm_checks(store, monkeypatch, llm_stub):
     monkeypatch.setattr(cr, "_MAX_PER_RUN", 1)
 
     sd = _storage_dir()
-    for p in ("page/a", "page/b", "page/c"):
+    for p in ("page-a", "page-b", "page-c"):
         _write_page(sd, p, ORIGINAL_MD)
     _patch_ctx(monkeypatch, _ctx(sd))
 
-    a = await _make_pending(store, page="page/a", claim="ca", ref="ra")
-    b = await _make_pending(store, page="page/b", claim="cb", ref="rb")
-    cc = await _make_pending(store, page="page/c", claim="cc", ref="rc")
+    a = await _make_pending(store, page="page-a", claim="ca", ref="ra")
+    b = await _make_pending(store, page="page-b", claim="cb", ref="rb")
+    cc = await _make_pending(store, page="page-c", claim="cc", ref="rc")
 
     llm_stub.set_response(json.dumps({"verdict": "no_discrepancy",
                                       "reason": "fine"}))
@@ -665,11 +665,11 @@ async def test_baseline_source_makes_it_into_prompt(
         check=True, capture_output=True, text=True).stdout.strip()
 
     sd = _storage_dir()
-    _write_page(sd, "page/widget", ORIGINAL_MD)
+    _write_page(sd, "page-widget", ORIGINAL_MD)
     _patch_ctx(monkeypatch, _ctx(sd, repo_path=str(repo_dir),
                                  baseline=baseline))
 
-    c = await _make_pending(store, page="page/widget", claim="claims 7",
+    c = await _make_pending(store, page="page-widget", claim="claims 7",
                             ref="Widget.java:2")
 
     # Capture the exact prompt the stub received.

@@ -26,7 +26,7 @@ import os
 import tempfile
 
 from api import wiki_storage
-from api.conflict_model import ConflictStatus
+from api.conflict_model import ConflictStatus, is_safe_page_id
 from api.job_model import (
     JobProgress, JobType, RateLimitError, RetryableError, parse_repo_key,
 )
@@ -68,6 +68,14 @@ async def handle_conflict_reconcile(job, store) -> None:
     survivors = []  # (conflict, ctx, current_md)
     resolved = 0
     for c in pending:
+        if not is_safe_page_id(c.page_id):
+            await store.resolve_conflict(
+                c.id, status=ConflictStatus.DISMISSED_INVALID, job_id=job.job_id,
+                resolution={"action": "dismissed_invalid",
+                            "reason": "unsafe page_id",
+                            "phase": "deterministic"})
+            resolved += 1
+            continue
         ctx = ctx_for(c.repo_key)
         if ctx is None:
             await store.resolve_conflict(
@@ -99,6 +107,18 @@ async def handle_conflict_reconcile(job, store) -> None:
         if not await store.claim_conflict(c.id, job_id=job.job_id):
             continue  # claimed/processed elsewhere
         llm_done += 1
+        # Re-read AFTER claiming: an earlier conflict in THIS run may have just
+        # edited this same page, so the pass-1 snapshot can be stale — using it
+        # would let a later fix silently clobber an earlier one. Processing is
+        # sequential within the job, so the re-read sees the prior write.
+        current = _read_current_page(ctx, c.page_id)
+        if current is None:
+            await store.resolve_conflict(
+                c.id, status=ConflictStatus.DISMISSED_INVALID, job_id=job.job_id,
+                resolution={"action": "dismissed_invalid",
+                            "reason": "page disappeared before processing"})
+            resolved += 1
+            continue
         try:
             status, resolution, new_md = await _verify_and_fix(job, c, ctx, current)
             page_hash = _sha16(current)

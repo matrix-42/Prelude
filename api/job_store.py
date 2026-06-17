@@ -1155,17 +1155,14 @@ class JobStore:
                     (repo_key, page_id, fp),
                 ).fetchone()
                 if row is not None:
-                    # Dedup: bump counters only; never reopen a terminal status.
+                    # Dedup: bump counters on the single row only; never reopen
+                    # a terminal status. Deliberately NO event row here — a
+                    # repeated report must not grow wiki_conflict_events
+                    # unboundedly (the row's seen_count/last_seen_at records it).
                     conn.execute(
                         "UPDATE wiki_conflicts SET seen_count=seen_count+1, "
                         "last_seen_at=?, updated_at=? WHERE id=?",
                         (now, now, row["id"]),
-                    )
-                    conn.execute(
-                        "INSERT INTO wiki_conflict_events "
-                        "(conflict_id, ts, kind, payload) VALUES (?,?,?,?)",
-                        (row["id"], now, "deduped",
-                         json.dumps({"seen_count": row["seen_count"] + 1})),
                     )
                     cid, was_new = row["id"], False
                 else:

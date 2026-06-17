@@ -1821,6 +1821,7 @@ async def wiki_lookup_search(
 
 from api.conflict_model import ConflictCapExceeded as _ConflictCapExceeded
 from api.conflict_model import MAX_FIELD_LEN as _CONFLICT_MAX_FIELD_LEN
+from api.conflict_model import is_safe_page_id as _is_safe_page_id
 
 
 class _ConflictReport(BaseModel):
@@ -1875,6 +1876,11 @@ async def report_wiki_conflict(body: _ConflictReport, request: Request):
     """
     import hashlib
     _conflict_intake_gate(request)
+
+    # page_id is reporter-controlled and later resolved to a file path; reject
+    # anything that could escape the pages directory (path-traversal guard).
+    if not _is_safe_page_id(body.page_id):
+        raise HTTPException(status_code=400, detail="Invalid page_id.")
 
     # 1. Resolve the canonical 5-part key (repo+branch is authoritative).
     if body.repo and body.branch:

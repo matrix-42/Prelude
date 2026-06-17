@@ -102,6 +102,22 @@ def _normalize(text: Optional[str]) -> str:
     return _WS_RE.sub(" ", (text or "").strip().lower())
 
 
+_PAGE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def is_safe_page_id(page_id) -> bool:
+    """A page id must be a flat, path-safe token. Generated page ids follow
+    `<module>__<stem>` / `__repo__<stem>` using only ``[A-Za-z0-9_-]``. Reject
+    anything containing a path separator, ``..``, NUL, or other characters, so
+    a reporter-supplied id can never escape the pages directory when resolved
+    to a file path (the path-traversal vector flagged in review)."""
+    return bool(
+        page_id and isinstance(page_id, str) and len(page_id) <= 512
+        and "/" not in page_id and "\\" not in page_id and ".." not in page_id
+        and "\x00" not in page_id and _PAGE_ID_RE.match(page_id)
+    )
+
+
 def conflict_fingerprint(
     page_id: str, wiki_claim: str, source_ref: Optional[str],
 ) -> str:
