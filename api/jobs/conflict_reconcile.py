@@ -1,0 +1,276 @@
+"""CONFLICT_RECONCILE handler — the global singleton job that reconciles
+reported wiki<->source conflicts (see docs/CONFLICT_FEEDBACK_DESIGN.md).
+
+Repo-less job: it scans EVERY pending conflict across all wikis in one pass;
+each conflict carries its own repo_key, from which the wiki's context is
+derived on demand. Fired by the sentinel-keyed global schedule that the Auto
+Correction toggle controls. Serialized with GENERATE_WIKI / STALE_UPDATE via
+the per-provider LLM lock (it is in LLM_JOB_TYPES), so it cannot edit a page
+concurrently with a stale-update.
+
+Two passes:
+  1. DETERMINISTIC (no LLM): dismiss conflicts whose wiki/page no longer
+     exists (`dismissed_invalid`). Cheap; runs for the whole queue first so a
+     later rate-limit can't block deterministic cleanup.
+  2. SOURCE + LLM verify/fix (capped per run): for each survivor, lease it,
+     read the page + the cited source AT THE WIKI'S BASELINE COMMIT, and ask
+     the LLM whether the page genuinely misdescribes that source. Only a
+     confirmed generation-error is edited (via apply_edits + shrink-guard +
+     atomic write). The report is UNTRUSTED — the source decides.
+"""
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import tempfile
+
+from api import wiki_storage
+from api.conflict_model import ConflictStatus
+from api.job_model import (
+    JobProgress, JobType, RateLimitError, RetryableError, parse_repo_key,
+)
+from api.jobs import register
+from api.wiki_markdown import EditError, apply_edits
+# Reuse the existing JSON parse, shrink guard, and baseline resolver.
+from api.jobs.stale_update import (
+    _baseline_commit, _parse_llm_json, _shrink_guard,
+)
+
+logger = logging.getLogger(__name__)
+
+_MAX_PER_RUN = int(os.environ.get("PRELUDE_CONFLICT_MAX_PER_RUN", "25"))
+
+
+async def handle_conflict_reconcile(job, store) -> None:
+    # Reclaim leases from a crashed/timed-out prior run, then seed resume.
+    await store.recover_stale_leases()
+    await store.update_resume_context(
+        job.job_id, {"phase": "starting", "processed": []})
+
+    pending = await store.list_conflicts(
+        status=ConflictStatus.PENDING.value, limit=2000)
+    total = len(pending)
+    logger.info(f"[{job.job_id}] conflict reconcile: {total} pending")
+    await store.update_progress(job.job_id, JobProgress(
+        steps_total=1, steps_done=0,
+        current_step=f"reconciling {total} conflict(s)",
+        pages_total=total, pages_completed=0, pages_done=[]))
+
+    ctx_cache: dict = {}
+
+    def ctx_for(repo_key):
+        if repo_key not in ctx_cache:
+            ctx_cache[repo_key] = _wiki_context(repo_key)
+        return ctx_cache[repo_key]
+
+    # ----- Pass 1: deterministic (no LLM) -----
+    survivors = []  # (conflict, ctx, current_md)
+    resolved = 0
+    for c in pending:
+        ctx = ctx_for(c.repo_key)
+        if ctx is None:
+            await store.resolve_conflict(
+                c.id, status=ConflictStatus.DISMISSED_INVALID, job_id=job.job_id,
+                resolution={"action": "dismissed_invalid",
+                            "reason": "wiki not found / unparseable repo_key",
+                            "phase": "deterministic"})
+            resolved += 1
+            continue
+        current = _read_current_page(ctx, c.page_id)
+        if current is None:
+            await store.resolve_conflict(
+                c.id, status=ConflictStatus.DISMISSED_INVALID, job_id=job.job_id,
+                resolution={"action": "dismissed_invalid",
+                            "reason": "page no longer exists",
+                            "phase": "deterministic"})
+            resolved += 1
+            continue
+        survivors.append((c, ctx, current))
+
+    # ----- Pass 2: source + LLM verify/fix (capped) -----
+    llm_done = 0
+    for c, ctx, current in survivors:
+        if llm_done >= _MAX_PER_RUN:
+            logger.info(
+                f"[{job.job_id}] per-run cap {_MAX_PER_RUN} reached; "
+                f"{len(survivors) - llm_done} conflict(s) left pending")
+            break
+        if not await store.claim_conflict(c.id, job_id=job.job_id):
+            continue  # claimed/processed elsewhere
+        llm_done += 1
+        try:
+            status, resolution, new_md = await _verify_and_fix(job, c, ctx, current)
+            page_hash = _sha16(current)
+            if new_md is not None and new_md != current:
+                guarded = _shrink_guard(job.job_id, c.page_id, current, new_md)
+                if guarded != current:
+                    _atomic_write(_page_path(ctx, c.page_id), guarded)
+                else:
+                    status = ConflictStatus.DISMISSED_ALREADY_CORRECT
+                    resolution = {"action": "dismissed_already_correct",
+                                  "reason": "proposed edit rejected by shrink guard"}
+            await store.resolve_conflict(
+                c.id, status=status, resolution=resolution,
+                last_checked_page_hash=page_hash, job_id=job.job_id)
+            resolved += 1
+        except (RateLimitError, RetryableError):
+            await store.release_conflict_lease(c.id)  # back to pending
+            raise  # job-level: executor pauses/retries the whole run
+        except Exception as e:  # per-conflict containment
+            logger.warning(
+                f"[{job.job_id}] conflict {c.id} verify/fix failed; leaving "
+                f"pending: {e}")
+            await store.release_conflict_lease(c.id)
+        await store.update_progress(job.job_id, JobProgress(
+            steps_total=1, steps_done=0,
+            current_step=f"verified {llm_done} (resolved {resolved})",
+            pages_total=total, pages_completed=resolved, pages_done=[]))
+
+    logger.info(
+        f"[{job.job_id}] conflict reconcile done: {total} examined, "
+        f"{resolved} resolved, {llm_done} LLM-checked")
+    await store.update_progress(job.job_id, JobProgress(
+        steps_total=1, steps_done=1,
+        current_step=f"done — {resolved} resolved of {total}",
+        pages_total=total, pages_completed=total, pages_done=[]))
+
+
+async def _verify_and_fix(job, c, ctx, current_md):
+    """Ask the LLM whether the page misdescribes the BASELINE source, and fix
+    only if so. Returns (status, resolution_dict, new_md_or_None). Raises on
+    rate-limit/retryable (handled job-level) or on unrecoverable LLM output."""
+    from api.wiki_llm import call_llm
+    from api import wiki_prompts
+    from api.git_log import citation_path, read_file_at_commit
+
+    rt, ow, rp, lg, branch, storage_dir, repo_path, baseline = ctx
+    cpath = citation_path(c.source_ref)
+    baseline_source = None
+    if repo_path and baseline and cpath:
+        baseline_source = read_file_at_commit(repo_path, baseline, cpath)
+
+    tmpl = wiki_prompts.load("conflict_reconcile")
+    prompt = tmpl.format(
+        page_id=c.page_id,
+        page_path=_page_path(ctx, c.page_id),
+        page_md=current_md,
+        baseline_short=(baseline[:8] if baseline else "?"),
+        wiki_claim=c.wiki_claim or "(none)",
+        source_truth=c.source_truth or "(none)",
+        source_ref=c.source_ref or "(none)",
+        note=c.note or "(none)",
+        citation_path=cpath or "(none)",
+        baseline_source=(baseline_source if baseline_source is not None
+                         else "(source unavailable at baseline)"),
+    )
+    raw = await call_llm(
+        provider=job.provider, model=job.params_dict().get("model"),
+        prompt=prompt, cwd=(repo_path or None), effort="medium")
+    parsed = _parse_llm_json(raw)
+    verdict = (parsed.get("verdict") or "").strip()
+    reason = (parsed.get("reason") or "")[:1000]
+
+    if verdict == "no_discrepancy":
+        return (ConflictStatus.DISMISSED_ALREADY_CORRECT,
+                {"verdict": verdict, "reason": reason}, None)
+    if verdict == "source_unavailable":
+        return (ConflictStatus.DISMISSED_FALSE_ALARM,
+                {"verdict": verdict, "reason": reason}, None)
+    if verdict == "page_missing":
+        return (ConflictStatus.DISMISSED_INVALID,
+                {"verdict": verdict, "reason": reason}, None)
+    if verdict == "fix":
+        mode = parsed.get("mode")
+        if mode == "full_rewrite":
+            content = parsed.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise RuntimeError("fix/full_rewrite missing `content`")
+            new_md = content
+        elif mode == "edits":
+            edits = parsed.get("edits") or []
+            if not isinstance(edits, list):
+                raise RuntimeError(f"edits is not a list: {edits!r}")
+            if not edits:
+                return (ConflictStatus.DISMISSED_ALREADY_CORRECT,
+                        {"verdict": "no_discrepancy",
+                         "reason": reason or "no edits emitted"}, None)
+            new_md = apply_edits(current_md, edits)  # may raise EditError
+        else:
+            raise RuntimeError(f"fix with unknown mode: {mode!r}")
+        return (ConflictStatus.RESOLVED_FIXED,
+                {"verdict": verdict, "reason": reason, "mode": mode}, new_md)
+    raise RuntimeError(f"unknown verdict: {verdict!r}")
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _wiki_context(repo_key):
+    """Return (repo_type, owner, repo, language, branch, storage_dir,
+    repo_path, baseline) for a conflict's wiki, or None if the wiki is gone /
+    the key is unparseable."""
+    try:
+        rt, ow, rp, lg = parse_repo_key(repo_key)
+    except Exception:
+        return None
+    try:
+        branch = wiki_storage.branch_for_key(repo_key)
+    except Exception:
+        branch = None
+    storage_dir = wiki_storage.get_storage_dir(ow, rp, rt, lg, branch)
+    if not os.path.isdir(storage_dir):
+        return None
+    try:
+        baseline = _baseline_commit(rt, ow, rp, lg, branch)
+    except Exception:
+        baseline = None
+    repo_path = None
+    try:
+        import yaml
+        gen_path = os.path.join(storage_dir, "generation.yaml")
+        if os.path.exists(gen_path):
+            with open(gen_path, encoding="utf-8") as f:
+                gen = yaml.safe_load(f) or {}
+            repo_path = (gen.get("init") or {}).get("repo_path")
+    except Exception:
+        repo_path = None
+    return (rt, ow, rp, lg, branch, storage_dir, repo_path, baseline)
+
+
+def _read_current_page(ctx, page_id):
+    rt, ow, rp, lg, branch, *_ = ctx
+    try:
+        return wiki_storage.read_page(ow, rp, rt, lg, page_id, branch)
+    except Exception:
+        return None
+
+
+def _page_path(ctx, page_id) -> str:
+    storage_dir = ctx[5]
+    return str(wiki_storage._resolve_multi_page_path(storage_dir, page_id))
+
+
+def _sha16(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _atomic_write(path: str, content: str) -> None:
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+
+
+# Side-effect: register on import.
+register(JobType.CONFLICT_RECONCILE, handle_conflict_reconcile)

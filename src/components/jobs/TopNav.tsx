@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import { SettingsMenu } from '@/components/SettingsMenu';
 
 
 /**
@@ -49,6 +50,9 @@ export function TopNav() {
             </Link>
           );
         })}
+        <div className="ml-auto">
+          <SettingsMenu />
+        </div>
       </div>
     </nav>
   );

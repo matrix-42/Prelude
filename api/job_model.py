@@ -48,7 +48,10 @@ def now_aware() -> datetime:
 class JobType(str, Enum):
     GENERATE_WIKI = "GENERATE_WIKI"
     STALE_UPDATE  = "STALE_UPDATE"
-    # Future: FAQ_UPDATE, CORRECTIONS
+    # Global singleton job that reconciles reported wiki<->source conflicts
+    # (see docs/CONFLICT_FEEDBACK_DESIGN.md). Keyed by a sentinel repo_key.
+    CONFLICT_RECONCILE = "CONFLICT_RECONCILE"
+    # Future: FAQ_UPDATE
 
 
 class JobStatus(str, Enum):

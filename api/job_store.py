@@ -35,6 +35,16 @@ from api.job_model import (
     now_aware,
     params_hash,
 )
+from api.conflict_model import (
+    MAX_PENDING_GLOBAL,
+    MAX_PENDING_PER_PAGE,
+    MAX_PENDING_PER_REPO,
+    OPEN_CONFLICT_STATUSES,
+    ConflictCapExceeded,
+    ConflictStatus,
+    WikiConflict,
+    conflict_fingerprint,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -124,6 +134,50 @@ CREATE TABLE IF NOT EXISTS repo_secrets (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (repo_key, name)
 );
+
+-- Wiki<->source conflict feedback (see docs/CONFLICT_FEEDBACK_DESIGN.md).
+-- Untrusted reports from skill consumers; a reconcile job re-verifies each
+-- against the wiki's baseline source and self-heals. status terminal values
+-- are the "processed" marker; processing_* are the reconcile lease.
+CREATE TABLE IF NOT EXISTS wiki_conflicts (
+    id                     INTEGER PRIMARY KEY,
+    repo_key               TEXT NOT NULL,
+    page_id                TEXT NOT NULL,
+    fingerprint            TEXT NOT NULL,
+    status                 TEXT NOT NULL DEFAULT 'pending',
+    wiki_claim             TEXT NOT NULL,
+    source_truth           TEXT,
+    source_ref             TEXT,
+    note                   TEXT,
+    page_hash_at_report    TEXT,
+    last_checked_page_hash TEXT,
+    seen_count             INTEGER NOT NULL DEFAULT 1,
+    created_at             TEXT NOT NULL,
+    updated_at             TEXT NOT NULL,
+    first_seen_at          TEXT NOT NULL,
+    last_seen_at           TEXT NOT NULL,
+    last_processed_at      TEXT,
+    processing_job_id      TEXT,
+    processing_started_at  TEXT,
+    resolution             TEXT,
+    UNIQUE (repo_key, page_id, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_wiki_conflicts_queue
+    ON wiki_conflicts (repo_key, status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_wiki_conflicts_status
+    ON wiki_conflicts (status, updated_at);
+
+-- Intake/dedup/status history. Independent of jobs: a conflict's history
+-- exists before any reconcile job runs.
+CREATE TABLE IF NOT EXISTS wiki_conflict_events (
+    id          INTEGER PRIMARY KEY,
+    conflict_id INTEGER NOT NULL REFERENCES wiki_conflicts(id),
+    ts          TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    payload     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wiki_conflict_events_cid
+    ON wiki_conflict_events (conflict_id, id);
 """
 
 
@@ -149,6 +203,13 @@ def _env_int(name: str, default: int) -> int:
 
 POISON_PILL_CAP = _env_int("PRELUDE_POISON_PILL_CAP", 10)
 RETRY_MAX       = _env_int("PRELUDE_RETRY_MAX", 3)
+
+# Global singleton CONFLICT_RECONCILE schedule identity (see
+# docs/CONFLICT_FEEDBACK_DESIGN.md). The sentinel repo_key cannot collide with a
+# real 5-part key, so UNIQUE(job_type, repo_key) yields exactly one schedule and
+# the (job_type, repo_key) idempotency check yields at most one job at a time.
+SENTINEL_CONFLICT_REPO_KEY = "__global__"
+DEFAULT_CONFLICT_CRON = os.environ.get("PRELUDE_CONFLICT_CRON", "30 3 * * *")
 
 
 # ---------------------------------------------------------------------------
@@ -193,6 +254,34 @@ def _row_to_schedule(row: sqlite3.Row) -> JobSchedule:
 def _row_to_event(row: sqlite3.Row) -> JobEvent:
     return JobEvent(id=row["id"], job_id=row["job_id"],
                     ts=row["ts"], kind=row["kind"], payload=row["payload"])
+
+
+_OPEN_VALUES: tuple[str, ...] = tuple(s.value for s in OPEN_CONFLICT_STATUSES)
+
+
+def _row_to_conflict(row: sqlite3.Row) -> WikiConflict:
+    return WikiConflict(
+        id=row["id"],
+        repo_key=row["repo_key"],
+        page_id=row["page_id"],
+        fingerprint=row["fingerprint"],
+        status=ConflictStatus(row["status"]),
+        wiki_claim=row["wiki_claim"],
+        source_truth=row["source_truth"],
+        source_ref=row["source_ref"],
+        note=row["note"],
+        page_hash_at_report=row["page_hash_at_report"],
+        last_checked_page_hash=row["last_checked_page_hash"],
+        seen_count=row["seen_count"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        first_seen_at=row["first_seen_at"],
+        last_seen_at=row["last_seen_at"],
+        last_processed_at=row["last_processed_at"],
+        processing_job_id=row["processing_job_id"],
+        processing_started_at=row["processing_started_at"],
+        resolution=row["resolution"],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1030,6 +1119,279 @@ class JobStore:
             ).fetchone()
         return row is not None
 
+    # ------------------------------------------------------------------
+    # Wiki<->source conflicts (see docs/CONFLICT_FEEDBACK_DESIGN.md)
+    # ------------------------------------------------------------------
+
+    async def report_conflict(
+        self, *, repo_key: str, page_id: str, wiki_claim: str,
+        source_truth: Optional[str] = None, source_ref: Optional[str] = None,
+        note: Optional[str] = None, page_hash: Optional[str] = None,
+    ) -> tuple[WikiConflict, bool]:
+        """Persist an (untrusted) conflict report. Atomic upsert + dedup + caps.
+
+        Returns ``(conflict, was_new)``. A repeat of an existing
+        ``(repo_key, page_id, fingerprint)`` folds into the existing row
+        (``seen_count++``, ``last_seen`` refreshed) and never reopens a terminal
+        row. Raises ``ConflictCapExceeded`` when a NEW row would exceed a
+        pending cap (HTTP layer maps it to 429). The fingerprint is derived
+        server-side from ``page_id`` + ``wiki_claim`` + ``source_ref``.
+        """
+        return await self._run(
+            self._report_conflict_sync, repo_key, page_id, wiki_claim,
+            source_truth, source_ref, note, page_hash,
+        )
+
+    def _report_conflict_sync(self, repo_key, page_id, wiki_claim,
+                              source_truth, source_ref, note, page_hash):
+        fp = conflict_fingerprint(page_id, wiki_claim, source_ref)
+        now = now_aware().isoformat()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT id, seen_count FROM wiki_conflicts "
+                    "WHERE repo_key=? AND page_id=? AND fingerprint=?",
+                    (repo_key, page_id, fp),
+                ).fetchone()
+                if row is not None:
+                    # Dedup: bump counters only; never reopen a terminal status.
+                    conn.execute(
+                        "UPDATE wiki_conflicts SET seen_count=seen_count+1, "
+                        "last_seen_at=?, updated_at=? WHERE id=?",
+                        (now, now, row["id"]),
+                    )
+                    conn.execute(
+                        "INSERT INTO wiki_conflict_events "
+                        "(conflict_id, ts, kind, payload) VALUES (?,?,?,?)",
+                        (row["id"], now, "deduped",
+                         json.dumps({"seen_count": row["seen_count"] + 1})),
+                    )
+                    cid, was_new = row["id"], False
+                else:
+                    self._enforce_conflict_caps(conn, repo_key, page_id)
+                    cur = conn.execute(
+                        "INSERT INTO wiki_conflicts "
+                        "(repo_key, page_id, fingerprint, status, wiki_claim, "
+                        " source_truth, source_ref, note, page_hash_at_report, "
+                        " seen_count, created_at, updated_at, first_seen_at, "
+                        " last_seen_at) "
+                        "VALUES (?,?,?,'pending',?,?,?,?,?,1,?,?,?,?)",
+                        (repo_key, page_id, fp, wiki_claim, source_truth,
+                         source_ref, note, page_hash, now, now, now, now),
+                    )
+                    cid, was_new = cur.lastrowid, True
+                    conn.execute(
+                        "INSERT INTO wiki_conflict_events "
+                        "(conflict_id, ts, kind, payload) VALUES (?,?,?,?)",
+                        (cid, now, "received", json.dumps({"page_id": page_id})),
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            new_row = conn.execute(
+                "SELECT * FROM wiki_conflicts WHERE id=?", (cid,)).fetchone()
+        return _row_to_conflict(new_row), was_new
+
+    def _enforce_conflict_caps(self, conn, repo_key, page_id):
+        """Reject a NEW conflict that would exceed a pending cap. Counts only
+        OPEN statuses (pending/processing/deferred). Must run inside the
+        report transaction."""
+        ph = "(" + ",".join("?" * len(_OPEN_VALUES)) + ")"
+        per_page = conn.execute(
+            f"SELECT COUNT(*) c FROM wiki_conflicts "
+            f"WHERE repo_key=? AND page_id=? AND status IN {ph}",
+            (repo_key, page_id, *_OPEN_VALUES),
+        ).fetchone()["c"]
+        if per_page >= MAX_PENDING_PER_PAGE:
+            raise ConflictCapExceeded("per_page", MAX_PENDING_PER_PAGE)
+        per_repo = conn.execute(
+            f"SELECT COUNT(*) c FROM wiki_conflicts "
+            f"WHERE repo_key=? AND status IN {ph}",
+            (repo_key, *_OPEN_VALUES),
+        ).fetchone()["c"]
+        if per_repo >= MAX_PENDING_PER_REPO:
+            raise ConflictCapExceeded("per_repo", MAX_PENDING_PER_REPO)
+        total = conn.execute(
+            f"SELECT COUNT(*) c FROM wiki_conflicts WHERE status IN {ph}",
+            _OPEN_VALUES,
+        ).fetchone()["c"]
+        if total >= MAX_PENDING_GLOBAL:
+            raise ConflictCapExceeded("global", MAX_PENDING_GLOBAL)
+
+    async def list_conflicts(
+        self, repo_key: Optional[str] = None, status: Optional[str] = None,
+        limit: int = 500,
+    ) -> list[WikiConflict]:
+        return await self._run(self._list_conflicts_sync, repo_key, status, limit)
+
+    def _list_conflicts_sync(self, repo_key, status, limit):
+        q = "SELECT * FROM wiki_conflicts"
+        conds, args = [], []
+        if repo_key:
+            conds.append("repo_key=?"); args.append(repo_key)
+        if status:
+            conds.append("status=?"); args.append(status)
+        if conds:
+            q += " WHERE " + " AND ".join(conds)
+        q += " ORDER BY updated_at DESC, id DESC LIMIT ?"
+        args.append(int(limit))
+        with self._conn() as conn:
+            rows = conn.execute(q, args).fetchall()
+        return [_row_to_conflict(r) for r in rows]
+
+    async def conflict_summary(
+        self, repo_key: Optional[str] = None,
+    ) -> dict[str, int]:
+        """Counts per status, optionally scoped to one repo_key."""
+        return await self._run(self._conflict_summary_sync, repo_key)
+
+    def _conflict_summary_sync(self, repo_key):
+        q = "SELECT status, COUNT(*) c FROM wiki_conflicts"
+        args = []
+        if repo_key:
+            q += " WHERE repo_key=?"; args.append(repo_key)
+        q += " GROUP BY status"
+        with self._conn() as conn:
+            rows = conn.execute(q, args).fetchall()
+        return {r["status"]: r["c"] for r in rows}
+
+    async def get_conflict(self, conflict_id: int) -> Optional[WikiConflict]:
+        return await self._run(self._get_conflict_sync, conflict_id)
+
+    def _get_conflict_sync(self, conflict_id):
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM wiki_conflicts WHERE id=?", (conflict_id,),
+            ).fetchone()
+        return _row_to_conflict(row) if row else None
+
+    async def resolve_conflict(
+        self, conflict_id: int, *, status, resolution: Optional[dict] = None,
+        last_checked_page_hash: Optional[str] = None,
+        job_id: Optional[str] = None,
+    ) -> Optional[WikiConflict]:
+        """Transition a conflict to a (usually terminal) status with an audit
+        event, clearing any reconcile lease. Returns the updated row, or None
+        if the id no longer exists. Atomic (BEGIN IMMEDIATE)."""
+        st = status.value if isinstance(status, ConflictStatus) else str(status)
+        res_json = json.dumps(resolution) if resolution is not None else None
+        return await self._run(
+            self._resolve_conflict_sync, conflict_id, st, res_json,
+            last_checked_page_hash, job_id,
+        )
+
+    def _resolve_conflict_sync(self, conflict_id, status, resolution_json,
+                               last_checked, job_id):
+        now = now_aware().isoformat()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT status FROM wiki_conflicts WHERE id=?",
+                    (conflict_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    return None
+                prev = row["status"]
+                conn.execute(
+                    "UPDATE wiki_conflicts SET status=?, resolution=?, "
+                    "last_checked_page_hash=COALESCE(?, last_checked_page_hash), "
+                    "last_processed_at=?, processing_job_id=NULL, "
+                    "processing_started_at=NULL, updated_at=? WHERE id=?",
+                    (status, resolution_json, last_checked, now, now, conflict_id),
+                )
+                conn.execute(
+                    "INSERT INTO wiki_conflict_events "
+                    "(conflict_id, ts, kind, payload) VALUES (?,?,?,?)",
+                    (conflict_id, now, "status_change",
+                     json.dumps({"from": prev, "to": status, "job_id": job_id})),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            new_row = conn.execute(
+                "SELECT * FROM wiki_conflicts WHERE id=?", (conflict_id,),
+            ).fetchone()
+        return _row_to_conflict(new_row)
+
+    async def claim_conflict(
+        self, conflict_id: int, *, job_id: str, stale_after_s: int = 1800,
+    ) -> bool:
+        """Atomically lease a conflict for processing (pending -> processing),
+        or re-claim one whose lease is stale. Returns True if claimed. Prevents
+        a second worker (or a bug) from double-processing the same conflict."""
+        return await self._run(
+            self._claim_conflict_sync, conflict_id, job_id, stale_after_s)
+
+    def _claim_conflict_sync(self, conflict_id, job_id, stale_after_s):
+        now = now_aware()
+        now_iso = now.isoformat()
+        stale_cutoff = (now - timedelta(seconds=stale_after_s)).isoformat()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "UPDATE wiki_conflicts SET status='processing', "
+                    "processing_job_id=?, processing_started_at=?, updated_at=? "
+                    "WHERE id=? AND (status='pending' OR (status='processing' "
+                    "AND (processing_started_at IS NULL OR "
+                    "processing_started_at < ?)))",
+                    (job_id, now_iso, now_iso, conflict_id, stale_cutoff),
+                )
+                claimed = (cur.rowcount or 0) > 0
+                if claimed:
+                    conn.execute(
+                        "INSERT INTO wiki_conflict_events "
+                        "(conflict_id, ts, kind, payload) VALUES (?,?,?,?)",
+                        (conflict_id, now_iso, "leased",
+                         json.dumps({"job_id": job_id})),
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return claimed
+
+    async def release_conflict_lease(
+        self, conflict_id: int, *, to_status="pending",
+    ) -> None:
+        """Release a 'processing' lease back to pending (or deferred). No-op if
+        the conflict is no longer in 'processing'."""
+        st = to_status.value if isinstance(to_status, ConflictStatus) else to_status
+        return await self._run(self._release_conflict_lease_sync, conflict_id, st)
+
+    def _release_conflict_lease_sync(self, conflict_id, to_status):
+        now = now_aware().isoformat()
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE wiki_conflicts SET status=?, processing_job_id=NULL, "
+                "processing_started_at=NULL, updated_at=? "
+                "WHERE id=? AND status='processing'",
+                (to_status, now, conflict_id),
+            )
+
+    async def recover_stale_leases(self, *, stale_after_s: int = 1800) -> int:
+        """Reset 'processing' rows whose lease is older than stale_after_s back
+        to pending (crash/restart recovery). Returns the count reset."""
+        return await self._run(self._recover_stale_leases_sync, stale_after_s)
+
+    def _recover_stale_leases_sync(self, stale_after_s):
+        now = now_aware()
+        cutoff = (now - timedelta(seconds=stale_after_s)).isoformat()
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE wiki_conflicts SET status='pending', "
+                "processing_job_id=NULL, processing_started_at=NULL, updated_at=? "
+                "WHERE status='processing' AND (processing_started_at IS NULL "
+                "OR processing_started_at < ?)",
+                (now.isoformat(), cutoff),
+            )
+        return cur.rowcount or 0
+
     async def scrub_legacy_tokens(self) -> dict:
         """One-shot cleanup of any pre-Phase-2 plaintext tokens lingering in
         `jobs.params` or `job_schedules.params`. Strips the `token` key from
@@ -1346,6 +1708,35 @@ class JobStore:
                   enabled = excluded.enabled,
                   params  = excluded.params
                 """,
+                (job_type.value, repo_key, cron, 1 if enabled else 0,
+                 json.dumps(params)),
+            )
+            row = conn.execute(
+                "SELECT * FROM job_schedules WHERE job_type=? AND repo_key=?",
+                (job_type.value, repo_key),
+            ).fetchone()
+            return _row_to_schedule(row)
+
+    async def ensure_schedule_exists(
+        self, *, job_type: JobType, repo_key: str, cron: str,
+        params: Optional[dict] = None, enabled: bool = True,
+    ) -> JobSchedule:
+        """Seed a schedule ONLY if (job_type, repo_key) does not already exist.
+
+        Unlike `upsert_schedule`, this never overwrites an existing row's
+        enabled/cron/params — so a startup seed cannot re-enable a toggle an
+        operator turned off. Idempotent via the UNIQUE(job_type, repo_key).
+        """
+        return await self._run(
+            self._ensure_schedule_exists_sync,
+            job_type, repo_key, cron, params or {}, enabled,
+        )
+
+    def _ensure_schedule_exists_sync(self, job_type, repo_key, cron, params, enabled):
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO job_schedules "
+                "(job_type, repo_key, cron, enabled, params) VALUES (?,?,?,?,?)",
                 (job_type.value, repo_key, cron, 1 if enabled else 0,
                  json.dumps(params)),
             )

@@ -276,3 +276,77 @@ def diff_for_files(
             + f"\n[... truncated; full diff was {len(raw)} chars]\n"
         )
     return raw
+
+
+# ---------------------------------------------------------------------------
+# Reading source AT a specific commit (for conflict reconciliation).
+# Reporter-provided paths are UNTRUSTED — validated to be repo-relative and
+# unable to escape the repo. See docs/CONFLICT_FEEDBACK_DESIGN.md.
+# ---------------------------------------------------------------------------
+
+def _safe_repo_relpath(path: Optional[str]) -> Optional[str]:
+    """Return a normalized repo-relative forward-slash path, or None if the
+    path is unsafe: absolute, Windows-drive-qualified, contains a backslash or
+    NUL, or has an empty / '.' / '..' segment (so it cannot escape the repo)."""
+    if not path or not isinstance(path, str):
+        return None
+    if "\x00" in path or "\\" in path:
+        return None
+    p = path.strip()
+    if not p or p.startswith("/"):
+        return None
+    if len(p) >= 2 and p[1] == ":":          # Windows drive (e.g. C:\...)
+        return None
+    segs = p.split("/")
+    if any(s in ("", ".", "..") for s in segs):
+        return None
+    return p
+
+
+def citation_path(source_ref: Optional[str]) -> Optional[str]:
+    """Extract a safe repo-relative file path from a reporter citation such as
+    'src/A.java:53', 'src/A.java#L53', or 'src/A.java (line 53)'. Returns the
+    validated path or None. Reporter input is untrusted."""
+    if not source_ref:
+        return None
+    ref = source_ref.strip()
+    for sep in (" (", "#"):
+        idx = ref.find(sep)
+        if idx > 0:
+            ref = ref[:idx]
+            break
+    # Strip a trailing ':<line>' only when it really is a line locator.
+    idx = ref.rfind(":")
+    if idx > 0 and ref[idx + 1:].strip()[:1].isdigit():
+        ref = ref[:idx]
+    return _safe_repo_relpath(ref.strip())
+
+
+def read_file_at_commit(
+    repo_path: str, commit: str, rel_path: Optional[str], *,
+    max_bytes: int = 200_000,
+) -> Optional[str]:
+    """Return the content of `rel_path` at `commit` via `git show`, or None.
+
+    Best-effort and NEVER raises — returns None when the path is unsafe, the
+    file/commit is absent (shallow/pruned clone, path not present at that
+    commit), or git fails. Output is truncated to `max_bytes` with an explicit
+    marker. The reporter path is validated repo-relative first.
+    """
+    safe = _safe_repo_relpath(rel_path)
+    if not safe or not commit:
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", repo_path, "show", "--textconv", "--no-ext-diff",
+             f"{commit}:{safe}"],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    out = result.stdout
+    if len(out) > max_bytes:
+        out = out[:max_bytes] + f"\n[... truncated; full was {len(out)} bytes]\n"
+    return out
