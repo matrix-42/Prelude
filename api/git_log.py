@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import subprocess
 from dataclasses import dataclass
+from enum import Enum
 from typing import Optional
 
 
@@ -27,6 +28,47 @@ logger = logging.getLogger(__name__)
 
 class GitError(RuntimeError):
     """Raised when `git` exits non-zero or isn't on PATH."""
+
+
+class PullStatus(str, Enum):
+    """Outcome of a best-effort `pull`.
+
+    The caller needs to distinguish "remote contacted, local HEAD is
+    authoritative" from "couldn't reach the remote at all" — otherwise a
+    network failure that leaves HEAD frozen is indistinguishable from a
+    genuine "no new commits" and gets silently reported as up-to-date.
+    """
+
+    OK = "ok"            # remote contacted; ff'd or already current → HEAD authoritative
+    SKIPPED = "skipped"  # no remote / diverged / dirty tree — not a transport failure
+    FAILED = "failed"    # network / auth / timeout — remote NOT contacted; HEAD may be stale
+
+
+# Substrings (lowercased stderr) that mean "couldn't fast-forward, but the
+# remote was reachable and this is an expected local condition" → SKIPPED.
+# Anything not matched here is treated as FAILED so transport/auth problems
+# surface rather than being swallowed.
+_BENIGN_PULL_MARKERS = (
+    "no such remote",
+    "does not appear to be a git repository",
+    "couldn't find remote ref",
+    "no remote repository specified",
+    "not possible to fast-forward",   # diverged
+    "have diverged",
+    "would be overwritten",           # dirty working tree
+    "local changes",
+    "unstaged changes",
+    "unmerged files",
+    "there is no tracking information",
+    "no candidates for merging",
+)
+
+
+def _classify_pull_failure(stderr: str) -> "PullStatus":
+    s = (stderr or "").lower()
+    if any(m in s for m in _BENIGN_PULL_MARKERS):
+        return PullStatus.SKIPPED
+    return PullStatus.FAILED
 
 
 @dataclass
@@ -81,31 +123,66 @@ def pull(
     *,
     token: Optional[str] = None,
     repo_type: str = "github",
-) -> bool:
-    """Attempt `git pull --ff-only` in repo_path. Returns True on success.
+    timeout: int = 30,
+) -> PullStatus:
+    """Attempt `git pull --ff-only` in repo_path. Best-effort, never raises.
 
-    Best-effort: no remote, dirty tree, diverged branch, or network failure
-    all return False without raising.
+    Returns a `PullStatus`:
+      - OK       — pull succeeded (fast-forwarded or already current).
+      - SKIPPED  — no remote / diverged / dirty tree (remote was reachable,
+                   just nothing to fast-forward). Treat local HEAD as current.
+      - FAILED   — network / auth / timeout. The remote was NOT contacted, so
+                   the local HEAD may be stale — callers must NOT treat
+                   "HEAD == baseline" as proof the wiki is up to date.
+
+    The subprocess runs in its own session (`start_new_session=True`) and is
+    killed by process group on timeout. A plain `subprocess.run(timeout=...)`
+    only kills the direct `git` child; a hung grandchild (git-remote-https or
+    a credential helper) keeps the captured pipe open and `communicate()`
+    blocks far past the timeout — observed dragging a 30s cap to ~15 min in a
+    live run. Killing the group bounds the wall-clock to `timeout`.
 
     For private repos pass `token` + `repo_type`. After the T2 fix the
-    clone's `.git/config` no longer carries credentials, so the pull must
-    inject them ephemerally for each call — via an inline credential
-    helper that reads creds from the subprocess env (never on argv, never
-    persisted to disk). See `api.git_auth.credential_env`.
+    clone's `.git/config` no longer carries credentials, so the pull injects
+    them ephemerally via an inline credential helper that reads creds from the
+    subprocess env (never on argv, never persisted). See
+    `api.git_auth.credential_env`.
     """
     import os
+    import signal
     from api.git_auth import credential_env
+
+    auth_args, auth_env = credential_env(token, repo_type)
+    env = {**os.environ, **auth_env} if auth_env else None
     try:
-        auth_args, auth_env = credential_env(token, repo_type)
-        env = {**os.environ, **auth_env} if auth_env else None
-        result = subprocess.run(
+        proc = subprocess.Popen(
             ["git", *auth_args, "pull", "--ff-only"],
-            cwd=repo_path, capture_output=True, text=True, timeout=30,
+            cwd=repo_path,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
             env=env,
+            start_new_session=True,
         )
-        return result.returncode == 0
-    except Exception:
-        return False
+    except (OSError, ValueError):
+        return PullStatus.FAILED
+
+    try:
+        _out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        return PullStatus.FAILED
+
+    if proc.returncode == 0:
+        return PullStatus.OK
+    return _classify_pull_failure(err)
 
 
 def changed_files_since(
