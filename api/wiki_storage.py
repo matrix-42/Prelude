@@ -1342,5 +1342,7 @@ def migrate_legacy_repo_dirs() -> Dict[str, Any]:
 # Phase 4: `migrate_legacy_json` (pre-multi-module single-JSON cache
 # migration) removed per "no backward compat" — that legacy was for a
 # pre-branch storage format that no longer exists on supported
-# deployments. The branch-aware migrators (`migrate_legacy_repo_dirs`
-# and `migrate_legacy_repo_keys`) are the only migration paths.
+# deployments. `migrate_legacy_repo_dirs` (storage-dir layout) is the
+# only remaining migration path; the branch-aware repo-KEY migration was
+# removed once legacy 4-part data was purged (the scheduler's fire-time
+# guard refuses to fire any branchless 4-part STALE_UPDATE).

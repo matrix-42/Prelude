@@ -82,10 +82,10 @@ async def lifespan(_app: "FastAPI"):
     if _scrubbed["jobs_scrubbed"] or _scrubbed["schedules_scrubbed"]:
         logger.info(f"scrubbed legacy plaintext tokens: {_scrubbed}")
 
-    # Phase 5 / branch-as-identity: migrate legacy 4-part wikicache dirs and
-    # jobs/schedules repo_key rows to the new 5-part branch-aware form.
-    # Runs BEFORE the scheduler+executor tasks spawn so no job picks up a
-    # stale legacy key (reconcile_on_startup already routed in-flight jobs).
+    # Phase 5 / branch-as-identity: migrate legacy 4-part wikicache DIRS to
+    # the new 5-part branch-aware layout. (The companion jobs/schedules
+    # repo-KEY migration was removed — legacy 4-part rows are purged and new
+    # data is always 5-part.) Runs BEFORE the scheduler+executor tasks spawn.
     # Idempotent: no-op when there's nothing to migrate.
     try:
         from api import wiki_storage as _ws
@@ -94,27 +94,13 @@ async def lifespan(_app: "FastAPI"):
             logger.info(f"migrate_legacy_repo_dirs: {dir_report}")
     except Exception as e:
         logger.error(f"migrate_legacy_repo_dirs failed: {e}", exc_info=True)
-    # Phase 4 B2: branch-aware migration. Raises RuntimeError if it
-    # finds enabled 4-part schedules OR active 4-part jobs after
-    # migration. Both are fail-startup conditions — a branchless
-    # STALE_UPDATE / GENERATE_WIKI would bypass the drift guard once
-    # resumed by the executor. No escape hatch: this is dev-only and
-    # the operator must cancel the offending job or backfill
-    # params.branch before restart. Migration-only, no backward compat.
-    try:
-        key_report = await store.migrate_legacy_repo_keys()
-        if any(v for v in key_report.values() if isinstance(v, int) and v):
-            logger.info(f"migrate_legacy_repo_keys: {key_report}")
-    except RuntimeError as e:
-        logger.error(
-            f"migrate_legacy_repo_keys failed startup invariant: {e}",
-            exc_info=True,
-        )
-        raise
-    except Exception as e:
-        # Non-invariant failure (e.g. DB lock) — log and continue. The
-        # invariant-violation path is explicitly RuntimeError above.
-        logger.error(f"migrate_legacy_repo_keys failed: {e}", exc_info=True)
+    # (Removed) Phase 4 B2 branch-aware repo-key migration. Legacy 4-part
+    # rows have been purged and new data is always written 5-part, so the
+    # startup migration/normalization is no longer needed. The scheduler's
+    # fire-time guard (job_scheduler `_fire_cron_schedules` →
+    # "schedule_refused_branchless") remains the safety net: it refuses to
+    # fire any non-5-part STALE_UPDATE schedule, so a stray legacy row still
+    # cannot bypass the branch drift invariant.
 
     # Seed the global Auto Correction schedule (default ON; INSERT OR IGNORE so
     # an operator's toggle survives restarts). Runs before the scheduler task
@@ -1131,7 +1117,7 @@ async def trigger_job(job_type: str, body: _TriggerBody):
     # repo_key to the 5-part form for downstream create_job.
     #
     # Phase 4 E: for STALE_UPDATE the canonical branch is already known
-    # (params.branch from the migrated schedule / history). Skip the
+    # (params.branch from the schedule / job history). Skip the
     # network ls-remote round-trip and just rebuild the 5-part key from
     # `merged_params['branch']`. For GENERATE_WIKI we still re-resolve
     # because the user may have flipped branches in the regen modal.
@@ -1346,8 +1332,8 @@ async def delete_schedule(job_type: str, repo_key: str):
 async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
     # Phase 4 E (no backward compat): schedule writes MUST be branch-
     # aware. A 4-part legacy `repo_key` here would create a branchless
-    # `job_schedules` row — exactly the kind of row the B2 startup
-    # invariant disables — so reject it at the perimeter.
+    # `job_schedules` row — exactly the kind of row the scheduler's
+    # fire-time guard refuses to fire — so reject it at the perimeter.
     _require_5part_repo_key(repo_key)
 
     # Reject malformed cron at write time. The runtime path catches the

@@ -1,16 +1,17 @@
 """Phase 4 codex-BLOCK fix tests.
 
-Covers the five BLOCK findings from the codex review:
+Covers the codex BLOCK findings from the review:
 
   A1 — Lookup endpoints must fail-closed on a 5-part `repo_key` whose
        human-readable branch metadata (generation.yaml) is missing,
        unparseable, or has no `branch` field. They MUST NOT silently
        alias to the legacy 4-part storage dir.
 
-  B2 — Migration must FAIL STARTUP when an active (PENDING / RUNNING /
-       RATE_LIMITED) job is left in the legacy 4-part shape after
-       migration. A branchless active job would bypass the Phase 4
-       drift invariant once resumed.
+  (B2 — the startup branch-aware repo-key migration that this section
+   exercised has been removed: legacy 4-part data is purged and new data
+   is always 5-part. The scheduler's fire-time guard now refuses to fire
+   any branchless 4-part STALE_UPDATE; see
+   `tests/api/test_branchless_schedule_guard.py`.)
 
   C1 — Regression-guard tests live in
        `tests/api/test_no_hardcoded_branch_constants.py` and now
@@ -137,102 +138,6 @@ async def test_a1_lookup_list_404_when_generation_yaml_unparseable(
     client = lifespan_client["client"]
     resp = await client.get(f"/api/wiki/lookup/list/{key_5p}")
     assert resp.status_code == 404, resp.text
-
-
-# ---------------------------------------------------------------------------
-# B2 — Fail startup on branchless ACTIVE jobs
-# ---------------------------------------------------------------------------
-
-
-async def test_b2_lifespan_raises_on_branchless_active_job(
-    monkeypatch, tmp_path,
-):
-    """A PENDING job carrying a 4-part `repo_key` with no `params.branch`
-    is un-migratable; migrate_legacy_repo_keys MUST raise so the
-    lifespan refuses to start (no escape hatch)."""
-    monkeypatch.setenv("PRELUDE_DB_PATH", str(tmp_path / "b2.db"))
-
-    from api.job_store import JobStore
-    store = JobStore()
-
-    # Insert directly via the sync connection to bypass the create_job
-    # path's validation (which would reject the malformed shape).
-    with store._conn() as conn:
-        conn.execute(
-            "INSERT INTO jobs (job_id, job_type, repo_key, status, "
-            "trigger, priority, provider, params, params_hash, "
-            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                "active-4part-1", "GENERATE_WIKI",
-                "github__alice__legacy__en", "PENDING",
-                "MANUAL", "HIGH", "claude-code-subscription",
-                json.dumps({"owner": "alice", "repo": "legacy"}),  # no branch
-                "h1",
-                "2025-01-01T00:00:00+00:00",
-            ),
-        )
-
-    # The migration should raise — invariant violated by the branchless
-    # active job.
-    with pytest.raises(RuntimeError, match="active 4-part job"):
-        await store.migrate_legacy_repo_keys()
-
-
-async def test_b2_terminal_4part_jobs_do_not_trip_invariant(
-    monkeypatch, tmp_path,
-):
-    """A COMPLETED/FAILED/CANCELLED job in the 4-part shape WITHOUT
-    `params.branch` is harmless — those rows are immutable and cannot
-    fire. The invariant only fails on ACTIVE rows."""
-    monkeypatch.setenv("PRELUDE_DB_PATH", str(tmp_path / "b2_term.db"))
-
-    from api.job_store import JobStore
-    store = JobStore()
-
-    with store._conn() as conn:
-        for jid, status in [
-            ("term-comp", "COMPLETED"),
-            ("term-fail", "FAILED"),
-            ("term-canc", "CANCELLED"),
-        ]:
-            conn.execute(
-                "INSERT INTO jobs (job_id, job_type, repo_key, status, "
-                "trigger, priority, provider, params, params_hash, "
-                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    jid, "GENERATE_WIKI",
-                    f"github__alice__terminal-{jid}__en", status,
-                    "MANUAL", "HIGH", "claude-code-subscription",
-                    json.dumps({"owner": "alice"}),  # no branch
-                    f"h-{jid}",
-                    "2025-01-01T00:00:00+00:00",
-                ),
-            )
-
-    # Should NOT raise — terminal rows are immutable.
-    report = await store.migrate_legacy_repo_keys()
-    assert report["jobs_repo_key_migrated"] == 0
-
-
-async def test_b2_lifespan_propagates_runtimeerror_no_env_hatch(
-    monkeypatch, tmp_path,
-):
-    """PRELUDE_ALLOW_BRANCHLESS_STARTUP=1 (an old escape hatch) is now
-    a no-op; the lifespan still re-raises invariant RuntimeErrors."""
-    monkeypatch.setenv("PRELUDE_DB_PATH", str(tmp_path / "b2_envhatch.db"))
-    monkeypatch.setenv("PRELUDE_ALLOW_BRANCHLESS_STARTUP", "1")
-
-    from api import api as _api_mod
-    from api import job_store as _js
-
-    async def boom(self_):
-        raise RuntimeError("forced invariant fail")
-
-    monkeypatch.setattr(_js.JobStore, "migrate_legacy_repo_keys", boom)
-
-    with pytest.raises(RuntimeError, match="forced invariant fail"):
-        async with _api_mod.lifespan(_api_mod.app):
-            pass
 
 
 # ---------------------------------------------------------------------------
