@@ -26,7 +26,7 @@ export function TopNav() {
   return (
     <nav
       data-testid="top-nav"
-      className="border-b border-gray-200 dark:border-gray-800 bg-white/80 dark:bg-gray-950/60 backdrop-blur"
+      className="relative z-20 border-b border-gray-200 dark:border-gray-800 bg-white/80 dark:bg-gray-950/60 backdrop-blur"
     >
       <div className="max-w-screen-xl mx-auto px-4 py-2 flex items-center gap-4">
         {items.map(item => {
