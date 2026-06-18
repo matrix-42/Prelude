@@ -66,9 +66,12 @@ PY
 
 HDR=()
 [ -n "${PRELUDE_CONFLICT_TOKEN:-}" ] && HDR=(-H "X-Prelude-Conflict-Token: ${PRELUDE_CONFLICT_TOKEN}")
+# Expand HDR safely under `set -u`: a bare "${HDR[@]}" on an EMPTY array aborts
+# with "unbound variable" on bash 3.2 (macOS default). The ${arr[@]+...} guard
+# expands to nothing when the array is empty and is portable to bash 3.2+.
 code="$(curl -sf --max-time 10 -o /dev/null -w '%{http_code}' \
   -X POST "${SRC%/}/api/wiki/conflicts" \
-  -H "Content-Type: application/json" "${HDR[@]}" \
+  -H "Content-Type: application/json" ${HDR[@]+"${HDR[@]}"} \
   --data "$BODY" 2>/dev/null || echo 000)"
 
 if [ "$code" = "200" ]; then
