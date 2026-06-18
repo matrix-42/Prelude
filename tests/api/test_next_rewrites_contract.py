@@ -59,6 +59,8 @@ REQUIRED_REWRITE_SOURCES = [
     # Quota + auth + lang
     "/api/quota",
     "/api/cron/preview",
+    # Auto Correction toggle (conflict feedback loop) — SettingsMenu GET/PUT.
+    "/api/settings/auto-correction",
     "/api/auth/status",
     "/api/auth/validate",
     "/api/lang/config",

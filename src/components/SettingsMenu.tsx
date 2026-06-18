@@ -1,7 +1,6 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { backendHttpUrl } from '@/utils/backendUrl';
 
 /**
  * Global Settings dropdown (extensible). For now it holds a single toggle:
@@ -9,6 +8,12 @@ import { backendHttpUrl } from '@/utils/backendUrl';
  * is backed by the sentinel CONFLICT_RECONCILE schedule's `enabled` flag via
  * /api/settings/auto-correction (GET to read, PUT to set). See
  * docs/CONFLICT_FEEDBACK_DESIGN.md.
+ *
+ * Calls go through the relative `/api/...` path (proxied by next.config.ts
+ * rewrites), NOT cross-origin via backendHttpUrl(). A cross-origin call bakes
+ * NEXT_PUBLIC_BACKEND_PORT into the client bundle; if that port is ever stale
+ * (e.g. a Playwright stack leaking into the shared .next cache) every call
+ * fails with ERR_CONNECTION_REFUSED. Same-origin via the proxy is immune.
  */
 export function SettingsMenu() {
   const [open, setOpen] = useState(false);
@@ -18,12 +23,12 @@ export function SettingsMenu() {
   const ref = useRef<HTMLDivElement>(null);
 
   async function load() {
+    setError(null); // clear any prior error so a retry shows the loading state
     try {
-      const r = await fetch(`${backendHttpUrl()}/api/settings/auto-correction`);
+      const r = await fetch('/api/settings/auto-correction');
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const d = await r.json();
       setEnabled(!!d.enabled);
-      setError(null);
     } catch {
       setError('Could not load settings');
     }
@@ -51,7 +56,7 @@ export function SettingsMenu() {
     setError(null);
     setEnabled(next); // optimistic
     try {
-      const r = await fetch(`${backendHttpUrl()}/api/settings/auto-correction`, {
+      const r = await fetch('/api/settings/auto-correction', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: next }),
@@ -127,7 +132,19 @@ export function SettingsMenu() {
               {enabled === null && !error && (
                 <div className="text-xs text-gray-400 mt-1">Loading…</div>
               )}
-              {error && <div className="text-xs text-red-600 mt-1">{error}</div>}
+              {error && (
+                <div className="text-xs text-red-600 mt-1">
+                  {error}{' '}
+                  <button
+                    type="button"
+                    data-testid="settings-retry"
+                    onClick={load}
+                    className="underline font-medium hover:text-red-700"
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>

@@ -25,6 +25,12 @@ const TARGET_SERVER_BASE_URL = `http://127.0.0.1:${_BACKEND_PORT}`;
 const nextConfig: NextConfig = {
   /* config options here */
   output: 'standalone',
+  // Build dir. Defaults to `.next`. E2E (startStack) overrides this via
+  // NEXT_DIST_DIR so a test's Next dev server gets its OWN cache and never
+  // shares/pollutes the running dev server's `.next` — which is how a stale
+  // test NEXT_PUBLIC_BACKEND_PORT got baked into client chunks and broke
+  // cross-origin calls with ERR_CONNECTION_REFUSED.
+  distDir: process.env.NEXT_DIST_DIR || '.next',
   // Optimize build for Docker
   experimental: {
     optimizePackageImports: ['@mermaid-js/mermaid', 'react-syntax-highlighter'],
@@ -147,6 +153,15 @@ const nextConfig: NextConfig = {
       {
         source: '/api/cron/preview',
         destination: `${TARGET_SERVER_BASE_URL}/api/cron/preview`,
+      },
+      // Auto Correction toggle (conflict feedback loop). The SettingsMenu
+      // calls this GET/PUT from the browser; without a rewrite it would
+      // have to go cross-origin via backendHttpUrl(), which bakes the
+      // backend port into the client bundle and breaks whenever that port
+      // is stale (e.g. a test stack leaking into the shared .next cache).
+      {
+        source: '/api/settings/auto-correction',
+        destination: `${TARGET_SERVER_BASE_URL}/api/settings/auto-correction`,
       },
       // Phase 4 branch-as-identity endpoints. Without these the
       // Next.js dev server returns 404 (it only handles the rewrite

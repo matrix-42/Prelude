@@ -12,6 +12,10 @@ import { startStack, type Stack } from '../fixtures/server';
 test.describe('Auto Correction settings toggle', () => {
     let stack: Stack;
     test.beforeAll(async () => {
+        // startStack uses an isolated distDir (.next-e2e-<port>), so the first
+        // run cold-compiles via turbopack — give the hook room beyond the 60s
+        // default or it flakes on a cold cache.
+        test.setTimeout(180_000);
         stack = await startStack({ stub: 'instant_complete' });
     });
     test.afterAll(async () => {
@@ -23,7 +27,21 @@ test.describe('Auto Correction settings toggle', () => {
 
         const gear = page.getByRole('button', { name: 'Settings' });
         await expect(gear).toBeVisible();
-        await gear.click();
+
+        // The initial GET must be SAME-ORIGIN (relative `/api/...` proxied by
+        // next.config rewrites), NOT cross-origin via backendHttpUrl(). A
+        // cross-origin call bakes NEXT_PUBLIC_BACKEND_PORT into the client
+        // bundle and dies with ERR_CONNECTION_REFUSED on a stale port — the
+        // "Could not load settings" bug. `includes()` alone would pass for the
+        // old cross-origin URL too, so assert the origin explicitly.
+        const [getResp] = await Promise.all([
+            page.waitForResponse(r =>
+                r.url().includes('/api/settings/auto-correction')
+                && r.request().method() === 'GET'),
+            gear.click(),
+        ]);
+        expect(getResp.ok()).toBeTruthy();
+        expect(getResp.url().startsWith(stack.frontendURL)).toBeTruthy();
 
         const panel = page.getByTestId('settings-panel');
         await expect(panel).toBeVisible();
@@ -43,6 +61,9 @@ test.describe('Auto Correction settings toggle', () => {
             toggle.click(),
         ]);
         expect(putResp.ok()).toBeTruthy();
+        // Same-origin guard (see the GET note above): regress to cross-origin
+        // and this fails even though the PUT still "works" in the test stack.
+        expect(putResp.url().startsWith(stack.frontendURL)).toBeTruthy();
         const after = before === 'true' ? 'false' : 'true';
         await expect(toggle).toHaveAttribute('aria-checked', after);
 
