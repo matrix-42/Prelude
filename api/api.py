@@ -43,6 +43,7 @@ async def lifespan(_app: "FastAPI"):
     from api.job_scheduler import JobScheduler
     import api.jobs.generate_wiki  # noqa: F401  side-effect: register handler
     import api.jobs.stale_update    # noqa: F401  side-effect: register handler
+    import api.jobs.conflict_reconcile  # noqa: F401  side-effect: register handler
 
     # Test-only stub override. Loaded ONLY when PRELUDE_TEST_HANDLER is
     # non-empty. Replaces the GENERATE_WIKI handler with a canned stub
@@ -81,10 +82,10 @@ async def lifespan(_app: "FastAPI"):
     if _scrubbed["jobs_scrubbed"] or _scrubbed["schedules_scrubbed"]:
         logger.info(f"scrubbed legacy plaintext tokens: {_scrubbed}")
 
-    # Phase 5 / branch-as-identity: migrate legacy 4-part wikicache dirs and
-    # jobs/schedules repo_key rows to the new 5-part branch-aware form.
-    # Runs BEFORE the scheduler+executor tasks spawn so no job picks up a
-    # stale legacy key (reconcile_on_startup already routed in-flight jobs).
+    # Phase 5 / branch-as-identity: migrate legacy 4-part wikicache DIRS to
+    # the new 5-part branch-aware layout. (The companion jobs/schedules
+    # repo-KEY migration was removed — legacy 4-part rows are purged and new
+    # data is always 5-part.) Runs BEFORE the scheduler+executor tasks spawn.
     # Idempotent: no-op when there's nothing to migrate.
     try:
         from api import wiki_storage as _ws
@@ -93,27 +94,29 @@ async def lifespan(_app: "FastAPI"):
             logger.info(f"migrate_legacy_repo_dirs: {dir_report}")
     except Exception as e:
         logger.error(f"migrate_legacy_repo_dirs failed: {e}", exc_info=True)
-    # Phase 4 B2: branch-aware migration. Raises RuntimeError if it
-    # finds enabled 4-part schedules OR active 4-part jobs after
-    # migration. Both are fail-startup conditions — a branchless
-    # STALE_UPDATE / GENERATE_WIKI would bypass the drift guard once
-    # resumed by the executor. No escape hatch: this is dev-only and
-    # the operator must cancel the offending job or backfill
-    # params.branch before restart. Migration-only, no backward compat.
+    # (Removed) Phase 4 B2 branch-aware repo-key migration. Legacy 4-part
+    # rows have been purged and new data is always written 5-part, so the
+    # startup migration/normalization is no longer needed. The scheduler's
+    # fire-time guard (job_scheduler `_fire_cron_schedules` →
+    # "schedule_refused_branchless") remains the safety net: it refuses to
+    # fire any non-5-part STALE_UPDATE schedule, so a stray legacy row still
+    # cannot bypass the branch drift invariant.
+
+    # Seed the global Auto Correction schedule (default ON; INSERT OR IGNORE so
+    # an operator's toggle survives restarts). Runs before the scheduler task
+    # spawns. See docs/CONFLICT_FEEDBACK_DESIGN.md.
     try:
-        key_report = await store.migrate_legacy_repo_keys()
-        if any(v for v in key_report.values() if isinstance(v, int) and v):
-            logger.info(f"migrate_legacy_repo_keys: {key_report}")
-    except RuntimeError as e:
-        logger.error(
-            f"migrate_legacy_repo_keys failed startup invariant: {e}",
-            exc_info=True,
+        from api.job_model import JobType as _JT
+        from api.job_store import (
+            SENTINEL_CONFLICT_REPO_KEY as _AC_KEY,
+            DEFAULT_CONFLICT_CRON as _AC_CRON_SEED,
         )
-        raise
+        await store.ensure_schedule_exists(
+            job_type=_JT.CONFLICT_RECONCILE, repo_key=_AC_KEY,
+            cron=_AC_CRON_SEED, enabled=True,
+        )
     except Exception as e:
-        # Non-invariant failure (e.g. DB lock) — log and continue. The
-        # invariant-violation path is explicitly RuntimeError above.
-        logger.error(f"migrate_legacy_repo_keys failed: {e}", exc_info=True)
+        logger.error(f"conflict schedule seed failed: {e}", exc_info=True)
 
     executor = JobExecutor(store)
     scheduler = JobScheduler(store)
@@ -1114,7 +1117,7 @@ async def trigger_job(job_type: str, body: _TriggerBody):
     # repo_key to the 5-part form for downstream create_job.
     #
     # Phase 4 E: for STALE_UPDATE the canonical branch is already known
-    # (params.branch from the migrated schedule / history). Skip the
+    # (params.branch from the schedule / job history). Skip the
     # network ls-remote round-trip and just rebuild the 5-part key from
     # `merged_params['branch']`. For GENERATE_WIKI we still re-resolve
     # because the user may have flipped branches in the regen modal.
@@ -1290,6 +1293,10 @@ async def list_schedules():
             "last_fired": s.last_fired,
         }
         for s in rows
+        # The global Auto Correction schedule is a repo-less system schedule
+        # (sentinel key) surfaced via /api/settings/auto-correction, not here —
+        # excluded so the UI's per-repo schedule list stays wiki-shaped.
+        if s.job_type.value != "CONFLICT_RECONCILE"
     ]
 
 
@@ -1325,8 +1332,8 @@ async def delete_schedule(job_type: str, repo_key: str):
 async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
     # Phase 4 E (no backward compat): schedule writes MUST be branch-
     # aware. A 4-part legacy `repo_key` here would create a branchless
-    # `job_schedules` row — exactly the kind of row the B2 startup
-    # invariant disables — so reject it at the perimeter.
+    # `job_schedules` row — exactly the kind of row the scheduler's
+    # fire-time guard refuses to fire — so reject it at the perimeter.
     _require_5part_repo_key(repo_key)
 
     # Reject malformed cron at write time. The runtime path catches the
@@ -1792,6 +1799,201 @@ async def wiki_lookup_search(
     return {"query": q, "results": results, "total": len(results)}
 
 
+# ---------------------------------------------------------------------------
+# Conflict feedback intake + read (see docs/CONFLICT_FEEDBACK_DESIGN.md).
+# A report is an UNTRUSTED hint: this layer only persists; the nightly
+# reconcile job re-verifies against source. Open-with-caps by default.
+# ---------------------------------------------------------------------------
+
+from api.conflict_model import ConflictCapExceeded as _ConflictCapExceeded
+from api.conflict_model import MAX_FIELD_LEN as _CONFLICT_MAX_FIELD_LEN
+from api.conflict_model import is_safe_page_id as _is_safe_page_id
+
+
+class _ConflictReport(BaseModel):
+    # Identity: a 5-part `key` OR (`repo` + `branch`). repo+branch is
+    # authoritative (server-resolved) so a keyless/universal skill works.
+    key: Optional[str] = None
+    repo: Optional[str] = None
+    branch: Optional[str] = None
+    page_id: str = Field(..., max_length=512)
+    wiki_claim: str = Field(..., max_length=_CONFLICT_MAX_FIELD_LEN)
+    source_truth: Optional[str] = Field(None, max_length=_CONFLICT_MAX_FIELD_LEN)
+    source_ref: Optional[str] = Field(None, max_length=512)
+    note: Optional[str] = Field(None, max_length=_CONFLICT_MAX_FIELD_LEN)
+    reported_at: Optional[str] = None
+
+
+def _conflict_intake_gate(request: Request) -> None:
+    """Open-with-caps gate. A deployment may fully disable intake
+    (PRELUDE_CONFLICT_INTAKE_DISABLED) or require a shared token
+    (PRELUDE_CONFLICT_TOKEN, sent as X-Prelude-Conflict-Token)."""
+    if os.environ.get("PRELUDE_CONFLICT_INTAKE_DISABLED", "").lower() in (
+        "1", "true", "yes",
+    ):
+        raise HTTPException(status_code=503,
+                            detail="Conflict intake is disabled on this server.")
+    expected = os.environ.get("PRELUDE_CONFLICT_TOKEN")
+    if expected and request.headers.get("X-Prelude-Conflict-Token") != expected:
+        raise HTTPException(status_code=401,
+                            detail="Invalid or missing conflict token.")
+
+
+def _conflict_to_dict(c) -> dict:
+    return {
+        "id": c.id, "repo_key": c.repo_key, "page_id": c.page_id,
+        "status": c.status.value, "wiki_claim": c.wiki_claim,
+        "source_truth": c.source_truth, "source_ref": c.source_ref,
+        "note": c.note, "seen_count": c.seen_count,
+        "created_at": c.created_at, "updated_at": c.updated_at,
+        "last_seen_at": c.last_seen_at, "last_processed_at": c.last_processed_at,
+        "resolution": c.resolution,
+    }
+
+
+@app.post("/api/wiki/conflicts")
+async def report_wiki_conflict(body: _ConflictReport, request: Request):
+    """Report a wiki<->source conflict (untrusted hint). Persists only.
+
+    Identity: `key` (5-part) OR `repo`+`branch` (server resolves the canonical
+    key; repo+branch wins on disagreement). Status mapping: 400 malformed /
+    no identity, 404 no wiki or page missing, 409 ambiguous repo+branch,
+    429 pending cap exceeded.
+    """
+    import hashlib
+    _conflict_intake_gate(request)
+
+    # page_id is reporter-controlled and later resolved to a file path; reject
+    # anything that could escape the pages directory (path-traversal guard).
+    if not _is_safe_page_id(body.page_id):
+        raise HTTPException(status_code=400, detail="Invalid page_id.")
+
+    # 1. Resolve the canonical 5-part key (repo+branch is authoritative).
+    if body.repo and body.branch:
+        matches = _ws.find_key_by_repo_branch(body.repo, body.branch)
+        if not matches:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No wiki found for repo={body.repo!r} branch={body.branch!r}",
+            )
+        if len(matches) > 1:
+            raise HTTPException(
+                status_code=409,
+                detail={"message": "Ambiguous: multiple keys match", "keys": matches},
+            )
+        resolved_key = matches[0]
+    elif body.key:
+        resolved_key = body.key
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either `key` or both `repo` and `branch`.",
+        )
+
+    # 2. Validate the key + recover (rt, ow, rp, lg, branch) fail-closed.
+    repo_type, owner, repo, language, branch = _parse_wiki_key_branch(resolved_key)
+
+    # 3. Page must exist; hash current content for change-detection.
+    content = _ws.read_page(owner, repo, repo_type, language, body.page_id, branch)
+    if content is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Page not found: {body.page_id!r} (wiki {resolved_key})",
+        )
+    page_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+
+    # 4. Persist (atomic upsert + dedup + caps).
+    store = _get_store()
+    try:
+        conflict, was_new = await store.report_conflict(
+            repo_key=resolved_key, page_id=body.page_id,
+            wiki_claim=body.wiki_claim, source_truth=body.source_truth,
+            source_ref=body.source_ref, note=body.note, page_hash=page_hash,
+        )
+    except _ConflictCapExceeded as e:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Conflict queue full ({e.scope} cap {e.limit}); try later.",
+        )
+    return {
+        "id": conflict.id, "key": resolved_key, "page_id": conflict.page_id,
+        "status": conflict.status.value, "was_new": was_new,
+        "seen_count": conflict.seen_count, "fingerprint": conflict.fingerprint,
+    }
+
+
+@app.get("/api/wiki/conflicts/summary")
+async def wiki_conflicts_summary(key: Optional[str] = Query(None)):
+    """Counts per status — global, or scoped to one 5-part wiki key."""
+    if key:
+        _require_5part_repo_key(key)
+    store = _get_store()
+    return {"key": key, "counts": await store.conflict_summary(key)}
+
+
+@app.get("/api/wiki/conflicts/{key}")
+async def wiki_conflicts_list(key: str, status: Optional[str] = Query(None)):
+    """List conflicts for a 5-part wiki key, optionally filtered by status."""
+    _require_5part_repo_key(key)
+    store = _get_store()
+    rows = await store.list_conflicts(repo_key=key, status=status)
+    return {"key": key, "count": len(rows),
+            "conflicts": [_conflict_to_dict(c) for c in rows]}
+
+
+# --- Auto Correction toggle (the global CONFLICT_RECONCILE schedule) --------
+# The toggle IS the sentinel schedule's `enabled` flag (single source of truth).
+# Exposed via dedicated endpoints because the generic schedule API is 5-part
+# fail-closed and would reject the sentinel key.
+
+from api.job_model import JobType as _JobType
+from api.job_store import (
+    SENTINEL_CONFLICT_REPO_KEY as _AC_SENTINEL,
+    DEFAULT_CONFLICT_CRON as _AC_CRON,
+)
+
+
+async def _find_auto_correction_schedule(store):
+    for s in await store.list_schedules():
+        if s.job_type == _JobType.CONFLICT_RECONCILE and s.repo_key == _AC_SENTINEL:
+            return s
+    return None
+
+
+@app.get("/api/settings/auto-correction")
+async def get_auto_correction():
+    """Read the global Auto Correction toggle (sentinel schedule's enabled)."""
+    store = _get_store()
+    s = await _find_auto_correction_schedule(store)
+    return {
+        "enabled": bool(s.enabled) if s else False,
+        "schedule_id": s.id if s else None,
+        "cron": s.cron if s else _AC_CRON,
+        "description": (
+            "Automatically review and fix reported wiki/source conflicts "
+            "each night."
+        ),
+    }
+
+
+class _AutoCorrectionBody(BaseModel):
+    enabled: bool
+
+
+@app.put("/api/settings/auto-correction")
+async def set_auto_correction(body: _AutoCorrectionBody):
+    """Toggle global Auto Correction. Off = disable (never delete) the schedule."""
+    store = _get_store()
+    s = await _find_auto_correction_schedule(store)
+    if s is None:
+        s = await store.ensure_schedule_exists(
+            job_type=_JobType.CONFLICT_RECONCILE, repo_key=_AC_SENTINEL,
+            cron=_AC_CRON, enabled=body.enabled,
+        )
+    await store.update_schedule(s.id, enabled=body.enabled)
+    return {"enabled": body.enabled, "schedule_id": s.id}
+
+
 _SKILL_TEMPLATE_DIR = os.path.join(os.path.dirname(__file__), "skill_template")
 
 
@@ -1851,7 +2053,8 @@ async def wiki_skill_package(
 ):
     """Return a pre-configured skill ZIP for the given wiki key.
 
-    The ZIP contains SKILL.md, config.env (pre-filled), and scripts/sync.sh.
+    The ZIP contains SKILL.md, config.env (pre-filled), and
+    scripts/{sync.sh, report-conflict.sh} (both executable).
     server_url should be the origin confirmed by the user in the download modal
     (pre-filled from window.location.origin on the frontend).
     """
@@ -1890,11 +2093,14 @@ async def wiki_skill_package(
     # Read verbatim files
     skill_md_path = os.path.join(_SKILL_TEMPLATE_DIR, "SKILL.md")
     sync_sh_path = os.path.join(_SKILL_TEMPLATE_DIR, "scripts", "sync.sh")
+    report_sh_path = os.path.join(_SKILL_TEMPLATE_DIR, "scripts", "report-conflict.sh")
     try:
         with open(skill_md_path, encoding="utf-8") as f:
             skill_md_content = f.read()
         with open(sync_sh_path, encoding="utf-8") as f:
             sync_sh_content = f.read()
+        with open(report_sh_path, encoding="utf-8") as f:
+            report_sh_content = f.read()
     except OSError as e:
         raise HTTPException(status_code=500, detail=f"skill template missing: {e}")
 
@@ -1903,9 +2109,13 @@ async def wiki_skill_package(
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("prelude/SKILL.md", skill_md_content)
         zf.writestr("prelude/config.env", config_rendered)
-        info = zipfile.ZipInfo("prelude/scripts/sync.sh")
-        info.external_attr = 0o755 << 16  # executable bit
-        zf.writestr(info, sync_sh_content)
+        for script_name, script_content in (
+            ("sync.sh", sync_sh_content),
+            ("report-conflict.sh", report_sh_content),
+        ):
+            info = zipfile.ZipInfo(f"prelude/scripts/{script_name}")
+            info.external_attr = 0o755 << 16  # executable bit
+            zf.writestr(info, script_content)
     buf.seek(0)
 
     return StreamingResponse(

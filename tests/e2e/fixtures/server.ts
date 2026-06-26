@@ -131,11 +131,18 @@ export async function startStack(opts: StackOpts = {}): Promise<Stack> {
 
     await waitForHTTP(`http://localhost:${backendPort}/health`, 30_000);
 
+    // Isolated build dir (see next.config.ts `distDir`): a test's Next dev
+    // server must NOT share the developer's `.next` cache, or its random
+    // NEXT_PUBLIC_BACKEND_PORT gets baked into shared client chunks and the
+    // dev app starts calling a dead port (ERR_CONNECTION_REFUSED). One shared
+    // `.next-e2e` (not per-port) keeps it warm across specs and adds a single
+    // stable `.next-e2e/types` entry to tsconfig rather than one per port.
     const frontendEnv = {
         ...sharedEnv,
         PORT: String(frontendPort),
         FRONT_PORT: String(frontendPort),
         NEXT_PUBLIC_BACKEND_PORT: String(backendPort),
+        NEXT_DIST_DIR: '.next-e2e',
     };
 
     // Use Next.js dev server so we can hit pages directly without a build step.
@@ -147,7 +154,8 @@ export async function startStack(opts: StackOpts = {}): Promise<Stack> {
     frontend.stdout?.on('data', (d) => process.stdout.write(`[fe] ${d}`));
     frontend.stderr?.on('data', (d) => process.stderr.write(`[fe] ${d}`));
 
-    await waitForHTTP(`http://localhost:${frontendPort}`, 60_000);
+    // Isolated dir = cold turbopack compile on first run; allow generous time.
+    await waitForHTTP(`http://localhost:${frontendPort}`, 120_000);
 
     const stop = async () => {
         const kill = (p: ChildProcess) =>

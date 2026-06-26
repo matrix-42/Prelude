@@ -274,7 +274,7 @@ async def test_put_schedule_unknown_repo_with_cron_upserts(client, app, store):
 async def test_put_schedule_rejects_4part_key(client, app, store):
     """Phase 4 E: PUT /api/schedules/{type}/{key} rejects legacy 4-part
     keys with 400 — they would create branchless schedule rows that the
-    B2 startup invariant disables."""
+    scheduler's fire-time guard refuses to fire."""
     app.state.store = store
     resp = await client.put(
         "/api/schedules/GENERATE_WIKI/local__nobody__nothing__en",

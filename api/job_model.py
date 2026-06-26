@@ -48,7 +48,10 @@ def now_aware() -> datetime:
 class JobType(str, Enum):
     GENERATE_WIKI = "GENERATE_WIKI"
     STALE_UPDATE  = "STALE_UPDATE"
-    # Future: FAQ_UPDATE, CORRECTIONS
+    # Global singleton job that reconciles reported wiki<->source conflicts
+    # (see docs/CONFLICT_FEEDBACK_DESIGN.md). Keyed by a sentinel repo_key.
+    CONFLICT_RECONCILE = "CONFLICT_RECONCILE"
+    # Future: FAQ_UPDATE
 
 
 class JobStatus(str, Enum):
@@ -328,11 +331,11 @@ def make_repo_key(
     two wikis for the same repo on different branches have DISTINCT
     repo_keys (jobs.db, storage dir, schedules, lookup keys).
 
-    For backward compat with pre-Phase-3 callers that have no branch
-    in hand (and for read-only paths that parse legacy 4-part keys
-    from old data), `branch=None` yields the legacy 4-part form.
-    Phase 5 migrates all stored 4-part keys; after that, callers SHOULD
-    always pass a branch.
+    For read-only paths that still parse legacy 4-part keys from old
+    data, `branch=None` yields the legacy 4-part form. Stored 4-part data
+    has been purged and all write paths pass a branch, so this branchless
+    form should only ever appear in tests or transient parsing — never
+    persisted.
     """
     if branch is None or branch == "":
         return f"{repo_type}__{owner}__{repo}__{language}"

@@ -168,12 +168,12 @@ class JobScheduler:
     # ------------------------------------------------------------------
 
     async def _fire_cron_schedules(self) -> None:
-        # Phase 4 B2 defense-in-depth: filter out any 4-part legacy
-        # schedules at fire-time. The migration disables these at
-        # startup, but if a row was inserted post-startup via a stale
-        # client path the scheduler must still refuse to fire it —
-        # firing a branchless STALE_UPDATE would bypass the drift
-        # invariant. Future inserts should go through the 5-part path.
+        # Branch-as-identity safety net: refuse to fire any 4-part legacy
+        # STALE_UPDATE schedule at fire-time. (The old startup repo-key
+        # migration that disabled these was removed; this fire-time guard
+        # is now the sole guard.) Firing a branchless STALE_UPDATE would
+        # bypass the drift invariant. New writes go through the 5-part path
+        # (PUT /api/schedules rejects 4-part at the perimeter).
         from api.job_model import _try_split_5part
         now = now_aware().astimezone(self._tz)
         for sched in await self._store.get_enabled_schedules():
@@ -252,7 +252,10 @@ class JobScheduler:
 
         # Enrich params with fields derivable from repo_key + wiki storage
         # (e.g. local_path for local repos) that the schedule row doesn't carry.
-        params = _enrich_scheduled_params(sched.repo_key, params)
+        # The global CONFLICT_RECONCILE job is repo-less (sentinel repo_key), so
+        # skip enrichment — it derives each wiki's context per-conflict.
+        if sched.job_type.value != "CONFLICT_RECONCILE":
+            params = _enrich_scheduled_params(sched.repo_key, params)
 
         try:
             job = await self._store.create_job(

@@ -88,6 +88,20 @@ Turn these into source reads:
 
 **If no Sources: citation is present** for a claim: grep for the class/method name to find the file, then read it.
 
+### 4b. Report a confirmed conflict (best-effort, never blocks)
+
+If — and only if — your source check in step 4 confirms a wiki page **genuinely misdescribes the source it documents** (the page states something the current source contradicts, not merely a gap or a newer-than-the-wiki change), you may report it so Prelude can self-heal the page on its next nightly pass. This is optional and best-effort: run it, ignore the result, and continue answering the user — never let it delay your answer.
+
+```bash
+bash /abs/path/to/.claude/skills/prelude/scripts/report-conflict.sh \
+  --page "<page-id, e.g. common__page-3>" \
+  --claim "<the wrong statement the wiki makes>" \
+  --source-truth "<what the source actually shows>" \
+  --source-ref "<file:line, e.g. AbstractSubscriber.java:53>"
+```
+
+The report is a hint, not a command — Prelude re-verifies it against source before changing anything, so do not over-report: only file a clear, specific contradiction you actually verified. Do not report style nits, missing detail, or staleness you can't pin to a concrete source contradiction.
+
 ### 5. Answer
 
 Use the wiki for structure and orientation; use source for specific facts. In your answer:
