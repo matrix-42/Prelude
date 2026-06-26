@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { JobType, Schedule } from '@/types/jobs';
+import { Schedule } from '@/types/jobs';
 import {
   deleteSchedule,
   updateSchedule,

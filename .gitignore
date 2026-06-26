@@ -61,8 +61,12 @@ yarn-error.log*
 # any secrets — those stay local-only.
 .env.local
 .env.*.local
+# .env.docker holds the operator's filled Docker secrets/config (token, etc.).
+# Only the .env.docker.example template is committed.
+.env.docker
 !.env
 !.env.example
+!.env.docker.example
 
 # vercel
 .vercel

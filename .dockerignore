@@ -1,0 +1,27 @@
+# Keep the build context small + avoid leaking local state into the image.
+.git
+.gitignore
+node_modules
+.next
+.next-e2e*
+out
+api/.venv
+api/logs
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.ruff_cache
+tests
+playwright-report
+test-results
+docs
+*.log
+# Local env + secrets (image is built secret-free; secrets injected at runtime)
+.env
+.env.local
+.env.docker
+# Editor / scratch / design docs (not needed at runtime)
+.vscode
+.idea
+.claude
+DOCKER_DESIGN.md

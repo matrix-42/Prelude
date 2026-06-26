@@ -74,6 +74,26 @@ async def lifespan(_app: "FastAPI"):
     except Exception as e:
         logger.warning(f"secret_store: dev key auto-gen failed: {e}")
 
+    # Single-instance guard: refuse to start a second instance against the same
+    # data volume — it would corrupt jobs.db and double-run the scheduler. Taken
+    # BEFORE we open the store. The lock lives next to jobs.db (PRELUDE_DB_PATH
+    # dir, or ~/.prelude), so it's naturally isolated in tests/e2e. Tolerates a
+    # draining predecessor during a rolling redeploy (waits, then takes over).
+    try:
+        from api import single_instance
+        _db_path = os.environ.get(
+            "PRELUDE_DB_PATH",
+            os.path.expanduser(os.path.join("~", ".prelude", "jobs.db")),
+        )
+        single_instance.acquire_single_instance_lock(
+            os.path.dirname(os.path.abspath(_db_path)) or "."
+        )
+    except Exception:
+        logger.error(
+            "single-instance lock not acquired; refusing to start", exc_info=True
+        )
+        raise
+
     store = JobStore()
     await store.reconcile_on_startup()
     # Phase 2 / T1: one-shot scrub of any pre-existing plaintext tokens in
@@ -2365,12 +2385,170 @@ async def delete_wiki_cache(
 
 @app.get("/health")
 async def health_check():
-    """Health check endpoint for Docker and monitoring"""
+    """Health check endpoint for Docker and monitoring.
+
+    LIVENESS only — deliberately cheap and independent of job progress, so a
+    long (3-5h) generation never makes the container look 'unhealthy' and get
+    killed by Docker's HEALTHCHECK. Use /api/diagnostics for job/scheduler state.
+    """
     return {
         "status": "healthy",
         "timestamp": datetime.now().isoformat(),
         "service": "prelude-api"
     }
+
+
+# --- Version + diagnostics ---------------------------------------------------
+# On the Jenkins-hosted deploy there is no host shell (no docker exec/logs);
+# HTTP is the only operational window. /version is open (no secrets); the richer
+# /api/diagnostics is token-gated. Neither exposes secrets or raw logs.
+
+_VERSION_CACHE: dict = {}
+
+
+def _cli_version(cmd):
+    """Best-effort `<tool> --version`, memoized. None if the tool is absent."""
+    key = cmd[0]
+    if key in _VERSION_CACHE:
+        return _VERSION_CACHE[key]
+    import subprocess as _sp
+    val = None
+    try:
+        out = _sp.run(cmd, capture_output=True, text=True, timeout=5)
+        text = (out.stdout or out.stderr or "").strip()
+        val = text.splitlines()[0] if text else None
+    except Exception:
+        val = None
+    _VERSION_CACHE[key] = val
+    return val
+
+
+def _app_version():
+    if "app" in _VERSION_CACHE:
+        return _VERSION_CACHE["app"]
+    val = "unknown"
+    try:
+        import tomllib
+        p = os.path.join(os.path.dirname(__file__), "pyproject.toml")
+        with open(p, "rb") as f:
+            val = tomllib.load(f).get("project", {}).get("version", "unknown")
+    except Exception:
+        pass
+    _VERSION_CACHE["app"] = val
+    return val
+
+
+def _version_payload():
+    import platform as _pf
+    return {
+        "app": _app_version(),
+        "python": _pf.python_version(),
+        "claude_cli": _cli_version(["claude", "--version"]),
+        "git": _cli_version(["git", "--version"]),
+        "node_env": os.environ.get("NODE_ENV"),
+        "tz": os.environ.get("TZ") or str(datetime.now().astimezone().tzinfo),
+    }
+
+
+@app.get("/version")
+async def version_info():
+    """Open: what is actually running (versions only, no secrets) — answers
+    'is the deployed build what I expect?' without host access."""
+    return _version_payload()
+
+
+def _diag_gate(request: Request) -> None:
+    """Gate /api/diagnostics with a shared token when configured
+    (PRELUDE_DIAG_TOKEN, falling back to PRELUDE_CONFLICT_TOKEN), sent as the
+    X-Prelude-Diag-Token header. If no token is configured the endpoint is open
+    (dev); on a shared host, set the token."""
+    expected = (os.environ.get("PRELUDE_DIAG_TOKEN")
+                or os.environ.get("PRELUDE_CONFLICT_TOKEN"))
+    if expected and request.headers.get("X-Prelude-Diag-Token") != expected:
+        raise HTTPException(status_code=403,
+                            detail="Invalid or missing diagnostics token.")
+
+
+@app.get("/api/diagnostics")
+async def diagnostics(request: Request):
+    """Token-gated runtime status — the HTTP 'remote shell' for a host with no
+    SSH. Versions, tool presence, active jobs (+ safe_to_redeploy for the deploy
+    job), Auto Correction schedule state, conflict counts, storage/disk usage.
+    No secrets, no raw logs."""
+    _diag_gate(request)
+    store = _get_store()
+    out: dict = {"status": "ok", "timestamp": datetime.now().isoformat()}
+    out["versions"] = _version_payload()
+    out["claude_cli_present"] = bool(out["versions"].get("claude_cli"))
+    out["git_present"] = bool(out["versions"].get("git"))
+
+    # Active jobs + a safe-to-redeploy signal the Jenkins deploy job can poll
+    # (don't redeploy mid-generation). RATE_LIMITED jobs resume cleanly next
+    # launch, so they don't block a redeploy.
+    try:
+        from api.job_model import JobStatus as _JS
+        running = len(await store.list_jobs(status=_JS.RUNNING, limit=500))
+        pending = len(await store.list_jobs(status=_JS.PENDING, limit=500))
+        rate_limited = len(await store.list_jobs(status=_JS.RATE_LIMITED, limit=500))
+        out["jobs"] = {
+            "running": running, "pending": pending, "rate_limited": rate_limited,
+            "active_total": running + pending + rate_limited,
+        }
+        out["safe_to_redeploy"] = (running == 0)
+    except Exception as e:
+        out["jobs"] = {"error": str(e)}
+
+    # Auto Correction schedule state (enabled / cron / last + next fire)
+    try:
+        sched = await _find_auto_correction_schedule(store)
+        if sched is None:
+            out["auto_correction"] = {"enabled": False}
+        else:
+            ac = {"enabled": True, "cron": sched.cron,
+                  "last_fired": sched.last_fired}
+            try:
+                from croniter import croniter
+                base = (datetime.fromisoformat(sched.last_fired)
+                        if sched.last_fired else datetime.now().astimezone())
+                ac["next_run"] = croniter(sched.cron, base).get_next(datetime).isoformat()
+            except Exception:
+                pass
+            out["auto_correction"] = ac
+    except Exception as e:
+        out["auto_correction"] = {"error": str(e)}
+
+    try:
+        out["conflicts"] = await store.conflict_summary()
+    except Exception as e:
+        out["conflicts"] = {"error": str(e)}
+
+    # Storage / disk — filesystem free space is the real "will it fill the host"
+    # guardrail; per-dir counts are cheap (os.scandir), unlike a full du.
+    try:
+        import shutil as _sh
+        root = get_prelude_default_root_path()
+        du = _sh.disk_usage(root) if os.path.isdir(root) else None
+        db_path = os.environ.get("PRELUDE_DB_PATH", os.path.join(root, "jobs.db"))
+
+        def _count(d):
+            try:
+                return sum(1 for _ in os.scandir(d))
+            except Exception:
+                return None
+
+        out["storage"] = {
+            "prelude_root": root,
+            "disk_total_gb": round(du.total / 2**30, 2) if du else None,
+            "disk_free_gb": round(du.free / 2**30, 2) if du else None,
+            "jobs_db_mb": (round(os.path.getsize(db_path) / 2**20, 2)
+                           if os.path.isfile(db_path) else None),
+            "wiki_count": _count(os.path.join(root, "wikicache")),
+            "clone_count": _count(os.path.join(root, "clones")),
+        }
+    except Exception as e:
+        out["storage"] = {"error": str(e)}
+
+    return out
 
 @app.get("/")
 async def root():
