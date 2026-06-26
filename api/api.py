@@ -2053,7 +2053,8 @@ async def wiki_skill_package(
 ):
     """Return a pre-configured skill ZIP for the given wiki key.
 
-    The ZIP contains SKILL.md, config.env (pre-filled), and scripts/sync.sh.
+    The ZIP contains SKILL.md, config.env (pre-filled), and
+    scripts/{sync.sh, report-conflict.sh} (both executable).
     server_url should be the origin confirmed by the user in the download modal
     (pre-filled from window.location.origin on the frontend).
     """
