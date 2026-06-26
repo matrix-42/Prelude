@@ -173,6 +173,21 @@ def test_parse_llm_json_handles_preamble():
     assert out == {"to_update": []}
 
 
+def test_parse_llm_json_handles_trailing_prose():
+    """LLM sometimes emits the JSON then a trailing explanation (whose own
+    braces broke the old first-{/last-} fallback with 'Extra data'). The
+    first JSON value must still be recovered. (Live conflict-reconcile bug.)
+    """
+    text = '{"verdict": "fix", "mode": "replace"}\n\nNote: I changed {this} section.'
+    out = _parse_llm_json(text)
+    assert out == {"verdict": "fix", "mode": "replace"}
+
+
+def test_parse_llm_json_handles_preamble_and_trailing():
+    text = 'Here is the result:\n{"verdict": "no_discrepancy"}\nDone.'
+    assert _parse_llm_json(text) == {"verdict": "no_discrepancy"}
+
+
 def test_parse_llm_json_raises_on_unparseable():
     with pytest.raises(json.JSONDecodeError):
         _parse_llm_json("totally not json")
@@ -590,6 +605,54 @@ async def test_pull_called_before_baseline(repo, store, monkeypatch):
 
     assert len(pull_calls) == 1
     assert pull_calls[0] == str(repo)
+
+
+async def test_stale_update_reuses_onboarding_token_from_secret_store(repo, store, monkeypatch):
+    """CRITICAL (branch-identity + token-in-loop): the GitHub token entered at
+    onboarding is stored ENCRYPTED under the wiki's 5-part repo_key, and the
+    STALE_UPDATE run MUST reuse THAT token for the private `git pull` — looked
+    up by the SAME 5-part repo_key. A key mismatch (the bug class the rm-4-part
+    change closes) would silently drop the token and break private pulls.
+
+    Verifies: token stored at generate-time under make_repo_key(...,branch) is
+    decrypted from the secret store and handed to the pull at stale-update time,
+    even though the STALE_UPDATE job params carry NO token.
+    """
+    from cryptography.fernet import Fernet
+    monkeypatch.setenv("PRELUDE_SECRET_KEY", Fernet.generate_key().decode())
+    from api import secret_store
+
+    ONBOARD_TOKEN = "ghp_onboarding_secret_xyz"
+    # Onboarding/generate stores the token encrypted under the 5-part repo_key.
+    repo_key = make_repo_key(REPO_TYPE, OWNER, REPO, LANG, "main")
+    await store.put_secret_ct(repo_key, "token", secret_store.encrypt(ONBOARD_TOKEN))
+
+    # Capture the token actually handed to the pull.
+    seen: dict = {}
+
+    def fake_pull(path, *, token=None, repo_type="github"):
+        seen["token"] = token
+        return PullStatus.OK
+
+    monkeypatch.setattr(su_mod, "_git_pull", fake_pull)
+
+    sha = _commit(repo, {"src/auth.py": "x\n"}, "init")
+    _seed_wiki(baseline_sha=sha,
+               pages_with_sources={"auth": ["src/auth.py"]},
+               pages_with_content={"auth": "# Auth\n\nbody\n"})
+    # _create_job uses repo_key == the 5-part key above and carries NO token in params.
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    _stub_llm(monkeypatch, [])
+
+    await handle_stale_update(await store.get_job(job.job_id), store)
+
+    # The exact onboarding token was decrypted from the secret store (under the
+    # matching 5-part repo_key) and passed to the pull — NOT None.
+    assert seen.get("token") == ONBOARD_TOKEN, (
+        "STALE_UPDATE did not reuse the onboarding token from the secret store "
+        f"(got {seen.get('token')!r}); private-repo pulls would fail"
+    )
 
 
 async def test_pull_failure_does_not_block_run(repo, store, monkeypatch):

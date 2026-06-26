@@ -255,18 +255,26 @@ def _strip_json_fence(text: str) -> str:
 
 
 def _parse_llm_json(text: str) -> dict:
-    """Parse the LLM's JSON output, tolerating common output noise."""
+    """Parse the LLM's JSON output, tolerating common output noise.
+
+    Handles: code fences, a leading sentence before the JSON, AND trailing
+    prose after the JSON object (or a second object) — the latter two are
+    why a naive `json.loads` raises "Extra data". We decode the FIRST JSON
+    value starting at the first `{` and ignore anything after it.
+    """
     text = _strip_json_fence(text)
-    # Some models prepend a sentence then the JSON. Find the first `{`
-    # and last matching `}` if direct parsing fails.
     try:
         return json.loads(text)
     except json.JSONDecodeError:
         first = text.find("{")
-        last = text.rfind("}")
-        if first == -1 or last == -1 or last <= first:
+        if first == -1:
             raise
-        return json.loads(text[first:last + 1])
+        # raw_decode parses one JSON value and returns where it ended,
+        # tolerating trailing prose / a second object / braces in prose.
+        obj, _end = json.JSONDecoder().raw_decode(text[first:])
+        if not isinstance(obj, dict):
+            raise ValueError("LLM JSON root is not an object")
+        return obj
 
 
 # ---------------------------------------------------------------------------
