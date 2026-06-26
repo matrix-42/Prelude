@@ -56,12 +56,12 @@ async def test_orchestrator_raises_when_all_modules_produce_zero_pages(
 
     request = WikiGenerateRequest(
         owner="acme", repo="thing", repo_type="local",
-        local_path=str(tmp_path / "src"), language="en",
+        local_path=str(tmp_path / "src"), language="en", branch="main",
         provider="claude-code-subscription",
     )
     job = WikiJob(
         job_id="t1", status=JobStatus.GENERATING_PAGES,
-        owner="acme", repo="thing", repo_type="local", language="en",
+        owner="acme", repo="thing", repo_type="local", language="en", branch="main",
     )
     modules = [
         {"name": "m1", "display_name": "m1", "tier": "small", "path": "m1",
@@ -117,12 +117,12 @@ async def test_orchestrator_succeeds_when_at_least_one_module_produces_pages(
 
     request = WikiGenerateRequest(
         owner="acme", repo="thing", repo_type="local",
-        local_path=str(tmp_path / "src"), language="en",
+        local_path=str(tmp_path / "src"), language="en", branch="main",
         provider="claude-code-subscription",
     )
     job = WikiJob(
         job_id="t2", status=JobStatus.GENERATING_PAGES,
-        owner="acme", repo="thing", repo_type="local", language="en",
+        owner="acme", repo="thing", repo_type="local", language="en", branch="main",
     )
     modules = [
         {"name": "ok", "display_name": "ok", "tier": "small", "path": "ok",
@@ -187,12 +187,12 @@ async def test_orchestrator_propagates_rate_limit_error_from_module(
 
     request = WikiGenerateRequest(
         owner="acme", repo="thing", repo_type="local",
-        local_path=str(tmp_path / "src"), language="en",
+        local_path=str(tmp_path / "src"), language="en", branch="main",
         provider="claude-code-subscription",
     )
     job = WikiJob(
         job_id="t", status=JobStatus.GENERATING_PAGES,
-        owner="acme", repo="thing", repo_type="local", language="en",
+        owner="acme", repo="thing", repo_type="local", language="en", branch="main",
     )
     modules = [
         {"name": "first", "display_name": "first", "tier": "small",
@@ -241,12 +241,12 @@ async def test_orchestrator_propagates_retryable_error_from_module(
 
     request = WikiGenerateRequest(
         owner="acme", repo="thing", repo_type="local",
-        local_path=str(tmp_path / "src"), language="en",
+        local_path=str(tmp_path / "src"), language="en", branch="main",
         provider="claude-code-subscription",
     )
     job = WikiJob(
         job_id="t", status=JobStatus.GENERATING_PAGES,
-        owner="acme", repo="thing", repo_type="local", language="en",
+        owner="acme", repo="thing", repo_type="local", language="en", branch="main",
     )
     modules = [
         {"name": "m", "display_name": "m", "tier": "small", "path": "m",
@@ -292,7 +292,7 @@ async def test_orchestrator_still_records_per_module_failure_for_other_errors(
         _legacy_jobs[legacy_id] = WikiJob(
             job_id=legacy_id, status=LS.COMPLETED,
             owner="acme", repo=params["repo"], repo_type="local",
-            language="en", pages_completed=2,
+            language="en", branch="main", pages_completed=2,
         )
     monkeypatch.setattr(
         "api.jobs.generate_wiki._generate_single_repo", fake_single_repo,
@@ -300,12 +300,12 @@ async def test_orchestrator_still_records_per_module_failure_for_other_errors(
 
     request = WikiGenerateRequest(
         owner="acme", repo="thing", repo_type="local",
-        local_path=str(tmp_path / "src"), language="en",
+        local_path=str(tmp_path / "src"), language="en", branch="main",
         provider="claude-code-subscription",
     )
     job = WikiJob(
         job_id="t", status=JobStatus.GENERATING_PAGES,
-        owner="acme", repo="thing", repo_type="local", language="en",
+        owner="acme", repo="thing", repo_type="local", language="en", branch="main",
     )
     modules = [
         {"name": "ok", "display_name": "ok", "tier": "small", "path": "ok",
@@ -344,12 +344,12 @@ async def test_orchestrator_no_modules_to_generate_does_not_raise(
 
     request = WikiGenerateRequest(
         owner="acme", repo="thing", repo_type="local",
-        local_path=str(tmp_path / "src"), language="en",
+        local_path=str(tmp_path / "src"), language="en", branch="main",
         provider="claude-code-subscription",
     )
     job = WikiJob(
         job_id="t3", status=JobStatus.GENERATING_PAGES,
-        owner="acme", repo="thing", repo_type="local", language="en",
+        owner="acme", repo="thing", repo_type="local", language="en", branch="main",
     )
     modules = [
         {"name": "tiny", "display_name": "tiny", "tier": "skip", "path": "tiny",

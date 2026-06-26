@@ -31,8 +31,8 @@ LANG = "en"
 
 
 def _write_manifest(pages):
-    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
-    path = wiki_storage.get_manifest_path(OWNER, REPO, REPO_TYPE, LANG)
+    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
+    path = wiki_storage.get_manifest_path(OWNER, REPO, REPO_TYPE, LANG, "main")
     manifest = {
         "wiki_structure": {"id": REPO, "title": REPO, "pages": pages},
         "repo": {"owner": OWNER, "repo": REPO, "type": REPO_TYPE},
@@ -42,7 +42,7 @@ def _write_manifest(pages):
 
 
 def _write_multi_module(modules):
-    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     os.makedirs(storage_dir, exist_ok=True)
     with open(os.path.join(storage_dir, "generation.yaml"),
               "w", encoding="utf-8") as f:
@@ -64,14 +64,13 @@ def test_pages_affected_by_corrupt_manifest_returns_empty_set():
     `pages_affected_by` must return an empty set rather than raising or
     leaking the JSON parse error.
     """
-    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
-    path = wiki_storage.get_manifest_path(OWNER, REPO, REPO_TYPE, LANG)
+    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
+    path = wiki_storage.get_manifest_path(OWNER, REPO, REPO_TYPE, LANG, "main")
     with open(path, "w", encoding="utf-8") as f:
         f.write("{not valid json")
 
     result = wiki_storage.pages_affected_by(
-        OWNER, REPO, REPO_TYPE, LANG, ["src/auth.py"],
-    )
+        OWNER, REPO, REPO_TYPE, LANG, ["src/auth.py"], "main")
     assert result == set()
 
 
@@ -95,8 +94,7 @@ def test_pages_affected_by_cross_module_fan_out():
     })
 
     result = wiki_storage.pages_affected_by(
-        OWNER, REPO, REPO_TYPE, LANG, ["src/api.py"],
-    )
+        OWNER, REPO, REPO_TYPE, LANG, ["src/api.py"], "main")
     assert result == {"webservice__ctrl", "coordinator__sched"}, (
         f"expected fan-out across modules; got {result}"
     )
@@ -115,7 +113,7 @@ def test_pages_affected_by_does_not_substring_match():
     ])
     result = wiki_storage.pages_affected_by(
         OWNER, REPO, REPO_TYPE, LANG,
-        ["src/auth.py.bak", "src/au"],  # near-misses
+        ["src/auth.py.bak", "src/au"], "main",  # near-misses
     )
     assert result == set()
 
@@ -130,8 +128,7 @@ def test_pages_affected_by_does_not_prefix_match_directories():
     ])
     result = wiki_storage.pages_affected_by(
         OWNER, REPO, REPO_TYPE, LANG,
-        ["src/auth/__init__.py", "src/", "src"],
-    )
+        ["src/auth/__init__.py", "src/", "src"], "main")
     assert result == set()
 
 
@@ -145,8 +142,7 @@ def test_pages_affected_by_empty_pages_array_returns_empty():
     """
     _write_manifest(pages=[])
     result = wiki_storage.pages_affected_by(
-        OWNER, REPO, REPO_TYPE, LANG, ["src/anything.py"],
-    )
+        OWNER, REPO, REPO_TYPE, LANG, ["src/anything.py"], "main")
     assert result == set()
 
 
@@ -165,7 +161,7 @@ def test_pages_affected_by_partial_multi_module_corruption():
         "webservice": [{"id": "ctrl", "filePaths": ["webservice/ctrl.py"]}],
     })
     # Corrupt a second module's manifest.
-    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     bad_dir = os.path.join(storage_dir, "modules", "broken")
     os.makedirs(bad_dir, exist_ok=True)
     with open(os.path.join(bad_dir, "manifest.json"),
@@ -173,6 +169,5 @@ def test_pages_affected_by_partial_multi_module_corruption():
         f.write("{not json")
 
     result = wiki_storage.pages_affected_by(
-        OWNER, REPO, REPO_TYPE, LANG, ["webservice/ctrl.py"],
-    )
+        OWNER, REPO, REPO_TYPE, LANG, ["webservice/ctrl.py"], "main")
     assert result == {"webservice__ctrl"}

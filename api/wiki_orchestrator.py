@@ -190,8 +190,15 @@ async def _generate_module(
 
     module_name = module["name"]
     module_path = str(Path(repo_path) / module["path"])
+    # The module sub-wiki inherits the PARENT's resolved branch so its
+    # storage key is 5-part (branch-aware) and the override below matches
+    # the sub-job's branch-threaded storage calls. The module sub-job does
+    # NOT re-resolve a branch (it's a local path), so this is the single
+    # source of truth for the module's branch identity.
+    parent_branch = getattr(parent_job, "branch", None) or getattr(request, "branch", None)
     flat_key = wiki_storage.make_module_key(
-        request.repo_type, request.owner, request.repo, module_name, request.language
+        request.repo_type, request.owner, request.repo, module_name,
+        request.language, parent_branch,
     )
     nested = wiki_root / "modules" / module_name
     nested.mkdir(parents=True, exist_ok=True)
@@ -209,6 +216,9 @@ async def _generate_module(
         "provider": request.provider,
         "model": request.model,
         "language": request.language,
+        # Carry the parent branch so every storage call in the module
+        # sub-job threads it → 5-part key → hits the override above.
+        "branch": parent_branch,
         "page_count": _page_count_hint(module),
         "__legacy_job_id": legacy_id,
     }

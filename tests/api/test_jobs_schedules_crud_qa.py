@@ -130,7 +130,7 @@ async def test_list_jobs_respects_limit(client, app, store):
     app.state.store = store
     # Seed 5 jobs across distinct repo_keys (idempotency would coalesce same-params).
     for i in range(5):
-        rk = make_repo_key("local", "alice", f"r{i}", "en")
+        rk = make_repo_key("local", "alice", f"r{i}", "en", "main")
         await _seed_job(store, {**PARAMS_A, "repo": f"r{i}"}, repo_key=rk)
 
     resp = await client.get("/api/jobs?limit=3")

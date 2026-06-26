@@ -183,6 +183,7 @@ def _save_manifest(job: WikiJob, request: Optional[WikiGenerateRequest] = None):
             git=job.git_info,
             guidance_used=job.guidance_used,
             file_filters=file_filters,
+            branch=getattr(job, "branch", None),
         )
     except Exception as e:
         logger.error(f"Failed to save manifest: {e}")
@@ -280,6 +281,7 @@ def _save_page_md(job: WikiJob, page_id: str, content: str):
         wiki_storage.save_page(
             job.owner, job.repo, job.repo_type, job.language,
             page_id=page_id, content=content,
+            branch=getattr(job, "branch", None),
         )
     except Exception as e:
         logger.error(f"Failed to save page {page_id}: {e}")
@@ -413,6 +415,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                     "included_dirs": request.included_dirs,
                     "included_files": request.included_files,
                 },
+                branch=getattr(job, "branch", None),
             )
             job.status = JobStatus.COMPLETED
             job.progress_pct = 1.0
@@ -488,7 +491,8 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             # Read manifest.json directly — NOT the synthesizing read_manifest()
             # which scans pages on disk and returns the wrong page count on resume.
             _manifest_path = wiki_storage.get_manifest_path(
-                job.owner, job.repo, job.repo_type, job.language
+                job.owner, job.repo, job.repo_type, job.language,
+                getattr(job, "branch", None),
             )
             manifest: Optional[Dict[str, Any]] = None
             if os.path.isfile(_manifest_path):
@@ -507,7 +511,8 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                     for page in wiki_structure["pages"]:
                         pid = page["id"]
                         content = wiki_storage.read_page(
-                            job.owner, job.repo, job.repo_type, job.language, pid
+                            job.owner, job.repo, job.repo_type, job.language, pid,
+                            getattr(job, "branch", None),
                         )
                         if content and len(content) >= _MIN_PAGE_CHARS_BY_TIER.get(job.tier, MIN_PAGE_CHARS):
                             page["content"] = content
@@ -550,6 +555,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                             if p["id"] not in required_synthesis
                             and not wiki_storage.has_revised_marker(
                                 job.owner, job.repo, job.repo_type, job.language, p["id"],
+                                getattr(job, "branch", None),
                             )
                         ]
                         if not missing_synth and not unmarked:
@@ -864,6 +870,7 @@ async def start_generation(request: WikiGenerateRequest) -> str:
         provider=request.provider,
         model=request.model,
         language=request.language,
+        branch=request.branch,  # Phase 3: branch is part of wiki identity
         tier=request.tier,
         created_at=time.time(),
         updated_at=time.time(),

@@ -108,7 +108,7 @@ async def test_run_multi_module_wiki_creates_no_extra_job_rows(db_path,
     store = JobStore(db_path=str(db_path))
     parent = await store.create_job(
         job_type=JobType.GENERATE_WIKI,
-        repo_key=make_repo_key("local", "alice", "monorepo", "en"),
+        repo_key=make_repo_key("local", "alice", "monorepo", "en", "main"),
         trigger=TriggerType.MANUAL, priority=Priority.HIGH,
         provider="claude-code-subscription",
         params={"owner": "alice", "repo": "monorepo", "repo_type": "local",
@@ -166,7 +166,7 @@ async def test_generate_module_propagates_cancelled_error(monkeypatch):
 
     request = WikiGenerateRequest(
         owner="alice", repo="monorepo", repo_type="local",
-        local_path="/tmp/x", language="en",
+        local_path="/tmp/x", language="en", branch="main",
     )
     with pytest.raises(asyncio.CancelledError):
         await _generate_module(
@@ -198,7 +198,7 @@ async def test_generate_module_returns_failed_on_other_exception(monkeypatch):
                 "content_pages": 3},
         request=WikiGenerateRequest(
             owner="alice", repo="monorepo", repo_type="local",
-            local_path="/tmp/x", language="en",
+            local_path="/tmp/x", language="en", branch="main",
         ),
         repo_path="/tmp/x", wiki_root=Path("/tmp/r"),
     )

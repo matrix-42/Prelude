@@ -8,7 +8,7 @@ Post-processing for generated wiki pages.
 import logging
 import os
 import re
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 
 from api import wiki_storage
 
@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 def backfill_cross_links(
     owner: str, repo: str, repo_type: str, language: str,
     page_catalog: Dict[str, tuple],
+    branch: Optional[str] = None,
 ) -> int:
     """
     Scan each .md page file for mentions of other module names or page titles
@@ -29,7 +30,7 @@ def backfill_cross_links(
     Returns:
         Number of links inserted across all pages
     """
-    manifest = wiki_storage.read_manifest(owner, repo, repo_type, language)
+    manifest = wiki_storage.read_manifest(owner, repo, repo_type, language, branch)
     if not manifest:
         return 0
 
@@ -51,7 +52,7 @@ def backfill_cross_links(
         service_to_link[service_name] = f"[{title}](./{pid}.md)"
 
     total_links = 0
-    pages_dir = wiki_storage.get_pages_dir(owner, repo, repo_type, language)
+    pages_dir = wiki_storage.get_pages_dir(owner, repo, repo_type, language, branch)
 
     for p in pages:
         pid = p["id"]
@@ -171,6 +172,7 @@ def _extract_page_summary(page_md: str, desc_fallback: str = "") -> str:
 
 def generate_index_page(
     owner: str, repo: str, repo_type: str, language: str,
+    branch: Optional[str] = None,
 ) -> str:
     """
     Generate an INDEX.md page from the manifest and page summaries.
@@ -182,7 +184,7 @@ def generate_index_page(
       2. First real paragraph of the page markdown (skipping frontmatter,
          `<details>`, blockquote banners, tables, and LLM-narration prefixes).
     """
-    manifest = wiki_storage.read_manifest(owner, repo, repo_type, language)
+    manifest = wiki_storage.read_manifest(owner, repo, repo_type, language, branch)
     if not manifest:
         return ""
 
@@ -204,7 +206,7 @@ def generate_index_page(
         # Clean description from manifest wins unless it's suspiciously short.
         if desc and len(desc) > 20:
             return desc[:220].rstrip() + ("…" if len(desc) > 220 else "")
-        content = wiki_storage.read_page(owner, repo, repo_type, language, page["id"])
+        content = wiki_storage.read_page(owner, repo, repo_type, language, page["id"], branch)
         return _extract_page_summary(content or "", desc)
 
     if sections:
@@ -248,6 +250,6 @@ def generate_index_page(
         lines.append("")
 
     content = '\n'.join(lines)
-    wiki_storage.save_page(owner, repo, repo_type, language, "INDEX", content)
+    wiki_storage.save_page(owner, repo, repo_type, language, "INDEX", content, branch)
     logger.info(f"Generated INDEX.md: {len(content)} chars")
     return content

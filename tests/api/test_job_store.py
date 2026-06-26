@@ -30,7 +30,7 @@ from api.job_store import JobStore, POISON_PILL_CAP, RETRY_MAX
 pytestmark = pytest.mark.api
 
 
-REPO = make_repo_key("local", "alice", "myrepo", "en")
+REPO = make_repo_key("local", "alice", "myrepo", "en", "main")
 PROVIDER = "claude-code-subscription"
 PARAMS = {"owner": "alice", "repo": "myrepo", "repo_type": "local",
           "language": "en", "local_path": "/tmp/x", "provider": PROVIDER}
@@ -435,7 +435,7 @@ async def test_dequeue_next_priority_first(store):
     # Create a *different* repo so idempotency doesn't merge them.
     jobB = await store.create_job(
         job_type=JobType.GENERATE_WIKI,
-        repo_key=make_repo_key("local", "bob", "another", "en"),
+        repo_key=make_repo_key("local", "bob", "another", "en", "main"),
         trigger=TriggerType.MANUAL, priority=Priority.URGENT,
         provider=PROVIDER, params={**PARAMS, "owner": "bob", "repo": "another"},
     )

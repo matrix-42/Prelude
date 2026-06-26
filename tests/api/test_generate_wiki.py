@@ -37,7 +37,7 @@ from api.jobs.generate_wiki import (
 pytestmark = pytest.mark.api
 
 
-REPO = make_repo_key("local", "alice", "myrepo", "en")
+REPO = make_repo_key("local", "alice", "myrepo", "en", "main")
 PROVIDER = "claude-code-subscription"
 PARAMS = {
     "owner": "alice", "repo": "myrepo", "repo_type": "local",
@@ -216,13 +216,13 @@ def test_purge_repo_artifacts_deletes_and_recreates(tmp_path, monkeypatch):
     import api.wiki_storage as ws
     monkeypatch.setattr(ws, "_PRELUDE_ROOT", None, raising=False)
 
-    storage_dir = ws.get_storage_dir("alice", "myrepo", "local", "en")
+    storage_dir = ws.get_storage_dir("alice", "myrepo", "local", "en", "main")
     os.makedirs(storage_dir)
     sentinel = os.path.join(storage_dir, "page.md")
     open(sentinel, "w").close()
     assert os.path.isfile(sentinel)
 
-    _purge_repo_artifacts("local", "alice", "myrepo", "en")
+    _purge_repo_artifacts("local", "alice", "myrepo", "en", "main")
 
     assert os.path.isdir(storage_dir), "dir should be recreated"
     assert not os.path.isfile(sentinel), "old files should be gone"
@@ -234,9 +234,9 @@ def test_purge_repo_artifacts_idempotent_when_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(ws, "_PRELUDE_ROOT", None, raising=False)
 
     # Directory does not exist — should not raise
-    _purge_repo_artifacts("local", "alice", "norepo", "en")
+    _purge_repo_artifacts("local", "alice", "norepo", "en", "main")
 
-    storage_dir = ws.get_storage_dir("alice", "norepo", "local", "en")
+    storage_dir = ws.get_storage_dir("alice", "norepo", "local", "en", "main")
     assert os.path.isdir(storage_dir), "dir should be created even if it was missing"
 
 

@@ -142,9 +142,11 @@ def _sources_to_repo_relative(page_id: str, sources: list) -> list:
 # Manifest-side state helpers
 # ---------------------------------------------------------------------------
 
-def _read_manifest_raw(repo_type, owner, repo, language) -> dict:
-    """Return manifest.json contents as a dict, or {} if missing/corrupt."""
-    path = wiki_storage.get_manifest_path(owner, repo, repo_type, language)
+def _read_manifest_raw(repo_type, owner, repo, language, branch=None) -> dict:
+    """Return manifest.json contents as a dict, or {} if missing/corrupt.
+
+    Branch-aware: reads from the 5-part (repo, branch) storage dir."""
+    path = wiki_storage.get_manifest_path(owner, repo, repo_type, language, branch)
     if not os.path.isfile(path):
         return {}
     try:
@@ -155,8 +157,8 @@ def _read_manifest_raw(repo_type, owner, repo, language) -> dict:
         return {}
 
 
-def _write_manifest_raw(repo_type, owner, repo, language, manifest: dict) -> None:
-    path = wiki_storage.get_manifest_path(owner, repo, repo_type, language)
+def _write_manifest_raw(repo_type, owner, repo, language, manifest: dict, branch=None) -> None:
+    path = wiki_storage.get_manifest_path(owner, repo, repo_type, language, branch)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
 
@@ -186,7 +188,7 @@ def _baseline_commit(repo_type, owner, repo, language, branch=None) -> str | Non
                 return commit
         except Exception:
             pass
-    m = _read_manifest_raw(repo_type, owner, repo, language)
+    m = _read_manifest_raw(repo_type, owner, repo, language, branch)
     git_m = m.get("git") or {}
     sha = git_m.get("commit_sha") or git_m.get("commit")
     if sha:

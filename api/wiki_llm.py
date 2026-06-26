@@ -40,6 +40,7 @@ def _round_cache_read(job, page_id: str, name: str) -> Optional[str]:
     return wiki_storage.read_round_cache(
         job.owner, job.repo, job.repo_type, job.language,
         page_id, name, min_chars=ROUND_FLOORS.get(name, 0),
+        branch=getattr(job, "branch", None),
     )
 
 
@@ -51,6 +52,7 @@ def _round_cache_save(job, page_id: str, name: str, content: str) -> None:
     wiki_storage.save_round_cache(
         job.owner, job.repo, job.repo_type, job.language,
         page_id, name, content,
+        branch=getattr(job, "branch", None),
     )
 
 
@@ -623,6 +625,7 @@ async def generate_cross_references(
         """Skip a synthesis page if it's already saved on disk with full content."""
         existing = wiki_storage.read_page(
             job.owner, job.repo, job.repo_type, job.language, synth_id,
+            getattr(job, "branch", None),
         )
         if existing and len(existing) >= MIN_PAGE_CHARS:
             # Ensure it's tracked in job state (in case this is a resume).
@@ -786,12 +789,14 @@ async def generate_cross_references(
     from api.wiki_postprocess import generate_index_page, backfill_cross_links
     job.current_step = "Generating INDEX"
     job.updated_at = __import__('time').time()
-    generate_index_page(job.owner, job.repo, job.repo_type, job.language)
+    generate_index_page(job.owner, job.repo, job.repo_type, job.language,
+                        getattr(job, "branch", None))
 
     # Backfill cross-links across all pages
     if page_catalog:
         job.current_step = "Backfilling cross-links"
-        backfill_cross_links(job.owner, job.repo, job.repo_type, job.language, page_catalog)
+        backfill_cross_links(job.owner, job.repo, job.repo_type, job.language,
+                             page_catalog, getattr(job, "branch", None))
 
     logger.info(f"[{job_id}] Cross-reference generation complete")
 
@@ -819,6 +824,7 @@ async def _generate_data_aggregation_page(
     # Idempotency — skip if already saved with full content.
     existing = wiki_storage.read_page(
         job.owner, job.repo, job.repo_type, job.language, agg_page_id,
+        getattr(job, "branch", None),
     )
     if existing and len(existing) >= MIN_PAGE_CHARS:
         if agg_page_id not in job.pages:
@@ -980,6 +986,7 @@ async def _revise_all_pages(
         # is touched after a successful revise write below).
         if wiki_storage.has_revised_marker(
             job.owner, job.repo, job.repo_type, job.language, pid,
+            getattr(job, "branch", None),
         ):
             logger.info(f"[{job_id}] Skipping already-revised page: {ps.title}")
             revised_count += 1
@@ -1030,6 +1037,7 @@ async def _revise_all_pages(
             wiki_storage.touch_revised_marker(
                 job.owner, job.repo, job.repo_type, job.language, pid,
                 reason="skipped:no-neighbors",
+                branch=getattr(job, "branch", None),
             )
             skipped_no_neighbors += 1
             continue
@@ -1063,6 +1071,7 @@ async def _revise_all_pages(
                 _save_page_md(job, pid, revised_content)
                 wiki_storage.touch_revised_marker(
                     job.owner, job.repo, job.repo_type, job.language, pid,
+                    branch=getattr(job, "branch", None),
                 )
                 revised_count += 1
                 logger.info(f"[{job_id}] Revised {ps.title}: {len(revised_content)} chars (was {len(ps.content)})")

@@ -33,7 +33,7 @@ from api import jobs as jobs_pkg
 pytestmark = pytest.mark.api
 
 
-REPO = make_repo_key("local", "alice", "myrepo", "en")
+REPO = make_repo_key("local", "alice", "myrepo", "en", "main")
 PROVIDER = "claude-code-subscription"
 PARAMS = {"owner": "alice", "repo": "myrepo", "repo_type": "local",
           "language": "en", "local_path": "/tmp/x", "provider": PROVIDER}
@@ -297,7 +297,7 @@ async def test_provider_lock_serializes_llm_jobs(
     # Different repo so idempotency doesn't collide.
     job_b = await store.create_job(
         job_type=JobType.GENERATE_WIKI,
-        repo_key=make_repo_key("local", "bob", "another", "en"),
+        repo_key=make_repo_key("local", "bob", "another", "en", "main"),
         trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
         provider=PROVIDER,
         params={**PARAMS, "owner": "bob", "repo": "another"},

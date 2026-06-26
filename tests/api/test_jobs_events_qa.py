@@ -24,7 +24,7 @@ from api.job_store import JobStore
 pytestmark = pytest.mark.api
 
 
-REPO = make_repo_key("local", "alice", "myrepo", "en")
+REPO = make_repo_key("local", "alice", "myrepo", "en", "main")
 PROVIDER = "claude-code-subscription"
 PARAMS = {"owner": "alice", "repo": "myrepo", "repo_type": "local",
           "language": "en", "local_path": "/tmp/x", "provider": PROVIDER}

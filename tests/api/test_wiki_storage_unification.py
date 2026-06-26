@@ -19,15 +19,14 @@ OWNER = "alice"
 REPO = "myrepo"
 REPO_TYPE = "local"
 LANG = "en"
-# These tests target the low-level wiki_storage helpers, which still
-# accept 4-part keys for migration callers. `list_all_wikis` surfaces
-# both 4-part and 5-part dirs (with branch=null for the former); the
-# tests assert the classification logic, not the FE delete flow.
+# These tests target the low-level wiki_storage helpers. All keys are
+# 5-part branch-aware (make_repo_key requires a branch); list_all_wikis
+# surfaces only 5-part dirs.
 BRANCH = "main"
 
 
 def _storage_dir() -> str:
-    return wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    return wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
 
 
 def _write_gen_yaml(storage_dir: str, content: dict) -> None:
@@ -81,7 +80,7 @@ class TestIsMultiModuleStorage:
 class TestLoadWikiState:
     def test_reads_from_generation_yaml(self):
         d = _storage_dir()
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         _write_gen_yaml(d, {
             "type": "single_module",
             "stale_update_state": {
@@ -95,7 +94,7 @@ class TestLoadWikiState:
     def test_returns_empty_when_only_manifest_json_exists(self):
         """No generation.yaml → {} (no manifest.json fallback after unification)."""
         d = _storage_dir()
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         _write_manifest(d, {
             "git": {"commit": "gen-sha"},
             "stale_update_state": {"last_run_commit": "from-manifest"},
@@ -105,13 +104,13 @@ class TestLoadWikiState:
 
     def test_returns_empty_dict_when_no_state_recorded(self):
         d = _storage_dir()
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         _write_gen_yaml(d, {"type": "single_module"})
         assert wiki_storage.load_wiki_state(d) == {}
 
     def test_returns_empty_dict_when_nothing_exists(self):
         d = _storage_dir()
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         assert wiki_storage.load_wiki_state(d) == {}
 
 
@@ -122,7 +121,7 @@ class TestLoadWikiState:
 class TestSaveWikiState:
     def test_writes_to_existing_generation_yaml(self):
         d = _storage_dir()
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         _write_gen_yaml(d, {"type": "single_module", "git": {"commit": "gen-sha"}})
 
         wiki_storage.save_wiki_state(d, {"last_run_commit": "new-sha", "last_run_at": "2026-01-02T00:00:00+00:00"})
@@ -135,7 +134,7 @@ class TestSaveWikiState:
     def test_creates_generation_yaml_when_absent(self):
         """save_wiki_state creates generation.yaml even when none exists."""
         d = _storage_dir()
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         assert not os.path.isfile(os.path.join(d, "generation.yaml"))
 
         wiki_storage.save_wiki_state(d, {"last_run_commit": "new-sha", "last_run_at": "2026-01-02T00:00:00+00:00"})
@@ -148,7 +147,7 @@ class TestSaveWikiState:
 
     def test_atomic_write_does_not_leave_tmp_file(self):
         d = _storage_dir()
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         _write_gen_yaml(d, {"type": "single_module"})
 
         wiki_storage.save_wiki_state(d, {"last_run_commit": "sha"})
@@ -163,7 +162,7 @@ class TestSaveWikiState:
 class TestListAllWikis:
     def test_all_wikis_classified_as_multi_module(self):
         """After unification all wikis report multi_module=True regardless of type field."""
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         d = _storage_dir()
         _write_manifest(d, {"wiki_structure": {"pages": []}, "git": {}})
         _write_gen_yaml(d, {"type": "single_module", "git": {}})
@@ -174,7 +173,7 @@ class TestListAllWikis:
         assert match["multi_module"] is True
 
     def test_multi_module_wiki_classified_correctly(self):
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         d = _storage_dir()
         _write_gen_yaml(d, {"type": "multi_module", "init": {}})
 
@@ -185,7 +184,7 @@ class TestListAllWikis:
 
     def test_legacy_multi_module_wiki_no_type_field_classified_correctly(self):
         """Old multi-module wiki without type field stays multi_module."""
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         d = _storage_dir()
         _write_gen_yaml(d, {"init": {"owner": OWNER, "repo": REPO}})
 
@@ -201,27 +200,27 @@ class TestListAllWikis:
 
 class TestBaselineViaGenerationYaml:
     def test_baseline_reads_from_generation_yaml(self):
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         d = _storage_dir()
         _write_gen_yaml(d, {
             "type": "single_module",
             "git": {"commit": "gen-sha"},
             "stale_update_state": {"last_run_commit": "run-sha"},
         })
-        assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG) == "run-sha"
+        assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG, BRANCH) == "run-sha"
 
     def test_baseline_falls_back_to_git_commit_in_gen_yaml(self):
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         d = _storage_dir()
         _write_gen_yaml(d, {"type": "single_module", "git": {"commit": "gen-sha"}})
-        assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG) == "gen-sha"
+        assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG, BRANCH) == "gen-sha"
 
     def test_record_stale_run_writes_to_generation_yaml(self):
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         d = _storage_dir()
         _write_gen_yaml(d, {"type": "single_module", "git": {"commit": "gen-sha"}})
 
-        _record_stale_run(REPO_TYPE, OWNER, REPO, LANG, "new-head")
+        _record_stale_run(REPO_TYPE, OWNER, REPO, LANG, "new-head", BRANCH)
 
         state = wiki_storage.load_wiki_state(d)
         assert state["last_run_commit"] == "new-head"
@@ -229,14 +228,14 @@ class TestBaselineViaGenerationYaml:
 
     def test_record_stale_run_lazy_migrates_old_wiki(self):
         """Old single-module wiki with no generation.yaml gets one on first record."""
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         d = _storage_dir()
         _write_manifest(d, {"git": {"commit": "gen-sha"}})
 
-        _record_stale_run(REPO_TYPE, OWNER, REPO, LANG, "new-head")
+        _record_stale_run(REPO_TYPE, OWNER, REPO, LANG, "new-head", BRANCH)
 
         assert os.path.isfile(os.path.join(d, "generation.yaml"))
-        assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG) == "new-head"
+        assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG, BRANCH) == "new-head"
 
 
 # ---------------------------------------------------------------------------
@@ -248,12 +247,12 @@ class TestSaveManifestWritesGenYaml:
         """_save_manifest writes git info and stale defaults to generation.yaml."""
         from api.wiki_generator import WikiJob, JobStatus, _save_manifest
 
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
 
         job = WikiJob(
             job_id="j1",
             status=JobStatus.GENERATING_PAGES,
-            owner=OWNER, repo=REPO, repo_type=REPO_TYPE, language=LANG,
+            owner=OWNER, repo=REPO, repo_type=REPO_TYPE, language=LANG, branch=BRANCH,
             wiki_structure={"id": REPO, "title": REPO, "pages": []},
             git_info={"commit": "abc123", "branch": "main"},
         )
@@ -272,7 +271,7 @@ class TestSaveManifestWritesGenYaml:
         existing generation.yaml (e.g. one with stale_update_state)."""
         from api.wiki_generator import WikiJob, JobStatus, _save_manifest
 
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         d = _storage_dir()
         _write_gen_yaml(d, {
             "type": "single_module",
@@ -283,7 +282,7 @@ class TestSaveManifestWritesGenYaml:
         job = WikiJob(
             job_id="j2",
             status=JobStatus.GENERATING_PAGES,
-            owner=OWNER, repo=REPO, repo_type=REPO_TYPE, language=LANG,
+            owner=OWNER, repo=REPO, repo_type=REPO_TYPE, language=LANG, branch=BRANCH,
             wiki_structure={"id": REPO, "title": REPO, "pages": []},
             git_info={"commit": "abc123", "branch": "main"},
         )
@@ -318,12 +317,12 @@ def _write_module_pages(storage_dir: str, mod: str, pages: dict) -> None:
 class TestReadFullWikiMultiNavFlattening:
     def test_single_synthetic_root_hoists_subsections(self):
         """Single-module wiki: subsections of the one module become rootSections."""
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         d = _storage_dir()
         _write_gen_yaml(d, {"init": {"owner": OWNER, "repo": REPO}})
         _write_module_pages(d, REPO, {"page-1": "# P1\n", "page-2": "# P2\n"})
 
-        data = wiki_storage.read_full_wiki_multi(OWNER, REPO, REPO_TYPE, LANG)
+        data = wiki_storage.read_full_wiki_multi(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         assert data is not None
         root = data["wiki_structure"]["rootSections"]
         # The module section itself should NOT be the only root; its
@@ -332,52 +331,52 @@ class TestReadFullWikiMultiNavFlattening:
 
     def test_multi_module_rootsections_not_flattened(self):
         """Two-module wiki: rootSections remain as module-level IDs."""
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         d = _storage_dir()
         _write_gen_yaml(d, {"init": {"owner": OWNER, "repo": REPO}})
         _write_module_pages(d, "alpha", {"p1": "# P1\n"})
         _write_module_pages(d, "beta", {"p2": "# P2\n"})
 
-        data = wiki_storage.read_full_wiki_multi(OWNER, REPO, REPO_TYPE, LANG)
+        data = wiki_storage.read_full_wiki_multi(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         assert data is not None
         root = data["wiki_structure"]["rootSections"]
         assert "alpha" in root
         assert "beta" in root
 
     def test_single_module_description_uses_repo_name(self):
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         d = _storage_dir()
         _write_gen_yaml(d, {"init": {"owner": OWNER, "repo": REPO}})
         _write_module_pages(d, REPO, {"p": "# P\n"})
 
-        data = wiki_storage.read_full_wiki_multi(OWNER, REPO, REPO_TYPE, LANG)
+        data = wiki_storage.read_full_wiki_multi(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         assert data is not None
         desc = data["wiki_structure"]["description"]
         # Single-module: description is the repo name, not "Multi-module…"
         assert "Multi-module" not in desc
 
     def test_multi_module_description_mentions_module_count(self):
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         d = _storage_dir()
         _write_gen_yaml(d, {"init": {"owner": OWNER, "repo": REPO}})
         _write_module_pages(d, "alpha", {"p1": "# P1\n"})
         _write_module_pages(d, "beta", {"p2": "# P2\n"})
 
-        data = wiki_storage.read_full_wiki_multi(OWNER, REPO, REPO_TYPE, LANG)
+        data = wiki_storage.read_full_wiki_multi(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         assert data is not None
         desc = data["wiki_structure"]["description"]
         assert "2 modules" in desc
 
     def test_returns_none_when_no_gen_yaml(self):
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
-        data = wiki_storage.read_full_wiki_multi(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
+        data = wiki_storage.read_full_wiki_multi(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         assert data is None
 
     def test_returns_none_when_no_pages(self):
-        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+        wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         d = _storage_dir()
         _write_gen_yaml(d, {"init": {"owner": OWNER, "repo": REPO}})
-        data = wiki_storage.read_full_wiki_multi(OWNER, REPO, REPO_TYPE, LANG)
+        data = wiki_storage.read_full_wiki_multi(OWNER, REPO, REPO_TYPE, LANG, BRANCH)
         assert data is None
 
 
@@ -389,13 +388,13 @@ class TestRevisedMarkerReason:
 
     def _marker_path(self, page_id):
         return wiki_storage.round_cache_path(
-            OWNER, REPO, REPO_TYPE, LANG, page_id, "revised.marker"
+            OWNER, REPO, REPO_TYPE, LANG, page_id, "revised.marker", BRANCH
         )
 
     def test_default_reason_is_revised(self):
-        wiki_storage.touch_revised_marker(OWNER, REPO, REPO_TYPE, LANG, "page-1")
+        wiki_storage.touch_revised_marker(OWNER, REPO, REPO_TYPE, LANG, "page-1", branch=BRANCH)
         assert wiki_storage.has_revised_marker(
-            OWNER, REPO, REPO_TYPE, LANG, "page-1"
+            OWNER, REPO, REPO_TYPE, LANG, "page-1", BRANCH
         )
         with open(self._marker_path("page-1"), encoding="utf-8") as f:
             assert f.read() == "revised"
@@ -404,10 +403,11 @@ class TestRevisedMarkerReason:
         wiki_storage.touch_revised_marker(
             OWNER, REPO, REPO_TYPE, LANG, "page-2",
             reason="skipped:no-neighbors",
+            branch=BRANCH,
         )
         # Existence check unchanged → resume-completeness still passes.
         assert wiki_storage.has_revised_marker(
-            OWNER, REPO, REPO_TYPE, LANG, "page-2"
+            OWNER, REPO, REPO_TYPE, LANG, "page-2", BRANCH
         )
         with open(self._marker_path("page-2"), encoding="utf-8") as f:
             assert f.read() == "skipped:no-neighbors"

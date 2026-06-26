@@ -33,7 +33,7 @@ REPO = "myrepo"
 REPO_TYPE = "local"
 LANG = "en"
 PROVIDER = "claude-code-subscription"
-REPO_KEY = make_repo_key(REPO_TYPE, OWNER, REPO, LANG)
+REPO_KEY = make_repo_key(REPO_TYPE, OWNER, REPO, LANG, "main")
 LEAKY_TOKEN = "ghp_thisShouldNeverEscapeViaAPI_42"
 LEAKY_PARAMS = {
     "owner": OWNER, "repo": REPO, "repo_type": REPO_TYPE,

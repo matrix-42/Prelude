@@ -102,22 +102,11 @@ async def lifespan(_app: "FastAPI"):
     if _scrubbed["jobs_scrubbed"] or _scrubbed["schedules_scrubbed"]:
         logger.info(f"scrubbed legacy plaintext tokens: {_scrubbed}")
 
-    # Phase 5 / branch-as-identity: migrate legacy 4-part wikicache DIRS to
-    # the new 5-part branch-aware layout. (The companion jobs/schedules
-    # repo-KEY migration was removed — legacy 4-part rows are purged and new
-    # data is always 5-part.) Runs BEFORE the scheduler+executor tasks spawn.
-    # Idempotent: no-op when there's nothing to migrate.
-    try:
-        from api import wiki_storage as _ws
-        dir_report = _ws.migrate_legacy_repo_dirs()
-        if dir_report["renamed"] or dir_report["warned"] or dir_report["skipped"]:
-            logger.info(f"migrate_legacy_repo_dirs: {dir_report}")
-    except Exception as e:
-        logger.error(f"migrate_legacy_repo_dirs failed: {e}", exc_info=True)
-    # (Removed) Phase 4 B2 branch-aware repo-key migration. Legacy 4-part
-    # rows have been purged and new data is always written 5-part, so the
-    # startup migration/normalization is no longer needed. The scheduler's
-    # fire-time guard (job_scheduler `_fire_cron_schedules` →
+    # Branch-as-identity: there is NO legacy migration. Both the 4-part
+    # wikicache-DIR migration and the repo-KEY migration were removed once
+    # legacy 4-part data was purged — all keys are constructed 5-part and
+    # `make_repo_key` raises on a branchless key. The scheduler's fire-time
+    # guard (job_scheduler `_fire_cron_schedules` →
     # "schedule_refused_branchless") remains the safety net: it refuses to
     # fire any non-5-part STALE_UPDATE schedule, so a stray legacy row still
     # cannot bypass the branch drift invariant.
@@ -1590,6 +1579,9 @@ class GuidanceRegenerateRequest(_GBaseModel):
     repo_type: str
     language: str = "en"
     local_path: Optional[str] = None
+    repo_url: Optional[str] = None
+    branch: Optional[str] = None
+    token: Optional[str] = None
     text: str                                   # new guidance (may be empty)
     provider: str = "claude-code-subscription"
     model: str = "sonnet"
@@ -1605,6 +1597,20 @@ async def wiki_guidance_regenerate(body: GuidanceRegenerateRequest):
     if len(body.text.encode("utf-8")) > MAX_GUIDANCE_BYTES:
         raise HTTPException(status_code=400, detail=f"Guidance exceeds {MAX_GUIDANCE_BYTES} bytes")
 
+    # Phase 3: resolve the CANONICAL branch so archive + the fresh job both
+    # target the 5-part branch-keyed dir (never a branchless 4-part dir).
+    from api.branch_resolve import resolve_canonical_branch, BranchResolutionError
+    try:
+        canonical_branch = resolve_canonical_branch(
+            requested_branch=body.branch,
+            repo_type=body.repo_type,
+            repo_url=body.repo_url,
+            local_path=body.local_path,
+            token=body.token,
+        )
+    except BranchResolutionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     # 1) Cancel any in-flight job for this repo
     cancelled_jobs: List[str] = []
     from api.wiki_generator import _jobs
@@ -1616,9 +1622,10 @@ async def wiki_guidance_regenerate(body: GuidanceRegenerateRequest):
             except Exception as e:
                 logger.warning(f"Cancel of {jid} failed: {e}")
 
-    # 2) Archive current cache (move aside, prune to 10)
+    # 2) Archive current cache (move aside, prune to 10) — branch-aware
     archive_path = await asyncio.to_thread(
         wiki_storage.archive_wiki, body.owner, body.repo, body.repo_type, body.language,
+        canonical_branch,
     )
 
     # 3) Save new guidance to disk (text may be empty — that means "clear it")
@@ -1634,7 +1641,10 @@ async def wiki_guidance_regenerate(body: GuidanceRegenerateRequest):
         owner=body.owner,
         repo=body.repo,
         repo_type=body.repo_type,
+        repo_url=body.repo_url,
         local_path=body.local_path,
+        branch=canonical_branch,
+        token=body.token,
         provider=body.provider,
         model=body.model,
         language=body.language,
@@ -2267,6 +2277,16 @@ async def store_wiki_cache(request_data: WikiCacheRequest):
     """
     Stores generated wiki data (structure and pages) to the server-side cache.
     """
+    # Branch-as-identity (Phase 4 E): a wiki cache write MUST target a
+    # specific branch. Reject a missing/empty branch with 400 rather than
+    # letting make_repo_key raise a generic 500 — mirrors GET/DELETE
+    # /api/wiki_cache, which also require `branch`.
+    if not (request_data.branch or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="branch is required (branch-as-identity); no branchless wiki cache writes",
+        )
+
     # Language validation
     supported_langs = configs["lang_config"]["supported_languages"]
 
@@ -2286,6 +2306,10 @@ class WikiFiltersRequest(BaseModel):
     repo: str
     repo_type: str
     language: str
+    repo_url: Optional[str] = None
+    local_path: Optional[str] = None
+    branch: Optional[str] = None
+    token: Optional[str] = None
     excluded_dirs: Optional[str] = None
     excluded_files: Optional[str] = None
     included_dirs: Optional[str] = None
@@ -2300,6 +2324,19 @@ async def save_wiki_filters(request: WikiFiltersRequest):
     long-running generation.  generation.yaml is the authoritative store;
     manifest.json is output metadata updated only at job completion.
     """
+    # Phase 3: resolve the canonical branch so filters land in the 5-part
+    # branch-keyed dir (the same dir generation later reads them from).
+    from api.branch_resolve import resolve_canonical_branch, BranchResolutionError
+    try:
+        canonical_branch = resolve_canonical_branch(
+            requested_branch=request.branch,
+            repo_type=request.repo_type,
+            repo_url=request.repo_url,
+            local_path=request.local_path,
+            token=request.token,
+        )
+    except BranchResolutionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     try:
         await asyncio.to_thread(
             wiki_storage.save_file_filters,
@@ -2310,6 +2347,7 @@ async def save_wiki_filters(request: WikiFiltersRequest):
                 "included_dirs": request.included_dirs or "",
                 "included_files": request.included_files or "",
             },
+            canonical_branch,
         )
         return {"ok": True}
     except Exception as e:
@@ -2610,6 +2648,16 @@ async def get_processed_projects():
                 # would fall through to the legacy 4-part path and could
                 # be silently dropped from the listing.
                 wiki_branch = wiki.get("branch") or None
+                if not wiki_branch:
+                    # 5-part dir whose generation.yaml lacks a recoverable
+                    # branch — can't compute a storage dir (make_repo_key
+                    # would raise). Skip explicitly with a log rather than
+                    # relying on the broad except below to swallow it.
+                    logger.warning(
+                        f"Skipping wiki {wiki['key']}: no recoverable branch "
+                        "in generation.yaml (re-onboard to restore it)"
+                    )
+                    continue
                 storage_dir = wiki_storage.get_storage_dir(
                     wiki["owner"], wiki["repo"], wiki["repo_type"],
                     wiki["language"], wiki_branch,
