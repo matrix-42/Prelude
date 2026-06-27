@@ -29,8 +29,8 @@ from api.job_store import JobStore
 pytestmark = pytest.mark.api
 
 
-REPO_A = make_repo_key("local", "alice", "repo_a", "en")
-REPO_B = make_repo_key("local", "bob", "repo_b", "en")
+REPO_A = make_repo_key("local", "alice", "repo_a", "en", "main")
+REPO_B = make_repo_key("local", "bob", "repo_b", "en", "main")
 PROVIDER_A = "claude-code-subscription"
 PROVIDER_B = "fake-provider-b"
 PARAMS_A = {"owner": "alice", "repo": "repo_a", "repo_type": "local",

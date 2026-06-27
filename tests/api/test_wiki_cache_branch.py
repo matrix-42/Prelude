@@ -82,18 +82,13 @@ def _storage_dir_for(branch: str | None) -> Path:
 
 def test_storage_dirs_for_branches_are_distinct():
     """Sanity check — the storage helpers compute different paths for
-    legacy (no branch) and each branch-aware variant."""
-    legacy = _storage_dir_for(None)
+    each branch-aware variant (branchless paths no longer exist)."""
     main = _storage_dir_for("main")
     seven_six = _storage_dir_for("7.6")
-    assert legacy != main
     assert main != seven_six
-    assert legacy != seven_six
     # branch_id appears literally in the branch-aware dir basename.
     assert branch_id("main") in main.name
     assert branch_id("7.6") in seven_six.name
-    # ...and NOT in the legacy 4-part dir.
-    assert branch_id("main") not in legacy.name
 
 
 # ---------------------------------------------------------------------------
@@ -122,9 +117,6 @@ async def test_get_wiki_cache_without_branch_returns_400(client):
     `branch` query param. Calling without `branch` is a 400 — no
     legacy 4-part fallback exists.
     """
-    legacy_dir = _storage_dir_for(None)
-    _seed_wiki(legacy_dir, REPO, "Legacy Intro", "legacy 4-part content")
-
     resp = await client.get("/api/wiki_cache", params={
         "owner": OWNER, "repo": REPO, "repo_type": REPO_TYPE,
         "language": LANG,
@@ -165,16 +157,12 @@ async def test_get_wiki_cache_two_branches_are_isolated(client):
 
 
 # ---------------------------------------------------------------------------
-# Branch-aware lookup does NOT fall through to legacy
+# Branch-aware lookup returns null when that branch's dir is absent
 # ---------------------------------------------------------------------------
 
-async def test_get_wiki_cache_branch_main_does_not_read_legacy_dir(client):
-    """If only the legacy 4-part dir is populated, a GET with
-    `branch=main` must NOT return it (otherwise branch identity is
-    broken — main and legacy would alias)."""
-    legacy_dir = _storage_dir_for(None)
-    _seed_wiki(legacy_dir, REPO, "Legacy", "LEGACY-ONLY")
-
+async def test_get_wiki_cache_branch_main_null_when_absent(client):
+    """A GET with `branch=main` when no 5-part dir exists for that branch
+    returns null — there is no branchless dir to fall through to."""
     resp = await client.get("/api/wiki_cache", params={
         "owner": OWNER, "repo": REPO, "repo_type": REPO_TYPE,
         "language": LANG, "branch": "main",
@@ -204,13 +192,15 @@ async def test_get_wiki_cache_no_branch_returns_400(client):
 
 def test_make_wiki_key_matches_make_repo_key():
     """`wiki_storage.make_wiki_key` is the single source of truth for the
-    on-disk key, and must agree with `job_model.make_repo_key` for both
-    branch-aware and legacy shapes (otherwise jobs and storage diverge)."""
+    on-disk key, and must agree with `job_model.make_repo_key` for the
+    branch-aware shape (otherwise jobs and storage diverge)."""
     assert (
         wiki_storage.make_wiki_key("local", "alice", "myrepo", "en", "main")
         == make_repo_key("local", "alice", "myrepo", "en", "main")
     )
-    assert (
+
+
+def test_make_wiki_key_without_branch_raises():
+    """No branchless key construction — both helpers raise on a missing branch."""
+    with pytest.raises(ValueError):
         wiki_storage.make_wiki_key("local", "alice", "myrepo", "en")
-        == make_repo_key("local", "alice", "myrepo", "en")
-    )

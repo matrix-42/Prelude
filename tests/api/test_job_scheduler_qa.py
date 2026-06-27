@@ -29,9 +29,9 @@ from api.job_scheduler import JobScheduler
 pytestmark = pytest.mark.api
 
 
-REPO_A = make_repo_key("local", "alice", "repo_a", "en")
-REPO_B = make_repo_key("local", "bob", "repo_b", "en")
-REPO_C = make_repo_key("local", "carol", "repo_c", "en")
+REPO_A = make_repo_key("local", "alice", "repo_a", "en", "main")
+REPO_B = make_repo_key("local", "bob", "repo_b", "en", "main")
+REPO_C = make_repo_key("local", "carol", "repo_c", "en", "main")
 PROVIDER = "claude-code-subscription"
 PARAMS = {"owner": "alice", "repo": "repo_a", "repo_type": "local",
           "language": "en", "local_path": "/tmp/x", "provider": PROVIDER}

@@ -85,3 +85,14 @@ async def test_delete_unknown_cache_returns_404(client):
 async def test_post_missing_required_field_returns_422(client):
     resp = await client.post("/api/wiki_cache", json={"language": "en"})
     assert resp.status_code == 422
+
+
+async def test_post_without_branch_returns_400(client):
+    """Branch-as-identity: a valid payload with no `branch` is rejected
+    with 400 (not a generic 500 from make_repo_key raising) — there are
+    no branchless wiki cache writes."""
+    payload = _store_payload()
+    payload.pop("branch", None)
+    resp = await client.post("/api/wiki_cache", json=payload)
+    assert resp.status_code == 400, resp.text
+    assert "branch" in resp.text.lower()

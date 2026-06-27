@@ -97,7 +97,7 @@ def reset_handlers():
 def _seed_wiki(baseline_sha: str, pages_with_sources: dict[str, list[str]],
                pages_with_content: dict[str, str]):
     """Write a manifest + page files mimicking a generated wiki."""
-    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     pages = [
         {"id": pid, "filePaths": srcs, "title": pid}
         for pid, srcs in pages_with_sources.items()
@@ -106,22 +106,23 @@ def _seed_wiki(baseline_sha: str, pages_with_sources: dict[str, list[str]],
         OWNER, REPO, REPO_TYPE, LANG,
         wiki_structure={"id": REPO, "title": REPO, "pages": pages},
         repo_info={"owner": OWNER, "repo": REPO, "type": REPO_TYPE},
-        git={"commit": baseline_sha, "branch": "main"},
+        git={"commit": baseline_sha, "branch": "main"}, branch="main",
     )
     for pid, content in pages_with_content.items():
-        wiki_storage.save_page(OWNER, REPO, REPO_TYPE, LANG, pid, content)
+        wiki_storage.save_page(OWNER, REPO, REPO_TYPE, LANG, pid, content, "main")
 
 
 async def _create_job(store, *, repo_path: str, max_pages: int = 5) -> PreludeJob:
     return await store.create_job(
         job_type=JobType.STALE_UPDATE,
-        repo_key=make_repo_key(REPO_TYPE, OWNER, REPO, LANG),
+        repo_key=make_repo_key(REPO_TYPE, OWNER, REPO, LANG, "main"),
         trigger=TriggerType.MANUAL,
         priority=Priority.NORMAL,
         provider=PROVIDER,
         params={
             "owner": OWNER, "repo": REPO, "repo_type": REPO_TYPE, "language": LANG,
             "local_path": repo_path,
+            "branch": "main",
             "provider": PROVIDER,
             "max_pages": max_pages,
         },
@@ -172,6 +173,21 @@ def test_parse_llm_json_handles_preamble():
     assert out == {"to_update": []}
 
 
+def test_parse_llm_json_handles_trailing_prose():
+    """LLM sometimes emits the JSON then a trailing explanation (whose own
+    braces broke the old first-{/last-} fallback with 'Extra data'). The
+    first JSON value must still be recovered. (Live conflict-reconcile bug.)
+    """
+    text = '{"verdict": "fix", "mode": "replace"}\n\nNote: I changed {this} section.'
+    out = _parse_llm_json(text)
+    assert out == {"verdict": "fix", "mode": "replace"}
+
+
+def test_parse_llm_json_handles_preamble_and_trailing():
+    text = 'Here is the result:\n{"verdict": "no_discrepancy"}\nDone.'
+    assert _parse_llm_json(text) == {"verdict": "no_discrepancy"}
+
+
 def test_parse_llm_json_raises_on_unparseable():
     with pytest.raises(json.JSONDecodeError):
         _parse_llm_json("totally not json")
@@ -190,35 +206,35 @@ def test_handler_registered_for_stale_update():
 # ---------------------------------------------------------------------------
 
 def test_baseline_commit_uses_stale_update_state_when_present(tmp_path):
-    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     wiki_storage.save_manifest(
         OWNER, REPO, REPO_TYPE, LANG,
         wiki_structure={"pages": []},
         repo_info={"owner": OWNER, "repo": REPO, "type": REPO_TYPE},
-        git={"commit": "original-sha"},
+        git={"commit": "original-sha"}, branch="main",
     )
     # Write stale_update_state into generation.yaml (the authoritative store).
-    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     wiki_storage.save_wiki_state(
         storage_dir,
         {"last_run_commit": "newer-sha", "last_run_at": "..."},
     )
-    assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG) == "newer-sha"
+    assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG, "main") == "newer-sha"
 
 
 def test_baseline_commit_falls_back_to_generation_commit():
-    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     wiki_storage.save_manifest(
         OWNER, REPO, REPO_TYPE, LANG,
         wiki_structure={"pages": []},
         repo_info={"owner": OWNER, "repo": REPO, "type": REPO_TYPE},
-        git={"commit": "original-sha"},
+        git={"commit": "original-sha"}, branch="main",
     )
-    assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG) == "original-sha"
+    assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG, "main") == "original-sha"
 
 
 def test_baseline_commit_none_when_no_manifest():
-    assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG) is None
+    assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG, "main") is None
 
 
 # ---------------------------------------------------------------------------
@@ -259,7 +275,7 @@ async def test_handle_no_op_when_diff_has_no_files(repo, store, monkeypatch):
     await handle_stale_update(fresh, store)
 
     # Baseline should now be HEAD — next run is a clean no-op.
-    new_baseline = _baseline_commit(REPO_TYPE, OWNER, REPO, LANG)
+    new_baseline = _baseline_commit(REPO_TYPE, OWNER, REPO, LANG, "main")
     head_sha_now = _git(repo, "rev-parse", "HEAD").stdout.strip()
     assert new_baseline == head_sha_now
 
@@ -307,7 +323,7 @@ async def test_handle_full_flow_one_page(repo, store, monkeypatch):
     assert len(calls) == 2
 
     # The page on disk now reflects the edit.
-    new_content = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "auth")
+    new_content = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "auth", "main")
     assert "Now using JWT." in new_content
     assert "old token logic" not in new_content
 
@@ -377,7 +393,7 @@ async def test_handle_full_rewrite_replaces_page_content(repo, store, monkeypatc
     await store.transition(job.job_id, JobStatus.RUNNING)
     await handle_stale_update(await store.get_job(job.job_id), store)
 
-    new = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "auth")
+    new = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "auth", "main")
     assert "Written from scratch" in new
     assert "old body" not in new
 
@@ -407,7 +423,7 @@ async def test_handle_selector_returns_empty_advances_baseline(
     assert len(calls) == 1
     # Baseline advanced.
     new_head = _git(repo, "rev-parse", "HEAD").stdout.strip()
-    assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG) == new_head
+    assert _baseline_commit(REPO_TYPE, OWNER, REPO, LANG, "main") == new_head
 
 
 # ---------------------------------------------------------------------------
@@ -417,7 +433,7 @@ async def test_handle_selector_returns_empty_advances_baseline(
 async def test_handle_raises_when_local_path_missing(store):
     job = await store.create_job(
         job_type=JobType.STALE_UPDATE,
-        repo_key=make_repo_key(REPO_TYPE, OWNER, REPO, LANG),
+        repo_key=make_repo_key(REPO_TYPE, OWNER, REPO, LANG, "main"),
         trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
         provider=PROVIDER,
         params={"owner": OWNER, "repo": REPO, "repo_type": REPO_TYPE,
@@ -446,12 +462,12 @@ async def test_handle_raises_when_no_baseline_in_manifest(repo, store, monkeypat
     """No git block in manifest → baseline is None → handler raises."""
     _commit(repo, {"src/a.py": "x\n"}, "init")
     # Save a manifest WITHOUT git.commit.
-    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     wiki_storage.save_manifest(
         OWNER, REPO, REPO_TYPE, LANG,
         wiki_structure={"pages": []},
         repo_info={"owner": OWNER, "repo": REPO, "type": REPO_TYPE},
-        git=None,
+        git=None, branch="main",
     )
     job = await _create_job(store, repo_path=str(repo))
     await store.transition(job.job_id, JobStatus.RUNNING)
@@ -510,8 +526,8 @@ async def test_handle_resume_skips_already_completed_pages(
     # No selector call (cached); one updater call (for b only).
     assert len(calls) == 1
     # Page b was updated; page a was NOT touched in this run.
-    assert "new" in wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "b")
-    assert "old" in wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "a")
+    assert "new" in wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "b", "main")
+    assert "old" in wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "a", "main")
 
 
 # ---------------------------------------------------------------------------
@@ -591,6 +607,54 @@ async def test_pull_called_before_baseline(repo, store, monkeypatch):
     assert pull_calls[0] == str(repo)
 
 
+async def test_stale_update_reuses_onboarding_token_from_secret_store(repo, store, monkeypatch):
+    """CRITICAL (branch-identity + token-in-loop): the GitHub token entered at
+    onboarding is stored ENCRYPTED under the wiki's 5-part repo_key, and the
+    STALE_UPDATE run MUST reuse THAT token for the private `git pull` — looked
+    up by the SAME 5-part repo_key. A key mismatch (the bug class the rm-4-part
+    change closes) would silently drop the token and break private pulls.
+
+    Verifies: token stored at generate-time under make_repo_key(...,branch) is
+    decrypted from the secret store and handed to the pull at stale-update time,
+    even though the STALE_UPDATE job params carry NO token.
+    """
+    from cryptography.fernet import Fernet
+    monkeypatch.setenv("PRELUDE_SECRET_KEY", Fernet.generate_key().decode())
+    from api import secret_store
+
+    ONBOARD_TOKEN = "ghp_onboarding_secret_xyz"
+    # Onboarding/generate stores the token encrypted under the 5-part repo_key.
+    repo_key = make_repo_key(REPO_TYPE, OWNER, REPO, LANG, "main")
+    await store.put_secret_ct(repo_key, "token", secret_store.encrypt(ONBOARD_TOKEN))
+
+    # Capture the token actually handed to the pull.
+    seen: dict = {}
+
+    def fake_pull(path, *, token=None, repo_type="github"):
+        seen["token"] = token
+        return PullStatus.OK
+
+    monkeypatch.setattr(su_mod, "_git_pull", fake_pull)
+
+    sha = _commit(repo, {"src/auth.py": "x\n"}, "init")
+    _seed_wiki(baseline_sha=sha,
+               pages_with_sources={"auth": ["src/auth.py"]},
+               pages_with_content={"auth": "# Auth\n\nbody\n"})
+    # _create_job uses repo_key == the 5-part key above and carries NO token in params.
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    _stub_llm(monkeypatch, [])
+
+    await handle_stale_update(await store.get_job(job.job_id), store)
+
+    # The exact onboarding token was decrypted from the secret store (under the
+    # matching 5-part repo_key) and passed to the pull — NOT None.
+    assert seen.get("token") == ONBOARD_TOKEN, (
+        "STALE_UPDATE did not reuse the onboarding token from the secret store "
+        f"(got {seen.get('token')!r}); private-repo pulls would fail"
+    )
+
+
 async def test_pull_failure_does_not_block_run(repo, store, monkeypatch):
     """A FAILED pull must not block the run when there ARE new local commits
     (HEAD != baseline) — we still update what's on disk."""
@@ -622,7 +686,7 @@ async def test_pull_failure_does_not_block_run(repo, store, monkeypatch):
     await handle_stale_update(await store.get_job(job.job_id), store)
 
     # Despite pull failing, the page update should have completed.
-    content = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "auth")
+    content = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "auth", "main")
     assert "new content." in content
 
 
@@ -727,7 +791,7 @@ async def test_phase_c_selector_called_when_repo_pages_exist(repo, store, monkey
     )
     _commit(repo, {"src/auth.py": "new auth\n"}, "change auth")
 
-    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     pages_dir = Path(storage_dir) / "pages"
     pages_dir.mkdir(parents=True, exist_ok=True)
 
@@ -856,7 +920,7 @@ async def test_edit_error_retries_once_with_actual_headings(repo, store, monkeyp
     retry_prompt = calls[2]["prompt"]
     assert "PREVIOUS ATTEMPT FAILED" in retry_prompt
     assert "## Real Section" in retry_prompt  # actual heading inventory
-    content = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "a")
+    content = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "a", "main")
     assert "updated body" in content
 
 
@@ -885,8 +949,8 @@ async def test_content_error_is_page_scoped_not_job_fatal(repo, store, monkeypat
     # Must NOT raise — the bad page is contained.
     await handle_stale_update(await store.get_job(job.job_id), store)
 
-    assert "original a" in wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "a")
-    assert "updated b" in wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "b")
+    assert "original a" in wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "a", "main")
+    assert "updated b" in wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "b", "main")
 
 
 async def test_rate_limit_error_still_bubbles_job_level(repo, store, monkeypatch):
@@ -926,7 +990,7 @@ def test_record_stale_run_refreshes_git_block(repo, monkeypatch, tmp_path):
     from api.jobs.stale_update import _record_stale_run
     from api import git_info as gi_mod
 
-    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     fake_git = {"branch": "main", "commit_sha": "f" * 40,
                 "commit_short": "f" * 10, "commit_subject": "fresh subject",
                 "commit_author": "Fresh Author", "commit_date": "2026-06-10T12:00:00-07:00",
@@ -935,10 +999,10 @@ def test_record_stale_run_refreshes_git_block(repo, monkeypatch, tmp_path):
                 "generator_version": "prelude-1.0.0"}
     monkeypatch.setattr(gi_mod, "capture_git_info", lambda p, **kw: fake_git)
 
-    _record_stale_run(REPO_TYPE, OWNER, REPO, LANG, "f" * 40, None,
+    _record_stale_run(REPO_TYPE, OWNER, REPO, LANG, "f" * 40, "main",
                       repo_path=str(repo))
 
-    sd = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    sd = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     gen = yaml.safe_load(open(f"{sd}/generation.yaml"))
     assert gen["git"]["commit_sha"] == "f" * 40
     assert gen["git"]["commit_subject"] == "fresh subject"

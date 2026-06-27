@@ -1,21 +1,20 @@
-"""Branch-aware repo_key encoding / decoding.
+"""Branch-aware repo_key encoding / decoding (branch-as-identity, strict).
 
-Phase 3 introduces a 5-part repo_key shape
-`{type}__{owner}__{repo}__{b-<hex>}__{lang}` alongside the legacy 4-part
-`{type}__{owner}__{repo}__{lang}`. Two wikis of the same repo on
-distinct branches must therefore have distinct repo_keys (jobs.db rows,
-storage dirs, schedules, lookup keys).
+The repo_key is ALWAYS the 5-part shape
+`{type}__{owner}__{repo}__{b-<hex>}__{lang}`. The legacy 4-part
+(branchless) shape has been removed entirely: there is no longer any
+write path, storage dir, or parser that produces or accepts it.
 
 Contract:
-- `make_repo_key(..., branch=...)`  → 5-part, contains `b-<hex>`.
-- `make_repo_key(..., branch=None)` → legacy 4-part (no `b-` segment).
-- `parse_repo_key` returns `(type, owner, repo, language)` for BOTH
-  shapes — the branch segment is silently dropped (parsers that don't
-  care about branch identity still work).
-- `parse_repo_key_with_branch_id` returns the 5-tuple with `branch_id`
-  (None for legacy keys).
-- The `b-<hex>` shape is the discriminator: a legacy repo NAME that
-  happens to contain `__` must still parse correctly as 4-part.
+- `make_repo_key(..., branch=<non-empty>)` → 5-part, contains `b-<hex>`.
+- `make_repo_key(..., branch=None)` / `branch=""` → raises `ValueError`
+  (no branchless fallback — resolve the canonical branch first).
+- `parse_repo_key` / `parse_repo_key_with_branch_id` accept ONLY the
+  5-part shape; a 4-part (or otherwise non-`b-<hex>`) key raises
+  `ValueError` rather than silently aliasing to a branchless path.
+- The `b-<hex>` shape is the discriminator: a repo NAME that happens to
+  contain `__` still parses correctly as long as the branch_id segment
+  has the `b-<hex>` shape.
 """
 from __future__ import annotations
 
@@ -48,22 +47,19 @@ def test_make_repo_key_with_branch_is_5part():
     assert parts[4] == "en"
 
 
-def test_make_repo_key_without_branch_is_legacy_4part():
-    """Pre-Phase-3 callers that don't pass a branch get the legacy
-    shape — required so read-paths over old data keep working until
-    Phase 5 migration."""
-    key = make_repo_key("github", "alice", "myrepo", "en")
-    parts = key.split("__")
-    assert len(parts) == 4
-    assert parts == ["github", "alice", "myrepo", "en"]
-    assert "b-" not in key
+def test_make_repo_key_none_branch_raises():
+    """Branch-as-identity is mandatory — `branch=None` is a hard error
+    (ValueError), NOT a silent branchless 4-part key. (Omitting the
+    positional entirely is a TypeError — the param is required.)"""
+    with pytest.raises(ValueError):
+        make_repo_key("github", "alice", "myrepo", "en", None)
 
 
-def test_make_repo_key_with_empty_branch_is_legacy_4part():
-    """`branch=""` is treated like `branch=None` — defensive against
-    callers that pass the empty default-branch sentinel."""
-    key = make_repo_key("github", "alice", "myrepo", "en", branch="")
-    assert key.split("__") == ["github", "alice", "myrepo", "en"]
+def test_make_repo_key_with_empty_branch_raises():
+    """`branch=""` is treated like `branch=None` — both raise (defensive
+    against callers passing an empty default-branch sentinel)."""
+    with pytest.raises(ValueError):
+        make_repo_key("github", "alice", "myrepo", "en", branch="")
 
 
 # ---------------------------------------------------------------------------
@@ -78,17 +74,8 @@ def test_make_repo_key_main_and_release_produce_distinct_keys():
     assert a != b
 
 
-def test_make_repo_key_main_vs_no_branch_distinct():
-    """A 5-part key for branch=main must NOT equal the legacy 4-part key
-    — otherwise post-migration writes would collide with pre-migration
-    reads under the same path."""
-    five = make_repo_key("github", "alice", "myrepo", "en", branch="main")
-    four = make_repo_key("github", "alice", "myrepo", "en")
-    assert five != four
-
-
 # ---------------------------------------------------------------------------
-# parse_repo_key — both shapes
+# parse_repo_key — 5-part only
 # ---------------------------------------------------------------------------
 
 def test_parse_repo_key_handles_5part():
@@ -96,9 +83,11 @@ def test_parse_repo_key_handles_5part():
     assert parse_repo_key(key) == ("github", "alice", "myrepo", "en")
 
 
-def test_parse_repo_key_handles_legacy_4part():
-    key = make_repo_key("github", "alice", "myrepo", "en")
-    assert parse_repo_key(key) == ("github", "alice", "myrepo", "en")
+def test_parse_repo_key_rejects_legacy_4part():
+    """A 4-part branchless key is no longer accepted — it raises so it can
+    never silently alias to a branchless storage path."""
+    with pytest.raises(ValueError):
+        parse_repo_key("github__alice__myrepo__en")
 
 
 def test_parse_repo_key_malformed_raises():
@@ -117,57 +106,26 @@ def test_parse_repo_key_with_branch_id_returns_branch_id_for_5part():
     assert bid == branch_id("main")
 
 
-def test_parse_repo_key_with_branch_id_returns_none_for_legacy():
-    key = make_repo_key("github", "alice", "myrepo", "en")
-    rt, ow, rp, bid, lg = parse_repo_key_with_branch_id(key)
-    assert (rt, ow, rp, lg) == ("github", "alice", "myrepo", "en")
-    assert bid is None
+def test_parse_repo_key_with_branch_id_rejects_legacy_4part():
+    with pytest.raises(ValueError):
+        parse_repo_key_with_branch_id("github__alice__myrepo__en")
 
 
 # ---------------------------------------------------------------------------
-# Legacy repo name containing `__` — discriminator-by-shape must hold
+# `b-<hex>` shape is the only discriminator
 # ---------------------------------------------------------------------------
 
-def test_legacy_repo_name_containing_double_underscore_parses_as_4part():
-    """A 5-component string whose middle segment is NOT a `b-<hex>`
-    must NOT be misread as a branch-aware key. parse_repo_key falls
-    back to the legacy 4-part split (`split('__', 3)`), so the trailing
-    extra `__` ends up captured in the LANGUAGE segment (the legacy
-    `split('__', 3)` reserves the last field for whatever comes
-    after the 3rd separator). The important guarantee is that the
-    branch-aware path does NOT swallow segment 3 as a branch_id."""
-    key = "github__alice__foo__bar__en"
-    # Branch-aware shape check rejects `bar` (not b-<hex>).
-    rt, ow, rp, lg = parse_repo_key(key)
-    assert rt == "github"
-    assert ow == "alice"
-    # 4-part split uses maxsplit=3, so 'foo' is the repo name and the
-    # remainder ('bar__en') flows into the language segment.
-    assert rp == "foo"
-    assert lg == "bar__en"
-
-    # And the branch-aware parser returns None for branch_id (it's not
-    # a `b-<hex>` segment, so the key is treated as legacy 4-part).
-    rt2, ow2, rp2, bid, lg2 = parse_repo_key_with_branch_id(key)
-    assert (rt2, ow2, rp2, lg2) == (rt, ow, rp, lg)
-    assert bid is None
+def test_non_branchid_5component_key_rejected():
+    """A 5-component string whose segment 3 is NOT a `b-<hex>` is NOT a
+    valid branch-aware key — it raises rather than being misread."""
+    with pytest.raises(ValueError):
+        parse_repo_key("github__alice__foo__bar__en")
+    with pytest.raises(ValueError):
+        parse_repo_key_with_branch_id("github__alice__foo__bar__en")
 
 
-def test_legacy_4part_with_double_underscore_in_repo_via_maxsplit():
-    """Documented behavior: in a true legacy 4-part key the LANGUAGE
-    is the last `__`-bounded segment, so a repo containing `__` was
-    only achievable in practice when nothing followed the language.
-    Here we verify the 4-component case (no extra segments) — the
-    string `repo_with__inner` ends up as the repo name."""
-    # Only 4 components — repo name happens to be a plain identifier.
-    key = "github__alice__repo_inner__en"
-    rt, ow, rp, lg = parse_repo_key(key)
-    assert (rt, ow, rp, lg) == ("github", "alice", "repo_inner", "en")
-
-
-def test_5part_with_branchid_shape_wins_over_repo_underscore():
-    """A 5-part key whose segment 3 IS a `b-<hex>` is treated as the
-    new shape even if the repo name could itself contain `__`. The
+def test_5part_with_branchid_shape_parses_even_if_repo_has_underscore():
+    """A 5-part key whose segment 3 IS a `b-<hex>` is the new shape; the
     branch_id shape is the only discriminator."""
     bid = branch_id("main")
     key = f"github__alice__myrepo__{bid}__en"

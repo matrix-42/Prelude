@@ -27,8 +27,8 @@ LANG = "en"
 def _write_manifest(owner, repo, repo_type, language, pages):
     """Write a manifest.json with the given pages list. Each page is a dict
     `{id, filePaths}`."""
-    wiki_storage.ensure_storage_dir(owner, repo, repo_type, language)
-    manifest_path = wiki_storage.get_manifest_path(owner, repo, repo_type, language)
+    wiki_storage.ensure_storage_dir(owner, repo, repo_type, language, "main")
+    manifest_path = wiki_storage.get_manifest_path(owner, repo, repo_type, language, "main")
     manifest = {
         "wiki_structure": {"id": repo, "title": repo, "pages": pages},
         "repo": {"owner": owner, "repo": repo, "type": repo_type},
@@ -42,7 +42,7 @@ def _write_manifest(owner, repo, repo_type, language, pages):
 # ---------------------------------------------------------------------------
 
 def test_read_page_sources_empty_when_no_manifest():
-    assert wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG) == {}
+    assert wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG, "main") == {}
 
 
 def test_read_page_sources_returns_filePaths_per_page():
@@ -50,7 +50,7 @@ def test_read_page_sources_returns_filePaths_per_page():
         {"id": "auth",  "filePaths": ["src/auth.py", "src/users.py"]},
         {"id": "db",    "filePaths": ["src/db.py"]},
     ])
-    out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG)
+    out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG, "main")
     # Root manifest.json is the repo-level (cross-module) manifest — pages get __repo__ prefix
     assert out == {
         "__repo__auth": ["src/auth.py", "src/users.py"],
@@ -63,7 +63,7 @@ def test_read_page_sources_handles_missing_filePaths_field():
         {"id": "intro"},  # no filePaths
         {"id": "details", "filePaths": []},  # empty list
     ])
-    out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG)
+    out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG, "main")
     assert out == {"__repo__intro": [], "__repo__details": []}
 
 
@@ -72,17 +72,17 @@ def test_read_page_sources_skips_pages_without_id():
         {"id": "auth", "filePaths": ["src/auth.py"]},
         {"filePaths": ["src/orphan.py"]},  # no id
     ])
-    out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG)
+    out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG, "main")
     assert out == {"__repo__auth": ["src/auth.py"]}
 
 
 def test_read_page_sources_recovers_from_corrupt_manifest():
     """A malformed manifest should produce {} (logged warning), not raise."""
-    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
-    manifest_path = wiki_storage.get_manifest_path(OWNER, REPO, REPO_TYPE, LANG)
+    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
+    manifest_path = wiki_storage.get_manifest_path(OWNER, REPO, REPO_TYPE, LANG, "main")
     with open(manifest_path, "w", encoding="utf-8") as f:
         f.write("{not valid json")
-    assert wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG) == {}
+    assert wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG, "main") == {}
 
 
 # ---------------------------------------------------------------------------
@@ -94,7 +94,7 @@ def _write_multi_module(owner, repo, repo_type, language, modules):
 
     `modules` is `{module_name: [{id, filePaths}, ...]}`.
     """
-    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language)
+    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language, "main")
     os.makedirs(storage_dir, exist_ok=True)
     gen_path = os.path.join(storage_dir, "generation.yaml")
     with open(gen_path, "w", encoding="utf-8") as f:
@@ -118,7 +118,7 @@ def test_read_page_sources_multi_module_namespaces_ids():
             {"id": "scheduler", "filePaths": ["coordinator/sched.py"]},
         ],
     })
-    out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG)
+    out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG, "main")
     assert out == {
         "webservice__controllers": ["webservice/controllers/auth.py"],
         "coordinator__scheduler": ["coordinator/sched.py"],
@@ -136,7 +136,7 @@ def test_read_page_sources_multi_module_includes_repo_level():
     _write_manifest(OWNER, REPO, REPO_TYPE, LANG, pages=[
         {"id": "architecture-overview", "filePaths": ["README.md"]},
     ])
-    out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG)
+    out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG, "main")
     assert out == {
         "webservice__x": ["webservice/x.py"],
         "__repo__architecture-overview": ["README.md"],
@@ -145,12 +145,12 @@ def test_read_page_sources_multi_module_includes_repo_level():
 
 def test_read_page_sources_multi_module_skips_module_without_manifest():
     """A module dir with no manifest.json is silently skipped, not an error."""
-    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     os.makedirs(os.path.join(storage_dir, "modules", "incomplete"), exist_ok=True)
     _write_multi_module(OWNER, REPO, REPO_TYPE, LANG, modules={
         "complete": [{"id": "x", "filePaths": ["x.py"]}],
     })
-    out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG)
+    out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG, "main")
     assert out == {"complete__x": ["x.py"]}
 
 
@@ -163,8 +163,7 @@ def test_pages_affected_by_empty_changed_returns_empty():
         {"id": "auth", "filePaths": ["src/auth.py"]},
     ])
     assert wiki_storage.pages_affected_by(
-        OWNER, REPO, REPO_TYPE, LANG, []
-    ) == set()
+        OWNER, REPO, REPO_TYPE, LANG, [], "main") == set()
 
 
 def test_pages_affected_by_single_match():
@@ -173,8 +172,7 @@ def test_pages_affected_by_single_match():
         {"id": "db",   "filePaths": ["src/db.py"]},
     ])
     assert wiki_storage.pages_affected_by(
-        OWNER, REPO, REPO_TYPE, LANG, ["src/auth.py"],
-    ) == {"__repo__auth"}
+        OWNER, REPO, REPO_TYPE, LANG, ["src/auth.py"], "main") == {"__repo__auth"}
 
 
 def test_pages_affected_by_one_file_multiple_pages():
@@ -184,8 +182,7 @@ def test_pages_affected_by_one_file_multiple_pages():
         {"id": "users", "filePaths": ["src/api.py", "src/users.py"]},
     ])
     assert wiki_storage.pages_affected_by(
-        OWNER, REPO, REPO_TYPE, LANG, ["src/api.py"],
-    ) == {"__repo__auth", "__repo__users"}
+        OWNER, REPO, REPO_TYPE, LANG, ["src/api.py"], "main") == {"__repo__auth", "__repo__users"}
 
 
 def test_pages_affected_by_no_match_returns_empty():
@@ -193,8 +190,7 @@ def test_pages_affected_by_no_match_returns_empty():
         {"id": "auth", "filePaths": ["src/auth.py"]},
     ])
     assert wiki_storage.pages_affected_by(
-        OWNER, REPO, REPO_TYPE, LANG, ["other/file.py"],
-    ) == set()
+        OWNER, REPO, REPO_TYPE, LANG, ["other/file.py"], "main") == set()
 
 
 def test_pages_affected_by_handles_set_input():
@@ -203,8 +199,7 @@ def test_pages_affected_by_handles_set_input():
         {"id": "auth", "filePaths": ["src/auth.py"]},
     ])
     assert wiki_storage.pages_affected_by(
-        OWNER, REPO, REPO_TYPE, LANG, {"src/auth.py"},
-    ) == {"__repo__auth"}
+        OWNER, REPO, REPO_TYPE, LANG, {"src/auth.py"}, "main") == {"__repo__auth"}
 
 
 def test_pages_affected_by_multi_module():
@@ -214,8 +209,7 @@ def test_pages_affected_by_multi_module():
     })
     assert wiki_storage.pages_affected_by(
         OWNER, REPO, REPO_TYPE, LANG,
-        ["webservice/ctrl.py", "coordinator/sched.py"],
-    ) == {"webservice__ctrl", "coordinator__sched"}
+        ["webservice/ctrl.py", "coordinator/sched.py"], "main") == {"webservice__ctrl", "coordinator__sched"}
 
 
 # ---------------------------------------------------------------------------
@@ -229,6 +223,6 @@ def test_read_page_sources_paths_returned_verbatim():
     _write_manifest(OWNER, REPO, REPO_TYPE, LANG, pages=[
         {"id": "x", "filePaths": ["./src/auth.py", "src/db.py", "src/db.py"]},
     ])
-    out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG)
+    out = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG, "main")
     # Duplicates and ./ prefix are preserved — caller's job to canonicalise.
     assert out["__repo__x"] == ["./src/auth.py", "src/db.py", "src/db.py"]

@@ -324,21 +324,25 @@ def branch_id(branch: str) -> str:
 
 def make_repo_key(
     repo_type: str, owner: str, repo: str, language: str,
-    branch: Optional[str] = None,
+    branch: str,
 ) -> str:
-    """Branch-aware repo identity. When `branch` is given the key is the
-    5-part form `{type}__{owner}__{repo}__{branch_id}__{language}` —
-    two wikis for the same repo on different branches have DISTINCT
-    repo_keys (jobs.db, storage dir, schedules, lookup keys).
+    """Branch-aware repo identity. ALWAYS the 5-part form
+    `{type}__{owner}__{repo}__{branch_id}__{language}` — two wikis for the
+    same repo on different branches have DISTINCT repo_keys (jobs.db,
+    storage dir, schedules, lookup keys).
 
-    For read-only paths that still parse legacy 4-part keys from old
-    data, `branch=None` yields the legacy 4-part form. Stored 4-part data
-    has been purged and all write paths pass a branch, so this branchless
-    form should only ever appear in tests or transient parsing — never
-    persisted.
+    Branch-as-identity is mandatory: a missing/empty `branch` raises
+    `ValueError`. There is NO branchless 4-part form anymore — every write
+    path resolves the canonical branch first (`branch_resolve`), and legacy
+    4-part data has been purged. This fail-closed contract guarantees no
+    branchless key (and therefore no branchless storage dir) can ever be
+    constructed.
     """
     if branch is None or branch == "":
-        return f"{repo_type}__{owner}__{repo}__{language}"
+        raise ValueError(
+            "make_repo_key requires a non-empty branch — branchless 4-part "
+            "keys are no longer supported (resolve the canonical branch first)"
+        )
     return f"{repo_type}__{owner}__{repo}__{branch_id(branch)}__{language}"
 
 
@@ -358,39 +362,37 @@ def _try_split_5part(repo_key: str) -> Optional[tuple[str, str, str, str, str]]:
 
 
 def parse_repo_key(repo_key: str) -> tuple[str, str, str, str]:
-    """Parse a repo_key into (repo_type, owner, repo, language).
+    """Parse a 5-part branch-aware repo_key into (repo_type, owner, repo,
+    language), dropping the branch_id segment.
 
-    Accepts both legacy 4-part (`type__owner__repo__lang`) and new
-    branch-aware 5-part (`type__owner__repo__branchId__lang`). The
-    branch_id is detected by its fixed `b-<hex>` shape so legacy
-    repo names containing `__` still parse correctly.
+    Only the branch-aware 5-part form (`type__owner__repo__b-<hex>__lang`)
+    is accepted. A legacy 4-part key raises `ValueError` — branch-as-identity
+    forbids the branchless form, and accepting it would silently alias to a
+    branchless storage path.
     """
     p5 = _try_split_5part(repo_key)
-    if p5 is not None:
-        rt, ow, rp, _bid, lg = p5
-        return rt, ow, rp, lg
-    # Legacy 4-part — preserve `__` inside repo name (maxsplit=3).
-    parts4 = repo_key.split("__", 3)
-    if len(parts4) != 4:
-        raise ValueError(f"malformed repo_key: {repo_key!r}")
-    return parts4[0], parts4[1], parts4[2], parts4[3]
+    if p5 is None:
+        raise ValueError(
+            f"malformed repo_key (expected 5-part branch-aware form): {repo_key!r}"
+        )
+    rt, ow, rp, _bid, lg = p5
+    return rt, ow, rp, lg
 
 
 def parse_repo_key_with_branch_id(
     repo_key: str,
 ) -> tuple[str, str, str, Optional[str], str]:
-    """Like parse_repo_key but also returns the branch_id (None for
-    legacy 4-part keys). The raw branch NAME is not recoverable from
-    the key (it's hashed) — look it up in `generation.yaml` /
-    `params.branch` for display.
+    """Like parse_repo_key but also returns the branch_id. Only the 5-part
+    branch-aware form is accepted (a 4-part key raises `ValueError`). The raw
+    branch NAME is not recoverable from the key (it's hashed) — look it up in
+    `generation.yaml` / `params.branch` for display.
     """
     p5 = _try_split_5part(repo_key)
-    if p5 is not None:
-        return p5
-    parts4 = repo_key.split("__", 3)
-    if len(parts4) != 4:
-        raise ValueError(f"malformed repo_key: {repo_key!r}")
-    return parts4[0], parts4[1], parts4[2], None, parts4[3]
+    if p5 is None:
+        raise ValueError(
+            f"malformed repo_key (expected 5-part branch-aware form): {repo_key!r}"
+        )
+    return p5
 
 
 # Params relevant to the semantics of a GENERATE_WIKI job. Anything else

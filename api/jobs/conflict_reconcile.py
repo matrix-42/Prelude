@@ -239,6 +239,11 @@ def _wiki_context(repo_key):
         branch = wiki_storage.branch_for_key(repo_key)
     except Exception:
         branch = None
+    # Branch-as-identity: without a recoverable branch we cannot compute a
+    # storage dir (make_repo_key would raise). Treat the wiki as unavailable
+    # rather than crashing the reconcile run.
+    if not branch:
+        return None
     storage_dir = wiki_storage.get_storage_dir(ow, rp, rt, lg, branch)
     if not os.path.isdir(storage_dir):
         return None

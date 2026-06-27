@@ -24,7 +24,7 @@ from api.job_store import JobStore
 pytestmark = pytest.mark.api
 
 
-REPO_KEY = make_repo_key("local", "alice", "myrepo", "en")
+REPO_KEY = make_repo_key("local", "alice", "myrepo", "en", "main")
 
 
 def _insert_legacy_job(db_path: str, *, job_id: str, params: dict) -> None:

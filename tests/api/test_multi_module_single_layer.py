@@ -103,7 +103,7 @@ async def test_generate_module_sets_flag_around_inner_call(tmp_path, monkeypatch
 
     request = WikiGenerateRequest(
         owner="acme", repo="thing", repo_type="local",
-        local_path=str(repo), language="en",
+        local_path=str(repo), language="en", branch="main",
         provider="claude-code-subscription",
     )
     module = {

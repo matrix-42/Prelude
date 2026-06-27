@@ -30,7 +30,7 @@ from api.job_store import JobStore
 pytestmark = pytest.mark.api
 
 
-REPO = make_repo_key("local", "alice", "myrepo", "en")
+REPO = make_repo_key("local", "alice", "myrepo", "en", "main")
 PROVIDER = "claude-code-subscription"
 PARAMS = {"owner": "alice", "repo": "myrepo", "repo_type": "local",
           "language": "en", "local_path": "/tmp/x", "provider": PROVIDER}
@@ -111,7 +111,7 @@ async def test_reconcile_writes_transition_event_for_each_recovered_job(db_path)
     # Second running job to ensure all are walked.
     job_id_2 = await store_a.create_job(
         job_type=JobType.GENERATE_WIKI,
-        repo_key=make_repo_key("local", "bob", "another", "en"),
+        repo_key=make_repo_key("local", "bob", "another", "en", "main"),
         trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
         provider=PROVIDER, params={**PARAMS, "owner": "bob", "repo": "another"},
     )
@@ -199,7 +199,7 @@ async def test_reconcile_does_not_touch_terminal_jobs(db_path):
     store_a = JobStore(db_path=str(db_path))
     j_done = await store_a.create_job(
         job_type=JobType.GENERATE_WIKI,
-        repo_key=make_repo_key("local", "a", "done", "en"),
+        repo_key=make_repo_key("local", "a", "done", "en", "main"),
         trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
         provider=PROVIDER, params={**PARAMS, "owner": "a", "repo": "done"},
     )
@@ -209,7 +209,7 @@ async def test_reconcile_does_not_touch_terminal_jobs(db_path):
 
     j_fail = await store_a.create_job(
         job_type=JobType.GENERATE_WIKI,
-        repo_key=make_repo_key("local", "a", "fail", "en"),
+        repo_key=make_repo_key("local", "a", "fail", "en", "main"),
         trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
         provider=PROVIDER, params={**PARAMS, "owner": "a", "repo": "fail"},
     )

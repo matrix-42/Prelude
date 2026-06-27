@@ -131,7 +131,7 @@ async def test_real_stale_update_flow(repo, store, monkeypatch):
         "## Connection\n\n"
         "Established by `connect()` in `src/db.py`.\n"
     )
-    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     wiki_storage.save_manifest(
         OWNER, REPO, REPO_TYPE, LANG,
         wiki_structure={
@@ -143,12 +143,13 @@ async def test_real_stale_update_flow(repo, store, monkeypatch):
         },
         repo_info={"owner": OWNER, "repo": REPO, "type": REPO_TYPE},
         git={"commit": initial_sha, "branch": "main"},
+        branch="main",
     )
-    wiki_storage.save_page(OWNER, REPO, REPO_TYPE, LANG, "auth", auth_md_initial)
-    wiki_storage.save_page(OWNER, REPO, REPO_TYPE, LANG, "db",   db_md_initial)
+    wiki_storage.save_page(OWNER, REPO, REPO_TYPE, LANG, "auth", auth_md_initial, "main")
+    wiki_storage.save_page(OWNER, REPO, REPO_TYPE, LANG, "db",   db_md_initial, "main")
 
     # Sanity: source-file index sees the two pages.
-    sources = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG)
+    sources = wiki_storage.read_page_sources(OWNER, REPO, REPO_TYPE, LANG, "main")
     assert sources == {"__repo__auth": ["src/auth.py"], "__repo__db": ["src/db.py"]}
 
     # ───── Step 3: modify src/auth.py only and commit. ─────
@@ -191,13 +192,13 @@ async def test_real_stale_update_flow(repo, store, monkeypatch):
     # ───── Step 5: create the STALE_UPDATE job and run the handler. ─────
     job = await store.create_job(
         job_type=JobType.STALE_UPDATE,
-        repo_key=make_repo_key(REPO_TYPE, OWNER, REPO, LANG),
+        repo_key=make_repo_key(REPO_TYPE, OWNER, REPO, LANG, "main"),
         trigger=TriggerType.MANUAL,
         priority=Priority.HIGH,
         provider=PROVIDER,
         params={
             "owner": OWNER, "repo": REPO, "repo_type": REPO_TYPE,
-            "language": LANG, "local_path": str(repo),
+            "language": LANG, "branch": "main", "local_path": str(repo),
             "provider": PROVIDER,
         },
     )
@@ -220,7 +221,7 @@ async def test_real_stale_update_flow(repo, store, monkeypatch):
     assert "`auth`" in calls[0]["prompt"] or "auth" in calls[0]["prompt"]
 
     # c) Auth page on disk: NEW content, OLD content gone.
-    auth_md_after = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "auth")
+    auth_md_after = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "auth", "main")
     assert auth_md_after is not None
     assert "JWT" in auth_md_after, (
         f"auth page was not updated:\n---\n{auth_md_after}\n---"
@@ -235,7 +236,7 @@ async def test_real_stale_update_flow(repo, store, monkeypatch):
 
     # d) DB page on disk: byte-for-byte unchanged. The handler must
     #    NOT have touched a page whose source file didn't change.
-    db_md_after = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "db")
+    db_md_after = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "db", "main")
     assert db_md_after == db_md_initial, (
         "db page was modified despite src/db.py being unchanged"
     )
@@ -244,7 +245,7 @@ async def test_real_stale_update_flow(repo, store, monkeypatch):
     #    Next tick will start from new_sha, not initial_sha — proving
     #    the run is durable and won't re-process the same diff.
     from api.jobs.stale_update import _baseline_commit
-    new_baseline = _baseline_commit(REPO_TYPE, OWNER, REPO, LANG)
+    new_baseline = _baseline_commit(REPO_TYPE, OWNER, REPO, LANG, "main")
     assert new_baseline == new_sha, (
         f"baseline did not advance: expected {new_sha}, got {new_baseline}"
     )
@@ -283,7 +284,7 @@ async def test_phase_c_cross_module_page_updated(repo, store, monkeypatch):
         "## Validation\n\n"
         "Validates tokens via `login()`.\n"
     )
-    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     wiki_storage.save_manifest(
         OWNER, REPO, REPO_TYPE, LANG,
         wiki_structure={
@@ -294,11 +295,12 @@ async def test_phase_c_cross_module_page_updated(repo, store, monkeypatch):
         },
         repo_info={"owner": OWNER, "repo": REPO, "type": REPO_TYPE},
         git={"commit": initial_sha, "branch": "main"},
+        branch="main",
     )
-    wiki_storage.save_page(OWNER, REPO, REPO_TYPE, LANG, "auth", auth_md)
+    wiki_storage.save_page(OWNER, REPO, REPO_TYPE, LANG, "auth", auth_md, "main")
 
     # ───── Step 3: seed cross-module synthesis page ─────
-    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     pages_dir = Path(storage_dir) / "pages"
     pages_dir.mkdir(parents=True, exist_ok=True)
 
@@ -370,13 +372,13 @@ async def test_phase_c_cross_module_page_updated(repo, store, monkeypatch):
     # ───── Step 6: create job and run handler ─────
     job = await store.create_job(
         job_type=JobType.STALE_UPDATE,
-        repo_key=make_repo_key(REPO_TYPE, OWNER, REPO, LANG),
+        repo_key=make_repo_key(REPO_TYPE, OWNER, REPO, LANG, "main"),
         trigger=TriggerType.MANUAL,
         priority=Priority.HIGH,
         provider=PROVIDER,
         params={
             "owner": OWNER, "repo": REPO, "repo_type": REPO_TYPE,
-            "language": LANG, "local_path": str(repo),
+            "language": LANG, "branch": "main", "local_path": str(repo),
             "provider": PROVIDER,
         },
     )
@@ -392,7 +394,7 @@ async def test_phase_c_cross_module_page_updated(repo, store, monkeypatch):
     )
 
     # b) Module page `auth` was updated.
-    auth_md_after = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "auth")
+    auth_md_after = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "auth", "main")
     assert "JWT" in auth_md_after, "auth page was not updated with JWT content"
     assert "Validates tokens via `login()`" not in auth_md_after, (
         "old Validation body still present in auth page"
@@ -415,7 +417,7 @@ async def test_phase_c_cross_module_page_updated(repo, store, monkeypatch):
 
     # d) Baseline advanced to new_sha.
     from api.jobs.stale_update import _baseline_commit
-    new_baseline = _baseline_commit(REPO_TYPE, OWNER, REPO, LANG)
+    new_baseline = _baseline_commit(REPO_TYPE, OWNER, REPO, LANG, "main")
     assert new_baseline == new_sha, (
         f"baseline did not advance: expected {new_sha!r}, got {new_baseline!r}"
     )
@@ -428,24 +430,25 @@ async def test_real_stale_update_no_op_when_nothing_changed(
     short-circuit before the selector LLM call. Proves the cheap path
     is actually cheap."""
     sha = _commit(repo, {"src/x.py": "x\n"}, "init")
-    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    wiki_storage.ensure_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     wiki_storage.save_manifest(
         OWNER, REPO, REPO_TYPE, LANG,
         wiki_structure={"pages": [{"id": "x", "filePaths": ["src/x.py"]}]},
         repo_info={"owner": OWNER, "repo": REPO, "type": REPO_TYPE},
         git={"commit": sha},
+        branch="main",
     )
-    wiki_storage.save_page(OWNER, REPO, REPO_TYPE, LANG, "x", "# X\n\nbody\n")
+    wiki_storage.save_page(OWNER, REPO, REPO_TYPE, LANG, "x", "# X\n\nbody\n", "main")
 
     calls = _stub_llm_with_responses(monkeypatch, responses=[])
 
     job = await store.create_job(
         job_type=JobType.STALE_UPDATE,
-        repo_key=make_repo_key(REPO_TYPE, OWNER, REPO, LANG),
+        repo_key=make_repo_key(REPO_TYPE, OWNER, REPO, LANG, "main"),
         trigger=TriggerType.MANUAL, priority=Priority.HIGH,
         provider=PROVIDER,
         params={"owner": OWNER, "repo": REPO, "repo_type": REPO_TYPE,
-                "language": LANG, "local_path": str(repo),
+                "language": LANG, "branch": "main", "local_path": str(repo),
                 "provider": PROVIDER},
     )
     await store.transition(job.job_id, JobStatus.RUNNING)
@@ -455,5 +458,5 @@ async def test_real_stale_update_no_op_when_nothing_changed(
     assert calls == []
 
     # Page unchanged.
-    after = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "x")
+    after = wiki_storage.read_page(OWNER, REPO, REPO_TYPE, LANG, "x", "main")
     assert after == "# X\n\nbody\n"

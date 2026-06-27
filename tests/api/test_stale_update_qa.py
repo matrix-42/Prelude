@@ -92,7 +92,7 @@ def _stub_llm(monkeypatch, response_text: str) -> list[dict]:
 async def _make_job(store, repo_path: str) -> PreludeJob:
     return await store.create_job(
         job_type=JobType.STALE_UPDATE,
-        repo_key=make_repo_key(REPO_TYPE, OWNER, REPO, LANG),
+        repo_key=make_repo_key(REPO_TYPE, OWNER, REPO, LANG, "main"),
         trigger=TriggerType.MANUAL,
         priority=Priority.NORMAL,
         provider=PROVIDER,

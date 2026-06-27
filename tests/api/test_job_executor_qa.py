@@ -32,8 +32,8 @@ from api import jobs as jobs_pkg
 pytestmark = pytest.mark.api
 
 
-REPO = make_repo_key("local", "alice", "myrepo", "en")
-REPO_B = make_repo_key("local", "bob", "another", "en")
+REPO = make_repo_key("local", "alice", "myrepo", "en", "main")
+REPO_B = make_repo_key("local", "bob", "another", "en", "main")
 PROVIDER = "claude-code-subscription"
 PROVIDER_B = "fake-second-provider"
 PARAMS = {"owner": "alice", "repo": "myrepo", "repo_type": "local",

@@ -38,6 +38,10 @@ def _isolate_env(monkeypatch, tmp_path):
     """Scrub real config and redirect persistence to tmp dirs."""
     monkeypatch.setenv("PRELUDE_DB_PATH", str(tmp_path / "jobs.db"))
     monkeypatch.setenv("PRELUDE_TIMEZONE", "UTC")
+    # The single-instance flock holds a module-global fd for the process
+    # lifetime; that leaks across tests in one pytest process. Disable it for
+    # the suite — it has dedicated coverage in test_single_instance.py.
+    monkeypatch.setenv("PRELUDE_DISABLE_SINGLE_INSTANCE", "1")
     # Avoid leaking real auth into tests.
     monkeypatch.delenv("PRELUDE_AUTH_MODE", raising=False)
     monkeypatch.delenv("PRELUDE_AUTH_CODE", raising=False)

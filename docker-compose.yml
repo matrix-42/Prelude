@@ -1,0 +1,60 @@
+# Build + run Prelude on one host (the chosen Jenkins model). Usage:
+#   docker compose --env-file .env.docker up -d --build
+# On Jenkins the deploy job injects the secret env vars (from credentials)
+# instead of --env-file. See DOCKER.md / DEVOPS.md.
+
+services:
+  prelude:
+    build:
+      context: .
+      args:
+        NEXT_PUBLIC_BACKEND_PORT: "8001"
+    image: prelude:local
+    restart: unless-stopped
+
+    # Secrets + config come from the environment (shell / --env-file / Jenkins).
+    # Never baked into the image. Empty defaults so compose doesn't warn.
+    environment:
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      PRELUDE_CONFLICT_TOKEN: ${PRELUDE_CONFLICT_TOKEN:-}
+      PRELUDE_DIAG_TOKEN: ${PRELUDE_DIAG_TOKEN:-}
+      PRELUDE_SECRET_KEY: ${PRELUDE_SECRET_KEY:-}
+      TZ: ${TZ:-America/Los_Angeles}
+      PRELUDE_TIMEZONE: ${PRELUDE_TIMEZONE:-America/Los_Angeles}
+
+    # Published ports bind to PRELUDE_BIND_ADDR (default loopback). Set it to the
+    # host's internal IP only behind a firewall / trusted subnet.
+    #   3000 = team UI ; 8001 = backend API (skills POST /api/wiki/conflicts,
+    #   browser WebSocket, /api/diagnostics).
+    ports:
+      - "${PRELUDE_BIND_ADDR:-127.0.0.1}:3000:3000"
+      - "${PRELUDE_BIND_ADDR:-127.0.0.1}:8001:8001"
+
+    # All durable state (wikicache, jobs.db, clones, secret.key) on one volume.
+    volumes:
+      - prelude-data:/home/prelude/.prelude
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+
+    # Hardening + footprint caps so it can't compromise/starve the Jenkins host.
+    # (Top-level keys apply to `docker compose up`; deploy.resources is Swarm-only.)
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: ${PRELUDE_MEM_LIMIT:-6g}
+    cpus: ${PRELUDE_CPUS:-4.0}
+    pids_limit: ${PRELUDE_PIDS_LIMIT:-512}
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  prelude-data:

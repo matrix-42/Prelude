@@ -29,10 +29,11 @@ pytestmark = pytest.mark.api
 
 
 OWNER, REPO, REPO_TYPE, LANG = "alice", "myrepo", "local", "en"
-REPO_KEY = make_repo_key(REPO_TYPE, OWNER, REPO, LANG)
+REPO_KEY = make_repo_key(REPO_TYPE, OWNER, REPO, LANG, "main")
 PROVIDER = "claude-code-subscription"
 PARAMS = {"owner": OWNER, "repo": REPO, "repo_type": REPO_TYPE,
-          "language": LANG, "local_path": "/tmp/x", "provider": PROVIDER}
+          "language": LANG, "branch": "main",
+          "local_path": "/tmp/x", "provider": PROVIDER}
 MOD = REPO  # Synthetic-root module name == repo name
 
 
@@ -46,12 +47,13 @@ def _seed_manifest(pages_meta: list[dict]) -> None:
     import json as _json
     import os
     from api import wiki_storage
-    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     os.makedirs(storage_dir, exist_ok=True)
     wiki_storage.update_generation_yaml_safe(
         storage_dir,
         updates={"init": {"owner": OWNER, "repo": REPO,
-                          "repo_type": REPO_TYPE, "language": LANG}},
+                          "repo_type": REPO_TYPE, "language": LANG,
+                          "branch": "main"}},
     )
     mod_dir = os.path.join(storage_dir, "modules", MOD)
     os.makedirs(os.path.join(mod_dir, "pages"), exist_ok=True)
@@ -65,7 +67,7 @@ def _seed_page_file(page_id: str, content: str) -> None:
     """Write a page file into the module pages directory."""
     import os
     from api import wiki_storage
-    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG)
+    storage_dir = wiki_storage.get_storage_dir(OWNER, REPO, REPO_TYPE, LANG, "main")
     pages_dir = os.path.join(storage_dir, "modules", MOD, "pages")
     os.makedirs(pages_dir, exist_ok=True)
     with open(os.path.join(pages_dir, f"{page_id}.md"), "w", encoding="utf-8") as _f:

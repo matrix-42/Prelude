@@ -57,21 +57,29 @@ def test_now_aware_uses_prelude_timezone(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_make_and_parse_repo_key_roundtrip():
-    key = make_repo_key("local", "alice", "myrepo", "en")
-    assert key == "local__alice__myrepo__en"
+    from api.job_model import branch_id
+    key = make_repo_key("local", "alice", "myrepo", "en", "main")
+    assert key == f"local__alice__myrepo__{branch_id('main')}__en"
     assert parse_repo_key(key) == ("local", "alice", "myrepo", "en")
 
 
-def test_parse_repo_key_with_double_underscores_in_name():
-    # Real owner/repo names can contain underscores. split with maxsplit=3
-    # protects the language field from being eaten.
-    key = "local__my_owner__some__repo__en"
-    assert parse_repo_key(key) == ("local", "my_owner", "some", "repo__en")
+def test_parse_repo_key_with_underscores_in_name():
+    # Real owner/repo names can contain underscores. The 5-part shape's
+    # b-<hex> branch_id discriminator keeps owner/repo/language correct.
+    from api.job_model import branch_id
+    bid = branch_id("main")
+    key = f"local__my_owner__some_repo__{bid}__en"
+    assert parse_repo_key(key) == ("local", "my_owner", "some_repo", "en")
 
 
 def test_parse_repo_key_rejects_malformed():
     with pytest.raises(ValueError):
         parse_repo_key("only__three__parts")
+
+
+def test_parse_repo_key_rejects_legacy_4part():
+    with pytest.raises(ValueError):
+        parse_repo_key("local__alice__myrepo__en")
 
 
 # ---------------------------------------------------------------------------
