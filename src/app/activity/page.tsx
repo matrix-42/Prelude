@@ -8,6 +8,7 @@ import { JobDetailDrawer } from '@/components/jobs/JobDetailDrawer';
 import { useJobs } from '@/hooks/useJobs';
 import { useVisiblePolling } from '@/hooks/useVisiblePolling';
 import { Job } from '@/types/jobs';
+import { RelativeTime } from '@/components/jobs/RelativeTime';
 
 type Tab = 'actions' | 'conflicts' | 'jobs';
 
@@ -32,6 +33,7 @@ interface ConflictRow {
   status: string;
   seen_count: number;
   updated_at: string;
+  last_seen_at?: string | null;
   last_processed_at: string | null;
   resolution: string | null;
   wiki_claim?: string | null;
@@ -39,6 +41,8 @@ interface ConflictRow {
   source_ref?: string | null;
   note?: string | null;
   created_at?: string | null;
+  first_seen_at?: string | null;
+  processing_job_id?: string | null;
 }
 
 function fmtTs(ts: string | null | undefined): string {
@@ -52,6 +56,45 @@ function repoLabel(k: string | null): string {
   if (!k) return '—';
   const p = k.split('__');
   return p.length >= 3 ? `${p[1]}/${p[2]}` : k;
+}
+
+// Resolution is a JSON blob ({verdict, action, reason, ...}); show a short gist.
+function resolutionSummary(resolution: string | null): string {
+  if (!resolution) return '—';
+  try {
+    const r = JSON.parse(resolution);
+    return r.verdict || r.action || resolution;
+  } catch { return resolution; }
+}
+
+function prettyJsonStr(s: string): string {
+  try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; }
+}
+
+// Restrained action colouring: secret.* (security-sensitive) stands out;
+// system.* is muted; everything else is the default action blue.
+function actionColor(action: string): string {
+  if (action.startsWith('secret.')) return 'text-amber-700 dark:text-amber-400';
+  if (action.startsWith('system.')) return 'text-gray-500';
+  return 'text-blue-700 dark:text-blue-300';
+}
+
+// Time-range options for the audit filter → ?since=ISO.
+const RANGE_MS: Record<string, number> = {
+  '1h': 3_600_000, '24h': 86_400_000, '7d': 604_800_000,
+};
+
+// Clickable short job id that opens the JobDetailDrawer (cross-link to a job).
+function JobLink({ jobId, onOpen }: { jobId: string; onOpen: (id: string) => void }) {
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(jobId)}
+      className="font-mono text-blue-600 dark:text-blue-400 hover:underline"
+    >
+      {jobId.slice(0, 8)}…
+    </button>
+  );
 }
 
 const Badge = ({ children }: { children: React.ReactNode }) => (
@@ -69,22 +112,26 @@ const ACTION_OPTIONS = [
   'conflict_reconcile.run', 'system.startup', 'system.shutdown',
 ];
 const ACTOR_KINDS = ['api', 'scheduler', 'system'];
+// Exact ConflictStatus vocabulary (api/conflict_model.py).
 const CONFLICT_STATUSES = [
-  'pending', 'processing', 'corrected', 'dismissed_invalid',
-  'dismissed_already_correct', 'dismissed_false_alarm',
+  'pending', 'processing', 'deferred', 'resolved_fixed',
+  'dismissed_already_correct', 'dismissed_false_alarm', 'dismissed_invalid',
 ];
+const OPEN_CONFLICT_STATUSES = ['pending', 'processing', 'deferred'];
 
-// Semantic colours for conflict status, matching the app's coloured-status
-// convention (StatusBadge). pending=amber, processing=blue, corrected=green,
+// Semantic colours matching the app's coloured-status convention (StatusBadge):
+// resolved_fixed=green, pending=amber, processing=blue, deferred=indigo,
 // dismissed_*=neutral.
 function ConflictStatusBadge({ status }: { status: string }) {
-  const cls = status === 'pending'
-    ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
-    : status === 'processing'
-      ? 'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300'
-      : status === 'corrected'
-        ? 'bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300'
-        : 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300';
+  const cls = status === 'resolved_fixed'
+    ? 'bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300'
+    : status === 'pending'
+      ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+      : status === 'processing'
+        ? 'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300'
+        : status === 'deferred'
+          ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900/40 dark:text-indigo-300'
+          : 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300';
   return <span className={`inline-block rounded px-1.5 py-0.5 text-xs ${cls}`}>{status}</span>;
 }
 
@@ -121,10 +168,30 @@ function FilterSelect({
   );
 }
 
+function FilterInput({
+  value, onChange, placeholder, testid,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  placeholder: string;
+  testid?: string;
+}) {
+  return (
+    <input
+      data-testid={testid}
+      type="search"
+      placeholder={placeholder}
+      value={value}
+      onChange={e => onChange(e.target.value)}
+      className="px-2 py-1 text-sm rounded border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-200 w-48"
+    />
+  );
+}
+
 // ----------------------------------------------------------------- Actions
 const ACTION_COLUMNS: Column<AuditEntry>[] = [
   { key: 'ts', header: 'Time', className: 'whitespace-nowrap text-gray-500',
-    render: r => fmtTs(r.ts) },
+    render: r => <RelativeTime iso={r.ts} /> },
   { key: 'actor', header: 'Actor', render: r => (
       <span className="whitespace-nowrap">
         <Badge>{r.actor_kind}</Badge>
@@ -133,7 +200,7 @@ const ACTION_COLUMNS: Column<AuditEntry>[] = [
       </span>
     ) },
   { key: 'action', header: 'Action',
-    render: r => <code className="text-blue-700 dark:text-blue-300">{r.action}</code> },
+    render: r => <code className={actionColor(r.action)}>{r.action}</code> },
   { key: 'repo_key', header: 'Repo', render: r => repoLabel(r.repo_key) },
   { key: 'target', header: 'Target', className: 'max-w-[14rem] truncate',
     render: r => <span title={r.target ?? ''}>{r.target ?? '—'}</span> },
@@ -150,19 +217,29 @@ const ACTION_COLUMNS: Column<AuditEntry>[] = [
 function ActionsTab() {
   const [action, setAction] = useState('');
   const [actorKind, setActorKind] = useState('');
+  const [repoQuery, setRepoQuery] = useState('');
+  const [range, setRange] = useState('');
+  const [sel, setSel] = useState<AuditEntry | null>(null);
+  const [selJob, setSelJob] = useState<string | null>(null);
   const { data, isLoading, error } = useVisiblePolling<{ entries: AuditEntry[] }>(
     async (signal) => {
       const qs = new URLSearchParams({ limit: '300' });
       if (action) qs.set('action', action);
+      const ms = RANGE_MS[range];
+      if (ms) qs.set('since', new Date(Date.now() - ms).toISOString());
       const r = await fetch(`/api/audit?${qs}`, { signal });
       if (!r.ok) throw new Error(`/api/audit ${r.status}`);
       return r.json();
     },
-    { intervalMs: 10_000, deps: [action] },
+    { intervalMs: 10_000, deps: [action, range] },
   );
-  const [sel, setSel] = useState<AuditEntry | null>(null);
   let rows = data?.entries ?? [];
   if (actorKind) rows = rows.filter(e => e.actor_kind === actorKind);
+  if (repoQuery) {
+    const q = repoQuery.toLowerCase();
+    rows = rows.filter(e =>
+      (e.repo_key ?? '').toLowerCase().includes(q) || repoLabel(e.repo_key).toLowerCase().includes(q));
+  }
 
   return (
     <>
@@ -171,6 +248,19 @@ function ActionsTab() {
           options={ACTION_OPTIONS} allLabel="All actions" />
         <FilterSelect testid="filter-actor" value={actorKind} onChange={setActorKind}
           options={ACTOR_KINDS} allLabel="All actors" />
+        <select
+          data-testid="filter-action-range"
+          value={range}
+          onChange={e => setRange(e.target.value)}
+          className="text-sm rounded border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 px-2 py-1 text-gray-700 dark:text-gray-200"
+        >
+          <option value="">All time</option>
+          <option value="1h">Last hour</option>
+          <option value="24h">Last 24h</option>
+          <option value="7d">Last 7 days</option>
+        </select>
+        <FilterInput testid="filter-action-repo" value={repoQuery} onChange={setRepoQuery}
+          placeholder="Filter by repo..." />
       </FilterBar>
       <ActivityTable
         testid="activity-actions"
@@ -192,13 +282,15 @@ function ActionsTab() {
           <>
             <KVGrid rows={[
               ['time', fmtTs(sel.ts)],
-              ['action', <code key="a" className="font-mono">{sel.action}</code>],
+              ['action', <code key="a" className={`font-mono ${actionColor(sel.action)}`}>{sel.action}</code>],
               ['actor', <>{sel.actor_kind}{sel.actor ? ` · ${sel.actor}` : ''}</>],
               ['via token', sel.via_token ?? '—'],
               ['repo', sel.repo_key ?? '—'],
               ['target', sel.target ?? '—'],
               ['outcome', sel.outcome],
-              ['job_id', sel.job_id ?? '—'],
+              ['job', sel.job_id
+                ? <JobLink key="j" jobId={sel.job_id} onOpen={setSelJob} />
+                : '—'],
             ]} />
             <DetailBlock label="Detail">
               {JSON.stringify(sel.detail ?? {}, null, 2)}
@@ -206,6 +298,7 @@ function ActionsTab() {
           </>
         )}
       </DetailDrawer>
+      <JobDetailDrawer jobId={selJob} onClose={() => setSelJob(null)} />
     </>
   );
 }
@@ -213,39 +306,97 @@ function ActionsTab() {
 // --------------------------------------------------------------- Conflicts
 const CONFLICT_COLUMNS: Column<ConflictRow>[] = [
   { key: 'repo_key', header: 'Repo', render: r => repoLabel(r.repo_key) },
-  { key: 'page_id', header: 'Page', className: 'max-w-[14rem] truncate',
+  { key: 'page_id', header: 'Page', className: 'max-w-[12rem] truncate',
     render: r => <span title={r.page_id}>{r.page_id}</span> },
   { key: 'status', header: 'Status', render: r => <ConflictStatusBadge status={r.status} /> },
   { key: 'seen_count', header: 'Seen', className: 'text-right',
     render: r => r.seen_count },
-  { key: 'last_processed_at', header: 'Last processed',
+  { key: 'last_seen_at', header: 'Last seen',
     className: 'whitespace-nowrap text-gray-500',
-    render: r => fmtTs(r.last_processed_at) },
-  { key: 'resolution', header: 'Resolution', className: 'max-w-[18rem] truncate',
-    render: r => <span title={r.resolution ?? ''} className="text-xs text-gray-500">{r.resolution ?? '—'}</span> },
+    render: r => <RelativeTime iso={r.last_seen_at} /> },
+  { key: 'last_processed_at', header: 'Processed',
+    className: 'whitespace-nowrap text-gray-500',
+    render: r => <RelativeTime iso={r.last_processed_at} /> },
+  { key: 'resolution', header: 'Resolution', className: 'max-w-[16rem] truncate',
+    render: r => <span title={r.resolution ?? ''} className="text-xs text-gray-500">{resolutionSummary(r.resolution)}</span> },
 ];
 
 function ConflictsTab() {
   const [status, setStatus] = useState('');
+  const [openOnly, setOpenOnly] = useState(false);
+  const [repoQuery, setRepoQuery] = useState('');
+  const [sel, setSel] = useState<ConflictRow | null>(null);
+  const [selJob, setSelJob] = useState<string | null>(null);
+
+  // status is server-side; "open only" needs all rows (3 statuses) → client-filter.
+  const effStatus = openOnly ? '' : status;
   const { data, isLoading, error } = useVisiblePolling<{ conflicts: ConflictRow[] }>(
     async (signal) => {
       const qs = new URLSearchParams({ limit: '500' });
-      if (status) qs.set('status', status);
+      if (effStatus) qs.set('status', effStatus);
       const r = await fetch(`/api/wiki/conflicts?${qs}`, { signal });
       if (!r.ok) throw new Error(`/api/wiki/conflicts ${r.status}`);
       return r.json();
     },
-    { intervalMs: 10_000, deps: [status] },
+    { intervalMs: 10_000, deps: [effStatus] },
   );
-  const [sel, setSel] = useState<ConflictRow | null>(null);
-  const rows = data?.conflicts ?? [];
+  const summary = useVisiblePolling<{ counts: Record<string, number> }>(
+    async (signal) => {
+      const r = await fetch('/api/wiki/conflicts/summary', { signal });
+      if (!r.ok) throw new Error(`/summary ${r.status}`);
+      return r.json();
+    },
+    { intervalMs: 15_000 },
+  );
+  const counts = summary.data?.counts ?? {};
+
+  let rows = data?.conflicts ?? [];
+  if (openOnly) rows = rows.filter(c => OPEN_CONFLICT_STATUSES.includes(c.status));
+  if (repoQuery) {
+    const q = repoQuery.toLowerCase();
+    rows = rows.filter(c =>
+      c.repo_key.toLowerCase().includes(q) || repoLabel(c.repo_key).toLowerCase().includes(q));
+  }
 
   return (
     <>
+      {/* Status summary chips — click to filter. */}
+      <div className="flex flex-wrap items-center gap-1.5 mb-3">
+        {CONFLICT_STATUSES.filter(s => (counts[s] ?? 0) > 0).map(s => (
+          <button
+            key={s}
+            type="button"
+            data-testid={`conflict-summary-${s}`}
+            onClick={() => { setOpenOnly(false); setStatus(status === s ? '' : s); }}
+            className={
+              'flex items-center gap-1 px-1.5 py-0.5 rounded text-xs border ' +
+              (status === s && !openOnly
+                ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/40'
+                : 'border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-900/40')
+            }
+          >
+            <ConflictStatusBadge status={s} />
+            <span className="text-gray-500">{counts[s]}</span>
+          </button>
+        ))}
+        {Object.keys(counts).length === 0 && (
+          <span className="text-xs text-gray-400">no conflicts reported</span>
+        )}
+      </div>
+
       <FilterBar count={rows.length}>
-        <FilterSelect testid="filter-conflict-status" value={status} onChange={setStatus}
+        <FilterSelect testid="filter-conflict-status" value={openOnly ? '' : status}
+          onChange={v => { setOpenOnly(false); setStatus(v); }}
           options={CONFLICT_STATUSES} allLabel="All statuses" />
+        <label className="flex items-center gap-1 text-sm text-gray-600 dark:text-gray-300">
+          <input type="checkbox" data-testid="filter-conflict-open" checked={openOnly}
+            onChange={e => setOpenOnly(e.target.checked)} />
+          Open only
+        </label>
+        <FilterInput testid="filter-conflict-repo" value={repoQuery} onChange={setRepoQuery}
+          placeholder="Filter by repo..." />
       </FilterBar>
+
       <ActivityTable
         testid="activity-conflicts"
         columns={CONFLICT_COLUMNS}
@@ -256,6 +407,7 @@ function ConflictsTab() {
         error={error}
         emptyText="No conflicts match — the wiki agrees with the source."
       />
+
       <DetailDrawer
         testid="activity-conflict-detail"
         open={!!sel}
@@ -269,18 +421,23 @@ function ConflictsTab() {
               ['page', sel.page_id],
               ['status', <ConflictStatusBadge key="s" status={sel.status} />],
               ['seen', sel.seen_count],
-              ['created', fmtTs(sel.created_at)],
-              ['updated', fmtTs(sel.updated_at)],
-              ['processed', fmtTs(sel.last_processed_at)],
+              ['first seen', <RelativeTime key="f" iso={sel.first_seen_at} />],
+              ['last seen', <RelativeTime key="l" iso={sel.last_seen_at} />],
+              ['processed', <RelativeTime key="p" iso={sel.last_processed_at} />],
+              ...(sel.processing_job_id
+                ? [['job', <JobLink key="j" jobId={sel.processing_job_id} onOpen={setSelJob} />]] as Array<[string, React.ReactNode]>
+                : []),
             ]} />
             <DetailBlock label="Wiki claim">{sel.wiki_claim || '—'}</DetailBlock>
             <DetailBlock label="Source truth">{sel.source_truth || '—'}</DetailBlock>
             {sel.source_ref && <DetailBlock label="Source ref">{sel.source_ref}</DetailBlock>}
             {sel.note && <DetailBlock label="Note">{sel.note}</DetailBlock>}
-            {sel.resolution && <DetailBlock label="Resolution">{sel.resolution}</DetailBlock>}
+            {sel.resolution && <DetailBlock label="Resolution">{prettyJsonStr(sel.resolution)}</DetailBlock>}
           </>
         )}
       </DetailDrawer>
+
+      <JobDetailDrawer jobId={selJob} onClose={() => setSelJob(null)} />
     </>
   );
 }

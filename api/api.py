@@ -1937,7 +1937,9 @@ def _conflict_to_dict(c) -> dict:
         "source_truth": c.source_truth, "source_ref": c.source_ref,
         "note": c.note, "seen_count": c.seen_count,
         "created_at": c.created_at, "updated_at": c.updated_at,
+        "first_seen_at": c.first_seen_at,
         "last_seen_at": c.last_seen_at, "last_processed_at": c.last_processed_at,
+        "processing_job_id": c.processing_job_id,
         "resolution": c.resolution,
     }
 
