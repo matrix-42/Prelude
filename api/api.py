@@ -17,6 +17,8 @@ from api.logging_config import setup_logging
 setup_logging()
 logger = logging.getLogger(__name__)
 
+from api import audit  # audit-log emit helper (never raises into callers)
+
 
 # Initialize FastAPI app
 from contextlib import asynccontextmanager
@@ -137,9 +139,13 @@ async def lifespan(_app: "FastAPI"):
     _app.state.executor = executor
     _app.state.scheduler = scheduler
 
+    await audit.record(store, action=audit.A.SYSTEM_STARTUP, actor_kind="system")
+
     try:
         yield
     finally:
+        await audit.record(store, action=audit.A.SYSTEM_SHUTDOWN,
+                           actor_kind="system")
         try:
             await executor.shutdown(grace_seconds=grace)
         except Exception:
@@ -591,7 +597,7 @@ def _get_executor():
 
 
 @app.post("/api/wiki/generate")
-async def wiki_generate(request: WikiGenerateRequest):
+async def wiki_generate(request: WikiGenerateRequest, http_request: Request):
     """Create a GENERATE_WIKI job. Idempotent on (repo, params_hash).
 
     Returns 200 with the existing job_id if a same-params active job
@@ -692,6 +698,12 @@ async def wiki_generate(request: WikiGenerateRequest):
         canonical_branch,  # Phase 3: branch-aware filter dir
     )
 
+    await audit.record(store, action=audit.A.WIKI_GENERATE, request=http_request,
+                       repo_key=repo_key, target=job.job_id,
+                       detail={"tier": params.get("tier"),
+                               "branch": canonical_branch,
+                               "provider": request.provider},
+                       job_id=job.job_id)
     return {"job_id": job.job_id, "status": job.status.value.lower()}
 
 
@@ -800,11 +812,13 @@ async def wiki_status(job_id: str):
 
 
 @app.delete("/api/wiki/jobs/{job_id}")
-async def wiki_cancel(job_id: str):
+async def wiki_cancel(job_id: str, request: Request = None):
     """Cancel a wiki generation job in any cancellable state.
 
     Migration-only project: there is no legacy in-memory WikiJob
-    cancel path — missing row is 404.
+    cancel path — missing row is 404. The single cancel impl: the
+    `/api/jobs/{id}/cancel` endpoint delegates here, so auditing this
+    one function covers both entry paths exactly once.
     """
     store = _get_store()
     executor = _get_executor()
@@ -820,6 +834,8 @@ async def wiki_cancel(job_id: str):
                 status_code=409,
                 detail=f"Job is in non-cancellable state: {job.status.value}",
             )
+        await audit.record(store, action=audit.A.JOB_CANCEL, request=request,
+                           repo_key=job.repo_key, target=job_id, job_id=job_id)
         return {"status": "cancelled"}
 
     # No executor wired (running outside lifespan, e.g. some tests):
@@ -827,6 +843,8 @@ async def wiki_cancel(job_id: str):
     from api.job_model import now_aware as _now
     if job.status in (JobStatus.PENDING, JobStatus.RATE_LIMITED):
         await store.transition(job_id, JobStatus.CANCELLED, completed_at=_now())
+        await audit.record(store, action=audit.A.JOB_CANCEL, request=request,
+                           repo_key=job.repo_key, target=job_id, job_id=job_id)
         return {"status": "cancelled"}
     raise HTTPException(
         status_code=409,
@@ -910,7 +928,7 @@ async def has_stored_token(repo_key: str):
 
 
 @app.put("/api/secrets/token")
-async def put_stored_token(body: _TokenPutBody):
+async def put_stored_token(body: _TokenPutBody, request: Request):
     """Encrypt + store the token at-rest under repo_key. Fail-closed
     when no PRELUDE_SECRET_KEY is configured (503). Rejects 4-part
     keys with 400 — Phase 4 E forbids legacy-shape writes."""
@@ -929,15 +947,22 @@ async def put_stored_token(body: _TokenPutBody):
     ct = secret_store.encrypt(body.token)
     store = _get_store()
     await store.put_secret_ct(body.repo_key, "token", ct)
+    # Audit the ACTION only — never the token value (detail carries name).
+    await audit.record(store, action=audit.A.SECRET_STORE, request=request,
+                       repo_key=body.repo_key, target="token",
+                       detail={"name": "token"})
     return {"stored": True}
 
 
 @app.delete("/api/secrets/token")
-async def delete_stored_token(repo_key: str):
+async def delete_stored_token(repo_key: str, request: Request):
     """Remove the stored token for this repo_key. Rejects 4-part keys."""
     _require_5part_repo_key(repo_key)
     store = _get_store()
     removed = await store.delete_secret(repo_key, "token")
+    await audit.record(store, action=audit.A.SECRET_DELETE, request=request,
+                       repo_key=repo_key, target="token",
+                       detail={"name": "token", "removed": removed})
     return {"deleted": removed}
 
 
@@ -996,8 +1021,8 @@ async def resolve_branch_canonical(body: _BranchResolveBody):
 
 
 @app.post("/api/jobs/{job_id}/cancel")
-async def cancel_job_endpoint(job_id: str):
-    return await wiki_cancel(job_id)
+async def cancel_job_endpoint(job_id: str, request: Request = None):
+    return await wiki_cancel(job_id, request)
 
 
 from pydantic import BaseModel as _JobsBaseModel
@@ -1011,7 +1036,7 @@ class _TriggerBody(_JobsBaseModel):
 
 
 @app.post("/api/jobs/trigger/{job_type}")
-async def trigger_job(job_type: str, body: _TriggerBody):
+async def trigger_job(job_type: str, body: _TriggerBody, http_request: Request = None):
     """Manually create a HIGH-priority MANUAL job for the requested type.
 
     Idempotent — if an active job already exists for
@@ -1216,7 +1241,7 @@ async def trigger_job(job_type: str, body: _TriggerBody):
     if body.force_rebuild:
         for active_job in await store.get_active_jobs(jt, effective_repo_key):
             try:
-                await wiki_cancel(active_job.job_id)
+                await wiki_cancel(active_job.job_id, http_request)
             except Exception:
                 pass
             # Force DB transition immediately so create_job doesn't see it as active
@@ -1259,11 +1284,16 @@ async def trigger_job(job_type: str, body: _TriggerBody):
                 "existing_params": _scrub_params_for_response(exc.existing_params or {}),
             },
         )
+    await audit.record(store, action=audit.A.JOB_TRIGGER, request=http_request,
+                       repo_key=effective_repo_key, target=job.job_id,
+                       detail={"job_type": jt.value,
+                               "force_rebuild": bool(body.force_rebuild)},
+                       job_id=job.job_id)
     return {"job_id": job.job_id, "status": job.status.value.lower()}
 
 
 @app.post("/api/jobs/{job_id}/resume")
-async def resume_job(job_id: str):
+async def resume_job(job_id: str, request: Request = None):
     """Manually re-queue a RATE_LIMITED job (skip the retry_at wait)."""
     store = _get_store()
     job = await store.get_job(job_id)
@@ -1282,6 +1312,8 @@ async def resume_job(job_id: str):
     except Exception as exc:
         # PoisonPillError or other — surface as 409.
         raise HTTPException(status_code=409, detail=str(exc))
+    await audit.record(store, action=audit.A.JOB_RESUME, request=request,
+                       repo_key=job.repo_key, target=job_id, job_id=job_id)
     return {"status": "pending"}
 
 
@@ -1318,7 +1350,7 @@ class _SchedulePatch(_SchedBaseModel):
 
 
 @app.delete("/api/schedules/{job_type}/{repo_key}")
-async def delete_schedule(job_type: str, repo_key: str):
+async def delete_schedule(job_type: str, repo_key: str, request: Request = None):
     """Delete a schedule. 404 if no schedule exists for that
     (job_type, repo_key). Does not cancel in-flight jobs already
     created by the schedule. Phase 4 E: 4-part repo_keys are rejected
@@ -1334,11 +1366,15 @@ async def delete_schedule(job_type: str, repo_key: str):
     if target is None:
         raise HTTPException(status_code=404, detail="Schedule not found")
     await store.delete_schedule(target.id)
+    await audit.record(store, action=audit.A.SCHEDULE_DELETE, request=request,
+                       repo_key=repo_key, target=str(target.id),
+                       detail={"job_type": job_type})
     return {"status": "deleted"}
 
 
 @app.put("/api/schedules/{job_type}/{repo_key}")
-async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
+async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch,
+                          request: Request = None):
     # Phase 4 E (no backward compat): schedule writes MUST be branch-
     # aware. A 4-part legacy `repo_key` here would create a branchless
     # `job_schedules` row — exactly the kind of row the scheduler's
@@ -1394,11 +1430,19 @@ async def update_schedule(job_type: str, repo_key: str, patch: _SchedulePatch):
             job_type=jt, repo_key=repo_key, cron=cron_to_use,
             enabled=True if patch.enabled is None else patch.enabled,
         )
+        await audit.record(store, action=audit.A.SCHEDULE_UPSERT, request=request,
+                           repo_key=repo_key,
+                           detail={"job_type": job_type, "cron": cron_to_use,
+                                   "created": True})
         return {"status": "created", "cron": cron_to_use, "auto_assigned": patch.cron is None}
 
     await store.update_schedule(
         target.id, cron=patch.cron, enabled=patch.enabled,
     )
+    await audit.record(store, action=audit.A.SCHEDULE_UPSERT, request=request,
+                       repo_key=repo_key, target=str(target.id),
+                       detail={"job_type": job_type, "cron": patch.cron,
+                               "enabled": patch.enabled})
     return {"status": "updated"}
 
 
@@ -1560,7 +1604,7 @@ async def wiki_guidance_get(owner: str, repo: str, repo_type: str):
 
 
 @app.post("/api/wiki/guidance")
-async def wiki_guidance_save(body: GuidanceSaveRequest):
+async def wiki_guidance_save(body: GuidanceSaveRequest, request: Request = None):
     """Save stored guidance for the given repo identity."""
     if not (body.owner and body.repo and body.repo_type):
         raise HTTPException(status_code=400, detail="owner, repo, and repo_type required")
@@ -1570,6 +1614,12 @@ async def wiki_guidance_save(body: GuidanceSaveRequest):
         path = write_guidance_file(body.repo_type, body.owner, body.repo, body.text)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save: {e}")
+    # Guidance is repo-level (no branch) → no 5-part repo_key; identify by path.
+    await audit.record(store=_get_store(), action=audit.A.GUIDANCE_SAVE,
+                       request=request, target=f"{body.owner}/{body.repo}",
+                       detail={"owner": body.owner, "repo": body.repo,
+                               "repo_type": body.repo_type,
+                               "bytes": len(body.text.encode("utf-8"))})
     return {"status": "saved", "path": str(path), "bytes": len(body.text.encode("utf-8"))}
 
 
@@ -1592,7 +1642,8 @@ class GuidanceRegenerateRequest(_GBaseModel):
 
 
 @app.post("/api/wiki/guidance/regenerate")
-async def wiki_guidance_regenerate(body: GuidanceRegenerateRequest):
+async def wiki_guidance_regenerate(body: GuidanceRegenerateRequest,
+                                   request: Request = None):
     """Save guidance + archive existing cache + start a fresh generation job."""
     if len(body.text.encode("utf-8")) > MAX_GUIDANCE_BYTES:
         raise HTTPException(status_code=400, detail=f"Guidance exceeds {MAX_GUIDANCE_BYTES} bytes")
@@ -1653,6 +1704,16 @@ async def wiki_guidance_regenerate(body: GuidanceRegenerateRequest):
         custom_guidance=body.text or None,
     )
     new_job_id = await start_generation(gen_req)
+    try:
+        _regen_key = make_repo_key(body.repo_type, body.owner, body.repo,
+                                   body.language, canonical_branch)
+    except Exception:
+        _regen_key = None
+    await audit.record(store=_get_store(), action=audit.A.GUIDANCE_REGENERATE,
+                       request=request, repo_key=_regen_key, target=new_job_id,
+                       detail={"tier": body.tier, "branch": canonical_branch,
+                               "archived": bool(archive_path)},
+                       job_id=new_job_id)
     return {
         "job_id": new_job_id,
         "cancelled_jobs": cancelled_jobs,
@@ -1945,6 +2006,13 @@ async def report_wiki_conflict(body: _ConflictReport, request: Request):
             status_code=429,
             detail=f"Conflict queue full ({e.scope} cap {e.limit}); try later.",
         )
+    # Audit only NEW conflicts — duplicate reports are deduped/capped at intake
+    # and would otherwise dominate the ledger (external skill clients).
+    if was_new:
+        await audit.record(store, action=audit.A.CONFLICT_REPORT, request=request,
+                           repo_key=resolved_key, target=conflict.page_id,
+                           detail={"page_id": conflict.page_id,
+                                   "fingerprint": conflict.fingerprint})
     return {
         "id": conflict.id, "key": resolved_key, "page_id": conflict.page_id,
         "status": conflict.status.value, "was_new": was_new,
@@ -1952,9 +2020,29 @@ async def report_wiki_conflict(body: _ConflictReport, request: Request):
     }
 
 
+@app.get("/api/wiki/conflicts")
+async def wiki_conflicts_global(
+    request: Request,
+    status: Optional[str] = Query(None),
+    limit: int = Query(500, ge=1, le=2000),
+):
+    """Global conflict list across all wikis (Activity → Conflicts tab).
+
+    Gated like the audit ledger. Existing `list_conflicts` already lists
+    globally when `repo_key` is omitted.
+    """
+    _diag_gate(request)
+    store = _get_store()
+    rows = await store.list_conflicts(repo_key=None, status=status, limit=limit)
+    return {"count": len(rows),
+            "conflicts": [_conflict_to_dict(c) for c in rows]}
+
+
 @app.get("/api/wiki/conflicts/summary")
-async def wiki_conflicts_summary(key: Optional[str] = Query(None)):
+async def wiki_conflicts_summary(request: Request,
+                                 key: Optional[str] = Query(None)):
     """Counts per status — global, or scoped to one 5-part wiki key."""
+    _diag_gate(request)
     if key:
         _require_5part_repo_key(key)
     store = _get_store()
@@ -1962,13 +2050,46 @@ async def wiki_conflicts_summary(key: Optional[str] = Query(None)):
 
 
 @app.get("/api/wiki/conflicts/{key}")
-async def wiki_conflicts_list(key: str, status: Optional[str] = Query(None)):
-    """List conflicts for a 5-part wiki key, optionally filtered by status."""
+async def wiki_conflicts_list(key: str, request: Request,
+                              status: Optional[str] = Query(None)):
+    """List conflicts for a 5-part wiki key, optionally filtered by status.
+
+    Gated like the audit ledger (Codex Q1): conflict rows carry untrusted
+    reporter-supplied text. Browser reaches it via the token-injecting proxy.
+    """
+    _diag_gate(request)
     _require_5part_repo_key(key)
     store = _get_store()
     rows = await store.list_conflicts(repo_key=key, status=status)
     return {"key": key, "count": len(rows),
             "conflicts": [_conflict_to_dict(c) for c in rows]}
+
+
+@app.get("/api/audit")
+async def get_audit_log(
+    request: Request,
+    repo_key: Optional[str] = Query(None),
+    action: Optional[str] = Query(None),
+    since: Optional[str] = Query(None),
+    before_id: Optional[int] = Query(None),
+    limit: int = Query(200, ge=1, le=1000),
+):
+    """Read the audit ledger, newest first (see docs/AUDIT_LOG_DESIGN.md).
+
+    Token-gated like /api/diagnostics (PRELUDE_DIAG_TOKEN → PRELUDE_CONFLICT_TOKEN;
+    open in dev when neither is set). The browser reaches this through the
+    token-injecting Next route proxy, so it never holds the token itself.
+    Read-only; `detail` is already secret-free by construction.
+    """
+    _diag_gate(request)
+    if repo_key:
+        _require_5part_repo_key(repo_key)
+    store = _get_store()
+    entries = await store.list_audit(repo_key=repo_key, action=action,
+                                     since=since, before_id=before_id, limit=limit)
+    next_before = entries[-1]["id"] if len(entries) == limit and entries else None
+    return {"count": len(entries), "entries": entries,
+            "next_before_id": next_before}
 
 
 # --- Auto Correction toggle (the global CONFLICT_RECONCILE schedule) --------
@@ -2011,7 +2132,7 @@ class _AutoCorrectionBody(BaseModel):
 
 
 @app.put("/api/settings/auto-correction")
-async def set_auto_correction(body: _AutoCorrectionBody):
+async def set_auto_correction(body: _AutoCorrectionBody, request: Request = None):
     """Toggle global Auto Correction. Off = disable (never delete) the schedule."""
     store = _get_store()
     s = await _find_auto_correction_schedule(store)
@@ -2021,6 +2142,9 @@ async def set_auto_correction(body: _AutoCorrectionBody):
             cron=_AC_CRON, enabled=body.enabled,
         )
     await store.update_schedule(s.id, enabled=body.enabled)
+    await audit.record(store, action=audit.A.AUTO_CORRECTION_TOGGLE,
+                       request=request, target=str(s.id),
+                       detail={"enabled": body.enabled})
     return {"enabled": body.enabled, "schedule_id": s.id}
 
 
@@ -2317,7 +2441,7 @@ class WikiFiltersRequest(BaseModel):
 
 
 @app.post("/api/wiki/filters")
-async def save_wiki_filters(request: WikiFiltersRequest):
+async def save_wiki_filters(request: WikiFiltersRequest, http_request: Request = None):
     """Persist file filters to generation.yaml immediately on Generate click.
 
     Called before job creation so filters survive a page refresh during a
@@ -2349,6 +2473,15 @@ async def save_wiki_filters(request: WikiFiltersRequest):
             },
             canonical_branch,
         )
+        try:
+            _filt_key = make_repo_key(request.repo_type, request.owner,
+                                      request.repo, request.language,
+                                      canonical_branch)
+        except Exception:
+            _filt_key = None
+        await audit.record(store=_get_store(), action=audit.A.FILTERS_SAVE,
+                           request=http_request, repo_key=_filt_key,
+                           detail={"branch": canonical_branch})
         return {"ok": True}
     except Exception as e:
         logger.error(f"save_wiki_filters failed: {e}")
@@ -2369,7 +2502,8 @@ async def delete_wiki_cache(
             "Omitting this is a 400; no legacy 4-part bare-key delete remains."
         ),
     ),
-    authorization_code: Optional[str] = Query(None, description="Authorization code")
+    authorization_code: Optional[str] = Query(None, description="Authorization code"),
+    request: Request = None,
 ):
     """Deletes the wiki cache + STALE_UPDATE schedule for a SPECIFIC
     (repo, branch) pair. Phase 4 E: branch is required.
@@ -2417,6 +2551,8 @@ async def delete_wiki_cache(
         logger.warning(f"Failed to clean up schedule for {repo_key}: {e}")
 
     if deleted:
+        await audit.record(store, action=audit.A.WIKI_CACHE_DELETE, request=request,
+                           repo_key=repo_key, detail={"branch": branch_norm})
         return {"message": f"Wiki cache for {owner}/{repo} ({language}) deleted successfully"}
     else:
         raise HTTPException(status_code=404, detail="Wiki cache not found")

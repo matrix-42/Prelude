@@ -19,6 +19,7 @@ export function TopNav() {
 
   const items: Array<{ href: string; label: string }> = [
     { href: '/', label: 'Home' },
+    { href: '/activity', label: 'Activity' },
     { href: '/jobs', label: 'Jobs' },
     { href: '/schedules', label: 'Schedules' },
   ];
