@@ -157,8 +157,13 @@ pipeline {
           docker exec "${CONTAINER_NAME}" sh -lc 'printf "reply with one word: pong" | claude -p --output-format json --model sonnet' > claude_auth.json 2>&1 || true
           if grep -q '"is_error":false' claude_auth.json; then
             echo "  CLAUDE_AUTH_OK"
+          elif grep -qE '"api_error_status":429|usage limit|weekly limit|rate.?limit' claude_auth.json; then
+            # The credential IS valid — it's just temporarily quota-limited. The
+            # deploy itself is fine; generation resumes when the quota resets.
+            # Don't fail a good deploy on a transient rate limit.
+            echo "  CLAUDE_AUTH_OK (credential valid; currently rate-limited — non-fatal):"; cat claude_auth.json
           else
-            echo "  CLAUDE_AUTH_FAILED"; cat claude_auth.json; exit 1
+            echo "  CLAUDE_AUTH_FAILED (genuine auth/credential error)"; cat claude_auth.json; exit 1
           fi
 
           echo "UI reachable:"
