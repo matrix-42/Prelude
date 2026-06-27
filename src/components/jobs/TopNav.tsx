@@ -17,10 +17,11 @@ import { SettingsMenu } from '@/components/SettingsMenu';
 export function TopNav() {
   const pathname = usePathname() ?? '/';
 
+  // Jobs now lives inside the Activity hub (Activity → Jobs tab), so it's no
+  // longer a separate nav item; /jobs redirects to /activity?tab=jobs.
   const items: Array<{ href: string; label: string }> = [
     { href: '/', label: 'Home' },
     { href: '/activity', label: 'Activity' },
-    { href: '/jobs', label: 'Jobs' },
     { href: '/schedules', label: 'Schedules' },
   ];
 
