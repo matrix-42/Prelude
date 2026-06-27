@@ -2,9 +2,12 @@
 
 import React, { useState } from 'react';
 import { ActivityTable, Column } from '@/components/activity/ActivityTable';
+import { DetailDrawer, KVGrid, DetailBlock } from '@/components/activity/DetailDrawer';
 import { JobsTable } from '@/components/jobs/JobsTable';
+import { JobDetailDrawer } from '@/components/jobs/JobDetailDrawer';
 import { useJobs } from '@/hooks/useJobs';
 import { useVisiblePolling } from '@/hooks/useVisiblePolling';
+import { Job } from '@/types/jobs';
 
 type Tab = 'actions' | 'conflicts' | 'jobs';
 
@@ -31,6 +34,11 @@ interface ConflictRow {
   updated_at: string;
   last_processed_at: string | null;
   resolution: string | null;
+  wiki_claim?: string | null;
+  source_truth?: string | null;
+  source_ref?: string | null;
+  note?: string | null;
+  created_at?: string | null;
 }
 
 function fmtTs(ts: string | null): string {
@@ -87,16 +95,44 @@ function ActionsTab() {
     },
     { intervalMs: 10_000 },
   );
+  const [sel, setSel] = useState<AuditEntry | null>(null);
   return (
-    <ActivityTable
-      testid="activity-actions"
-      columns={ACTION_COLUMNS}
-      rows={data?.entries ?? []}
-      getRowKey={r => r.id}
-      isLoading={isLoading}
-      error={error}
-      emptyText="No recorded actions yet."
-    />
+    <>
+      <ActivityTable
+        testid="activity-actions"
+        columns={ACTION_COLUMNS}
+        rows={data?.entries ?? []}
+        getRowKey={r => r.id}
+        onRowClick={setSel}
+        isLoading={isLoading}
+        error={error}
+        emptyText="No recorded actions yet."
+      />
+      <DetailDrawer
+        testid="activity-action-detail"
+        open={!!sel}
+        onClose={() => setSel(null)}
+        title={sel ? <>Action <code className="font-mono">{sel.action}</code></> : ''}
+      >
+        {sel && (
+          <>
+            <KVGrid rows={[
+              ['time', fmtTs(sel.ts)],
+              ['action', <code key="a" className="font-mono">{sel.action}</code>],
+              ['actor', <>{sel.actor_kind}{sel.actor ? ` · ${sel.actor}` : ''}</>],
+              ['via token', sel.via_token ?? '—'],
+              ['repo', sel.repo_key ?? '—'],
+              ['target', sel.target ?? '—'],
+              ['outcome', sel.outcome],
+              ['job_id', sel.job_id ?? '—'],
+            ]} />
+            <DetailBlock label="Detail">
+              {JSON.stringify(sel.detail ?? {}, null, 2)}
+            </DetailBlock>
+          </>
+        )}
+      </DetailDrawer>
+    </>
   );
 }
 
@@ -124,23 +160,62 @@ function ConflictsTab() {
     },
     { intervalMs: 10_000 },
   );
+  const [sel, setSel] = useState<ConflictRow | null>(null);
   return (
-    <ActivityTable
-      testid="activity-conflicts"
-      columns={CONFLICT_COLUMNS}
-      rows={data?.conflicts ?? []}
-      getRowKey={r => r.id}
-      isLoading={isLoading}
-      error={error}
-      emptyText="No conflicts reported — the wiki agrees with the source."
-    />
+    <>
+      <ActivityTable
+        testid="activity-conflicts"
+        columns={CONFLICT_COLUMNS}
+        rows={data?.conflicts ?? []}
+        getRowKey={r => r.id}
+        onRowClick={setSel}
+        isLoading={isLoading}
+        error={error}
+        emptyText="No conflicts reported — the wiki agrees with the source."
+      />
+      <DetailDrawer
+        testid="activity-conflict-detail"
+        open={!!sel}
+        onClose={() => setSel(null)}
+        title={sel ? <>Conflict · <span className="font-mono">{sel.page_id}</span></> : ''}
+      >
+        {sel && (
+          <>
+            <KVGrid rows={[
+              ['repo', repoLabel(sel.repo_key)],
+              ['page', sel.page_id],
+              ['status', sel.status],
+              ['seen', sel.seen_count],
+              ['created', fmtTs(sel.created_at ?? null)],
+              ['updated', fmtTs(sel.updated_at)],
+              ['processed', fmtTs(sel.last_processed_at)],
+            ]} />
+            <DetailBlock label="Wiki claim">{sel.wiki_claim || '—'}</DetailBlock>
+            <DetailBlock label="Source truth">{sel.source_truth || '—'}</DetailBlock>
+            {sel.source_ref && <DetailBlock label="Source ref">{sel.source_ref}</DetailBlock>}
+            {sel.note && <DetailBlock label="Note">{sel.note}</DetailBlock>}
+            {sel.resolution && <DetailBlock label="Resolution">{sel.resolution}</DetailBlock>}
+          </>
+        )}
+      </DetailDrawer>
+    </>
   );
 }
 
 // -------------------------------------------------------------------- Jobs
 function JobsTab() {
-  const { data } = useJobs({ limit: 200 });
-  return <JobsTable jobs={data ?? []} />;
+  const { data, refresh } = useJobs({ limit: 200 });
+  const [selJob, setSelJob] = useState<string | null>(null);
+  return (
+    <>
+      <JobsTable jobs={data ?? []} onRowClick={(j: Job) => setSelJob(j.job_id)} />
+      <JobDetailDrawer
+        jobId={selJob}
+        onClose={() => setSelJob(null)}
+        onRetried={(id) => { setSelJob(id); refresh(); }}
+      />
+    </>
+  );
 }
 
 // ------------------------------------------------------------------- Page

@@ -14,6 +14,7 @@ interface ActivityTableProps<T> {
   columns: Column<T>[];
   rows: T[];
   getRowKey: (row: T, index: number) => string | number;
+  onRowClick?: (row: T) => void;
   isLoading?: boolean;
   error?: string | null;
   emptyText?: string;
@@ -26,7 +27,8 @@ interface ActivityTableProps<T> {
  * the Jobs/Schedules views.
  */
 export function ActivityTable<T>({
-  columns, rows, getRowKey, isLoading, error, emptyText = 'Nothing yet.', testid,
+  columns, rows, getRowKey, onRowClick, isLoading, error,
+  emptyText = 'Nothing yet.', testid,
 }: ActivityTableProps<T>) {
   return (
     <div className="space-y-3" data-testid={testid}>
@@ -54,7 +56,14 @@ export function ActivityTable<T>({
             </thead>
             <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
               {rows.map((row, i) => (
-                <tr key={getRowKey(row, i)} className="hover:bg-gray-50 dark:hover:bg-gray-900/40">
+                <tr
+                  key={getRowKey(row, i)}
+                  onClick={onRowClick ? () => onRowClick(row) : undefined}
+                  className={
+                    'hover:bg-gray-50 dark:hover:bg-gray-900/40 ' +
+                    (onRowClick ? 'cursor-pointer' : '')
+                  }
+                >
                   {columns.map(col => (
                     <td key={col.key} className={`px-3 py-2 align-top ${col.className ?? ''}`}>
                       {col.render
