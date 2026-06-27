@@ -21,6 +21,12 @@ docker compose build          # or: docker build -t prelude:<TAG> .
   possible. "Deploy latest" is fine as the default, but keep the previous tag.
 
 ## Run
+**Recommended: the repo's `Jenkinsfile`** ("Pipeline from SCM" → this repo →
+`Jenkinsfile`). It does a *graceful* redeploy: gates on `safe_to_redeploy`,
+`docker stop -t <grace>` (SIGTERM → the backend rescues in-flight jobs) before
+replacing the container, then `--restart unless-stopped` + log rotation. It
+**attaches** the named volume and **never** creates/removes it. The raw commands
+below are equivalent if you deploy by hand.
 ```bash
 docker compose --env-file <generated-env> up -d
 # or: docker run -d --name prelude --restart unless-stopped \
@@ -36,7 +42,7 @@ docker compose --env-file <generated-env> up -d
 |---|---|
 | `CLAUDE_CODE_OAUTH_TOKEN` | **Required.** Claude subscription token. Store as a Jenkins credential. |
 | `PRELUDE_CONFLICT_TOKEN` | Shared token gating `POST /api/wiki/conflicts` + `/api/diagnostics`. Recommended. |
-| `PRELUDE_SECRET_KEY` | Optional. If unset, auto-generated and persisted in the volume (keep the volume). |
+| `PRELUDE_SECRET_KEY` | **Optional.** Fernet key that encrypts stored git tokens at rest. If unset, the app generates one **once** at `~/.prelude/secret.key` on the volume and reuses it on every later start (verified: a redeploy does NOT regenerate it, and stored tokens stay decryptable). Leaving it unset is the simplest, sustainable choice for an internal tool — just keep the volume. Inject a stable key (Jenkinsfile `INJECT_SECRET_KEY` + `prelude-secret-key` credential) only if you want the key held *off* the data volume / surviving a volume reset. **Never rotate casually** (single Fernet key — rotating means re-encrypting or re-onboarding). |
 
 ### Non-secret config (defaults in `docker-compose.yml` / `.env.docker.example`)
 `TZ` + `PRELUDE_TIMEZONE` (cron alignment), `PRELUDE_BIND_ADDR` (port interface),
@@ -50,9 +56,23 @@ subnet (the API is otherwise unauthenticated; set `PRELUDE_CONFLICT_TOKEN`).
 
 ## Persistence & backups
 - Named volume **`prelude-data`** → `/home/prelude/.prelude` (`jobs.db`, wiki
-  cache, repo clones, `secret.key`). It persists across redeploys.
-- Please **back it up** and **never wipe it** (losing `secret.key` breaks stored
-  git tokens; losing the cache loses generated wikis).
+  cache, repo clones, `secret.key`). It is a Docker-managed volume (lives in
+  Docker's storage on the host, e.g. `/var/lib/docker/volumes/…`), **not** in the
+  image and **not** in anyone's home dir.
+- **The deploy job never touches the volume's lifecycle** — it only attaches it
+  (`-v`); there is intentionally no `docker volume rm`. So a redeploy / new image
+  **preserves all wikis, jobs, schedules, and tokens** (verified: replacing the
+  container keeps `secret.key` byte-identical and stored tokens decryptable).
+  **The volume's lifecycle is DevOps's responsibility**: provision once (auto-
+  created on first run, or `docker volume create`), back up, monitor disk, and
+  delete *only* intentionally.
+- **Back it up** (treat it like a database) and **never wipe it**:
+  ```bash
+  docker run --rm -v prelude-data:/v -v /backups:/b alpine \
+    tar czf /b/prelude-$(date +%F).tgz -C /v .
+  ```
+  Losing `secret.key` makes stored git tokens unrecoverable (users re-onboard);
+  losing the cache loses generated wikis.
 
 ## Deploy safety (important — no blind redeploys)
 A generation job can run **3–5 hours**. Before redeploying, check:
@@ -61,7 +81,10 @@ curl -fsS -H "X-Prelude-Diag-Token: $TOKEN" http://127.0.0.1:8001/api/diagnostic
 ```
 If `"safe_to_redeploy": false` (a job is `running`), **defer the redeploy** or
 expect the job to be interrupted (it resumes on next launch, but wastes hours).
-The deploy job should gate on this.
+The provided `Jenkinsfile` already gates on this (set `FORCE_REDEPLOY=true` to
+override) and stops the old container gracefully so in-flight jobs are rescued.
+(Note: a hard `docker rm -f` — or redeploying mid-run — can also orphan an
+in-flight conflict-fix lease for ~30 min; the graceful stop avoids this.)
 
 ## Single instance only
 Run **exactly one** container per `prelude-data` volume. The app takes a file
