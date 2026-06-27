@@ -58,6 +58,17 @@ function repoLabel(k: string | null): string {
   return p.length >= 3 ? `${p[1]}/${p[2]}` : k;
 }
 
+// Distinct owner/repo labels present in a dataset → options for a repo
+// dropdown (a select beats a free-text box: pick a real repo, no guessing).
+function distinctRepos<T extends { repo_key: string | null }>(items: T[]): string[] {
+  const set = new Set<string>();
+  for (const it of items) {
+    const l = repoLabel(it.repo_key);
+    if (l && l !== '—') set.add(l);
+  }
+  return Array.from(set).sort();
+}
+
 // Resolution is a JSON blob ({verdict, action, reason, ...}); show a short gist.
 function resolutionSummary(resolution: string | null): string {
   if (!resolution) return '—';
@@ -168,25 +179,6 @@ function FilterSelect({
   );
 }
 
-function FilterInput({
-  value, onChange, placeholder, testid,
-}: {
-  value: string;
-  onChange: (v: string) => void;
-  placeholder: string;
-  testid?: string;
-}) {
-  return (
-    <input
-      data-testid={testid}
-      type="search"
-      placeholder={placeholder}
-      value={value}
-      onChange={e => onChange(e.target.value)}
-      className="px-2 py-1 text-sm rounded border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-200 w-48"
-    />
-  );
-}
 
 // ----------------------------------------------------------------- Actions
 const ACTION_COLUMNS: Column<AuditEntry>[] = [
@@ -217,7 +209,7 @@ const ACTION_COLUMNS: Column<AuditEntry>[] = [
 function ActionsTab() {
   const [action, setAction] = useState('');
   const [actorKind, setActorKind] = useState('');
-  const [repoQuery, setRepoQuery] = useState('');
+  const [repoSel, setRepoSel] = useState('');
   const [range, setRange] = useState('');
   const [sel, setSel] = useState<AuditEntry | null>(null);
   const [selJob, setSelJob] = useState<string | null>(null);
@@ -233,13 +225,10 @@ function ActionsTab() {
     },
     { intervalMs: 10_000, deps: [action, range] },
   );
+  const repoOptions = distinctRepos(data?.entries ?? []);
   let rows = data?.entries ?? [];
   if (actorKind) rows = rows.filter(e => e.actor_kind === actorKind);
-  if (repoQuery) {
-    const q = repoQuery.toLowerCase();
-    rows = rows.filter(e =>
-      (e.repo_key ?? '').toLowerCase().includes(q) || repoLabel(e.repo_key).toLowerCase().includes(q));
-  }
+  if (repoSel) rows = rows.filter(e => repoLabel(e.repo_key) === repoSel);
 
   return (
     <>
@@ -259,8 +248,8 @@ function ActionsTab() {
           <option value="24h">Last 24h</option>
           <option value="7d">Last 7 days</option>
         </select>
-        <FilterInput testid="filter-action-repo" value={repoQuery} onChange={setRepoQuery}
-          placeholder="Filter by repo..." />
+        <FilterSelect testid="filter-action-repo" value={repoSel} onChange={setRepoSel}
+          options={repoOptions} allLabel="All repos" />
       </FilterBar>
       <ActivityTable
         testid="activity-actions"
@@ -324,7 +313,7 @@ const CONFLICT_COLUMNS: Column<ConflictRow>[] = [
 function ConflictsTab() {
   const [status, setStatus] = useState('');
   const [openOnly, setOpenOnly] = useState(false);
-  const [repoQuery, setRepoQuery] = useState('');
+  const [repoSel, setRepoSel] = useState('');
   const [sel, setSel] = useState<ConflictRow | null>(null);
   const [selJob, setSelJob] = useState<string | null>(null);
 
@@ -350,13 +339,10 @@ function ConflictsTab() {
   );
   const counts = summary.data?.counts ?? {};
 
+  const repoOptions = distinctRepos(data?.conflicts ?? []);
   let rows = data?.conflicts ?? [];
   if (openOnly) rows = rows.filter(c => OPEN_CONFLICT_STATUSES.includes(c.status));
-  if (repoQuery) {
-    const q = repoQuery.toLowerCase();
-    rows = rows.filter(c =>
-      c.repo_key.toLowerCase().includes(q) || repoLabel(c.repo_key).toLowerCase().includes(q));
-  }
+  if (repoSel) rows = rows.filter(c => repoLabel(c.repo_key) === repoSel);
 
   return (
     <>
@@ -393,8 +379,8 @@ function ConflictsTab() {
             onChange={e => setOpenOnly(e.target.checked)} />
           Open only
         </label>
-        <FilterInput testid="filter-conflict-repo" value={repoQuery} onChange={setRepoQuery}
-          placeholder="Filter by repo..." />
+        <FilterSelect testid="filter-conflict-repo" value={repoSel} onChange={setRepoSel}
+          options={repoOptions} allLabel="All repos" />
       </FilterBar>
 
       <ActivityTable
