@@ -1,0 +1,4 @@
+# Keeps the Next.js public/ dir present in clean git checkouts (git does
+# not track empty dirs). Without it, a fresh-clone `docker build` fails at
+# `COPY --from=web-build /app/public` (DevOps builds from a checkout, not the
+# dev working tree). See Dockerfile web-build stage.

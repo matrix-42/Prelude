@@ -18,6 +18,11 @@ ENV NEXT_PUBLIC_BACKEND_PORT=${NEXT_PUBLIC_BACKEND_PORT} \
 COPY package.json package-lock.json ./
 RUN npm ci --legacy-peer-deps
 COPY . .
+# Ensure public/ exists even from a clean git checkout (git doesn't track an
+# empty dir; public/.gitkeep tracks it, this is belt-and-suspenders). The
+# runtime stage does `COPY --from=web-build /app/public`, which fails outright
+# if the dir is absent — caught when building from a fresh clone (DevOps path).
+RUN mkdir -p public
 RUN npm run build   # next.config.ts output:'standalone' -> .next/standalone + .next/static
 
 # ---- Stage 2: resolve Python deps into a venv ----
