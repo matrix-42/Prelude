@@ -44,7 +44,7 @@ export function ActivityTable<T>({
         </div>
       ) : (
         <div className="overflow-x-auto rounded border border-gray-200 dark:border-gray-700">
-          <table className="w-full text-xs">
+          <table className="w-full text-sm">
             <thead className="bg-gray-50 dark:bg-gray-800/50 text-left text-xs uppercase tracking-wider text-gray-600 dark:text-gray-400">
               <tr>
                 {columns.map(col => (
