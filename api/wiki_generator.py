@@ -713,7 +713,13 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                 stripped = xml_response.strip()
                 if stripped.startswith("```"):
                     stripped = re.sub(r'^```\w*\n?', '', stripped)
-                has_open_tag = stripped.lstrip().startswith("<wiki_structure>")
+                # Head-truncation guard: reject only if the OPENING tag is
+                # absent entirely. A leading preamble before <wiki_structure>
+                # is fine — parse_wiki_structure_xml extracts the tag block from
+                # anywhere — so we must not require it at the very start (the LLM
+                # commonly prepends a sentence, esp. on small repos, which caused
+                # spurious 3-attempt failures).
+                has_open_tag = "<wiki_structure>" in stripped
                 if not has_open_tag:
                     logger.warning(
                         f"[{job_id}] Attempt {attempt}: response missing opening "
