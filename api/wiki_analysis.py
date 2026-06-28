@@ -16,6 +16,8 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from typing import Dict, List, Any, Optional
 
+from api.wiki_file_filters import FileFilter
+
 logger = logging.getLogger(__name__)
 
 
@@ -23,17 +25,21 @@ logger = logging.getLogger(__name__)
 # File tree / README extraction
 # ---------------------------------------------------------------------------
 
-def fetch_local_repo_structure(path: str, excluded_dirs: list = None) -> tuple:
+def fetch_local_repo_structure(path: str, excluded_dirs: list = None,
+                               file_filter: "FileFilter | None" = None) -> tuple:
     """Fetch file tree and README from a local path. Returns (file_tree, readme).
 
     excluded_dirs: list of top-level or path-prefix directory names to skip
     (e.g. ['fortincm', 'gui']). Matched against directory NAMES during os.walk.
+    file_filter: optional FileFilter applying the included_files/excluded_files
+    UI filters at the file level (no-op when inactive).
     """
     file_tree_lines = []
     readme_content = ""
     extra_excludes = set(excluded_dirs or [])
     # Normalise './foo' → 'foo' and strip trailing slashes
     extra_excludes = {d.lstrip('./').rstrip('/') for d in extra_excludes if d}
+    ff = file_filter
     for root, dirs, files in os.walk(path):
         dirs[:] = [d for d in dirs if not d.startswith('.') and d not in
                    ('__pycache__', 'node_modules', '.venv', 'venv', 'target',
@@ -44,6 +50,8 @@ def fetch_local_repo_structure(path: str, excluded_dirs: list = None) -> tuple:
                 continue
             rel_dir = os.path.relpath(root, path)
             rel_file = os.path.join(rel_dir, f) if rel_dir != '.' else f
+            if ff is not None and not ff.allowed(rel_file):
+                continue
             file_tree_lines.append(rel_file)
             if f.lower() == 'readme.md' and not readme_content:
                 try:
@@ -58,13 +66,18 @@ def fetch_local_repo_structure(path: str, excluded_dirs: list = None) -> tuple:
 # Phase 1: Codebase Analysis (programmatic, no LLM)
 # ---------------------------------------------------------------------------
 
-def analyze_codebase(repo_path: str, excluded_dirs: list = None) -> tuple:
+def analyze_codebase(repo_path: str, excluded_dirs: list = None,
+                     file_filter: "FileFilter | None" = None) -> tuple:
     """
     Programmatically analyze the codebase and produce a structured report.
     Returns (report_text, packages_dict) where packages_dict maps package names
     to their classified file lists for direct source reading.
 
     excluded_dirs: list of directory names to skip during walk.
+    file_filter: optional FileFilter applying included_files/excluded_files at
+    the file level (no-op when inactive). Filtering here flows through to
+    collect_package_files (which reads from packages_dict), so excluded files
+    never reach deep-generation prompts.
     """
     report_lines = []
     packages = defaultdict(lambda: {
@@ -73,6 +86,7 @@ def analyze_codebase(repo_path: str, excluded_dirs: list = None) -> tuple:
         "enums": [], "endpoints": [], "all_files": []
     })
     extra_excludes = {d.lstrip('./').rstrip('/') for d in (excluded_dirs or []) if d}
+    ff = file_filter
 
     for root, dirs, files in os.walk(repo_path):
         dirs[:] = [d for d in dirs if not d.startswith('.') and d not in
@@ -82,6 +96,8 @@ def analyze_codebase(repo_path: str, excluded_dirs: list = None) -> tuple:
         for f in files:
             filepath = os.path.join(root, f)
             rel_path = os.path.relpath(filepath, repo_path)
+            if ff is not None and not ff.allowed(rel_path):
+                continue
             parts = rel_path.replace('\\', '/').split('/')
             pkg = _extract_package_name(parts)
             if not pkg:
@@ -326,12 +342,17 @@ def read_file_content(repo_path: str, rel_path: str, max_chars: int = 15000) -> 
         return ""
 
 
-def collect_package_files(page_info: dict, packages_data: dict, repo_path: str) -> dict:
+def collect_package_files(page_info: dict, packages_data: dict, repo_path: str,
+                          file_filter: "FileFilter | None" = None) -> dict:
     """
     Collect classified source files for all packages tagged on a page.
     Returns dict with keys: controllers, services, entities, enums, dtos, configs, other
     Each value is a list of (rel_path, content) tuples.
+
+    file_filter: defensive enforcement of included_files/excluded_files on the
+    LLM-chosen `filePaths` (packages_data is already filtered upstream).
     """
+    ff = file_filter
     pkg_names = page_info.get("packages", [])
     result = {"controllers": [], "services": [], "entities": [], "enums": [],
               "dtos": [], "configs": [], "repos": [], "other": []}
@@ -351,6 +372,8 @@ def collect_package_files(page_info: dict, packages_data: dict, repo_path: str) 
                     result[category].append((fp, content))
 
     for fp in page_info.get("filePaths", []):
+        if ff is not None and not ff.allowed(fp):
+            continue
         content = read_file_content(repo_path, fp)
         if content:
             result["other"].append((fp, content))

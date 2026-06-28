@@ -327,6 +327,18 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
         # Freeze the guidance that was actually used, so the manifest keeps it
         # even if the user later edits .prelude/guidance.md.
         job.guidance_used = guidance_text or None
+        # Persist the frozen snapshot at the REPO/run level (generation.yaml),
+        # not only in module manifests. read_full_wiki uses this as the baseline
+        # so "In effect" no longer hinges on a module manifest carrying it
+        # (Codex fragility note). Branch-aware; best-effort.
+        try:
+            _sd = wiki_storage.get_storage_dir(
+                request.owner, request.repo, request.repo_type,
+                request.language, request.branch)
+            wiki_storage.update_generation_yaml_safe(
+                _sd, {"guidance_used": job.guidance_used})
+        except Exception as _e:
+            logger.debug(f"[{job_id}] could not persist guidance_used to generation.yaml: {_e}")
 
         # Capture git metadata for display on the generated context.
         # Soft mode: a dirty working tree does not block; it just gets flagged.
@@ -344,6 +356,19 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
         )
         if ph1_excluded_dirs:
             logger.info(f"[{job_id}] Excluded dirs (Phase 1): {ph1_excluded_dirs}")
+
+        # File-level filters (included_files / excluded_files). URL-decode each
+        # pattern the same way dir filters are, then build one FileFilter applied
+        # consistently to the file-tree scan + code analysis (and downstream to
+        # collect_package_files via the filtered packages_data).
+        from api.wiki_file_filters import FileFilter
+        from urllib.parse import unquote as _uq
+        _incl_files = "\n".join(_uq(x) for x in (request.included_files or "").split("\n"))
+        _excl_files = "\n".join(_uq(x) for x in (request.excluded_files or "").split("\n"))
+        ph1_file_filter = FileFilter(included_files=_incl_files, excluded_files=_excl_files)
+        if ph1_file_filter.active:
+            logger.info(f"[{job_id}] File filters (Phase 1): "
+                        f"include={ph1_file_filter.includes} exclude={ph1_file_filter.excludes}")
 
         save_repo_dir = repo_path
         if request.repo_type != "local":
@@ -365,7 +390,8 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             # Capture git info from the clone now that the path is known.
             if not job.git_info:
                 job.git_info = capture_git_info(repo_path)
-        file_tree, readme = fetch_local_repo_structure(repo_path, excluded_dirs=ph1_excluded_dirs)
+        file_tree, readme = fetch_local_repo_structure(
+            repo_path, excluded_dirs=ph1_excluded_dirs, file_filter=ph1_file_filter)
 
         # All repos route through the multi-module orchestrator. Inner calls
         # (INSIDE_MULTI_MODULE=True, i.e. the orchestrator calling back for a
@@ -468,7 +494,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             job.current_step = "Analyzing codebase"
             job.updated_at = time.time()
             logger.info(f"[{job_id}] Phase 1: Analyzing codebase")
-            analysis_report, packages_data = await asyncio.to_thread(analyze_codebase, save_repo_dir, ph1_excluded_dirs)
+            analysis_report, packages_data = await asyncio.to_thread(analyze_codebase, save_repo_dir, ph1_excluded_dirs, ph1_file_filter)
             logger.info(f"[{job_id}] Code analysis complete: {len(analysis_report)} chars, {len(packages_data)} packages")
 
             # Phase 2: Callgraph analysis

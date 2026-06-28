@@ -416,7 +416,13 @@ async def deep_generate_page(
 
         try:
             # --- Step 0: Collect source files ---
-            files = collect_package_files(page_info, packages_data, repo_path)
+            # Defense-in-depth: apply the file-level filters to the LLM-chosen
+            # filePaths too (packages_data is already filtered upstream).
+            from api.wiki_file_filters import FileFilter as _FF
+            _ff = _FF(included_files=getattr(request, "included_files", None),
+                      excluded_files=getattr(request, "excluded_files", None))
+            files = collect_package_files(page_info, packages_data, repo_path,
+                                          file_filter=(_ff if _ff.active else None))
             total_files = sum(len(v) for v in files.values())
             logger.info(f"[{job_id}] Collected {total_files} files for {page_info['title']}: "
                         f"controllers={len(files['controllers'])}, services={len(files['services'])}, "
