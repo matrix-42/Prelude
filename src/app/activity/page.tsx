@@ -9,6 +9,7 @@ import { useJobs } from '@/hooks/useJobs';
 import { useVisiblePolling } from '@/hooks/useVisiblePolling';
 import { Job } from '@/types/jobs';
 import { RelativeTime } from '@/components/jobs/RelativeTime';
+import { repoLabel, distinctRepos } from '@/utils/repoLabel';
 
 type Tab = 'actions' | 'conflicts' | 'jobs';
 
@@ -49,24 +50,6 @@ function fmtTs(ts: string | null | undefined): string {
   if (!ts) return '—';
   const d = new Date(ts);
   return isNaN(d.getTime()) ? ts : d.toLocaleString();
-}
-
-// 5-part key is {type}__{owner}__{repo}__b-<hex>__{lang}; show owner/repo.
-function repoLabel(k: string | null): string {
-  if (!k) return '—';
-  const p = k.split('__');
-  return p.length >= 3 ? `${p[1]}/${p[2]}` : k;
-}
-
-// Distinct owner/repo labels present in a dataset → options for a repo
-// dropdown (a select beats a free-text box: pick a real repo, no guessing).
-function distinctRepos<T extends { repo_key: string | null }>(items: T[]): string[] {
-  const set = new Set<string>();
-  for (const it of items) {
-    const l = repoLabel(it.repo_key);
-    if (l && l !== '—') set.add(l);
-  }
-  return Array.from(set).sort();
 }
 
 // Resolution is a JSON blob ({verdict, action, reason, ...}); show a short gist.
@@ -171,7 +154,7 @@ function FilterSelect({
       data-testid={testid}
       value={value}
       onChange={e => onChange(e.target.value)}
-      className="text-sm rounded border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 px-2 py-1 text-gray-700 dark:text-gray-200"
+      className="px-2 py-1 text-xs border rounded bg-transparent border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300"
     >
       <option value="">{allLabel}</option>
       {options.map(o => <option key={o} value={o}>{o}</option>)}
@@ -241,7 +224,7 @@ function ActionsTab() {
           data-testid="filter-action-range"
           value={range}
           onChange={e => setRange(e.target.value)}
-          className="text-sm rounded border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900 px-2 py-1 text-gray-700 dark:text-gray-200"
+          className="px-2 py-1 text-xs border rounded bg-transparent border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300"
         >
           <option value="">All time</option>
           <option value="1h">Last hour</option>
@@ -374,7 +357,7 @@ function ConflictsTab() {
         <FilterSelect testid="filter-conflict-status" value={openOnly ? '' : status}
           onChange={v => { setOpenOnly(false); setStatus(v); }}
           options={CONFLICT_STATUSES} allLabel="All statuses" />
-        <label className="flex items-center gap-1 text-sm text-gray-600 dark:text-gray-300">
+        <label className="flex items-center gap-1 text-xs text-gray-600 dark:text-gray-300">
           <input type="checkbox" data-testid="filter-conflict-open" checked={openOnly}
             onChange={e => setOpenOnly(e.target.checked)} />
           Open only

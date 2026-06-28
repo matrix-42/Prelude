@@ -5,6 +5,7 @@ import { Job, JobStatus, JobType } from '@/types/jobs';
 import { StatusBadge } from './StatusBadge';
 import { ProgressBar } from './ProgressBar';
 import { RelativeTime } from './RelativeTime';
+import { repoLabel } from '@/utils/repoLabel';
 
 
 type StatusFilter = 'all' | 'active' | 'completed' | 'failed';
@@ -163,7 +164,9 @@ export function JobsTable({
                     {job.job_id.slice(0, 8)}…
                   </td>
                   {showRepoColumn && (
-                    <td className="px-3 py-2 text-xs">{job.repo_key}</td>
+                    <td className="px-3 py-2 text-xs" title={job.repo_key}>
+                      {repoLabel(job.repo_key)}
+                    </td>
                   )}
                   <td className="px-3 py-2 text-xs">{job.job_type}</td>
                   <td className="px-3 py-2">
