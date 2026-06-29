@@ -56,18 +56,19 @@ def clear_storage_dir_override(key: str) -> None:
 
 def make_wiki_key(
     repo_type: str, owner: str, repo: str, language: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> str:
     """Canonical encoder for the wiki storage key. ALWAYS the 5-part
-    branch-aware form `type__owner__repo__branchId__lang`; a missing/empty
+    branch-aware form `type__owner__repo__scopeId__lang`; a missing/empty
     `branch` raises `ValueError` (delegated to `make_repo_key`) — there is
     no legacy 4-part fallback.
 
-    Two wikis of the same repo on different branches get DISTINCT keys
-    (and therefore distinct storage directories) so they coexist
-    without overwriting each other (branch-as-identity)."""
+    `subfolder` (default '') folds a subfolder scope into the identity hash
+    (docs/SUBFOLDER_WIKI_DESIGN.md). Empty ⇒ byte-identical to the whole-repo
+    key. Two wikis of the same repo+branch but different subfolders get
+    DISTINCT keys/dirs and coexist (branch+scope-as-identity)."""
     from api.job_model import make_repo_key as _make
-    return _make(repo_type, owner, repo, language, branch)
+    return _make(repo_type, owner, repo, language, branch, subfolder)
 
 
 def make_module_key(parent_repo_type: str, owner: str, parent_repo: str,
@@ -86,17 +87,17 @@ def make_module_key(parent_repo_type: str, owner: str, parent_repo: str,
 
 def get_storage_dir(
     owner: str, repo: str, repo_type: str, language: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> str:
     """Return the directory path for a wiki's storage.
 
-    The directory is keyed by the branch-aware 5-part key — main and 7.6 of
-    the same repo coexist as separate dirs. `branch` is required (a
-    missing/empty branch raises via make_repo_key); there is no branchless
-    4-part path. For module sub-jobs the resulting key is redirected into
-    the parent's modules/<name>/ dir via a storage-dir override.
+    The directory is keyed by the branch+scope-aware 5-part key — main and 7.6,
+    and whole-repo vs subfolder-scoped, of the same repo coexist as separate
+    dirs. `branch` is required; `subfolder` (default '') scopes the identity.
+    For module sub-jobs the resulting key is redirected into the parent's
+    modules/<name>/ dir via a storage-dir override.
     """
-    key = make_wiki_key(repo_type, owner, repo, language, branch)
+    key = make_wiki_key(repo_type, owner, repo, language, branch, subfolder)
     return get_storage_dir_by_key(key)
 
 
@@ -194,20 +195,47 @@ def branch_for_key(key: str) -> Optional[str]:
     # Defensive: ensure we return a real non-empty string
     if not isinstance(branch, str) or not branch.strip():
         return None
-    # CRITICAL: cross-check that the recovered branch actually hashes
-    # back to the 5-part key's branch-id segment. Without this, a
-    # corrupted or maliciously-swapped generation.yaml could claim
-    # `branch: B` inside the `branch_id(A)` directory and silently
-    # redirect lookups for A → B. The 5-part key is the authoritative
-    # branch-identity contract; the on-disk metadata only RECOVERS
-    # the human-readable name. Mismatch is a definitive miss.
+    # CRITICAL: cross-check that the recovered (branch, subfolder) actually
+    # hashes back to the 5-part key's identity segment. Without this, a
+    # corrupted/swapped generation.yaml could redirect lookups. The 5-part key
+    # is the authoritative identity contract; the on-disk metadata only RECOVERS
+    # the human-readable names. Mismatch is a definitive miss. Subfolder-aware:
+    # a scoped wiki's segment is scope_id(branch, subfolder), not branch_id.
+    _sub = (gen.get("init") or {}).get("subfolder") or ""
     try:
-        if _bid(branch) != _key_branch_id:
+        from api.job_model import scope_id as _sid
+        if _sid(branch, _sub) != _key_branch_id:
             return None
     except ValueError:
-        # branch_id() rejects empty input; we already filtered above
         return None
     return branch
+
+
+def subfolder_for_key(key: str) -> str:
+    """Recover the human-readable subfolder scope for a 5-part wiki key from
+    `generation.yaml` `init.subfolder`. Returns '' for a whole-repo wiki (or
+    when the metadata is missing) — the subfolder is hashed into the key's
+    identity segment and cannot be reversed, so the on-disk metadata is the
+    authoritative source (mirrors `branch_for_key`)."""
+    from api.job_model import _try_split_5part
+    if _try_split_5part(key) is None:
+        return ""
+    storage_dir = get_storage_dir_by_key(key)
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+    try:
+        import yaml as _yaml
+        with open(gen_path, encoding="utf-8") as _f:
+            gen = _yaml.safe_load(_f.read()) or {}
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        return ""
+    except OSError as e:
+        raise BranchMetadataError(
+            f"could not read generation.yaml for key {key!r}: {e}") from e
+    except _yaml.YAMLError:
+        return ""
+    if not isinstance(gen, dict):
+        return ""
+    return (gen.get("init") or {}).get("subfolder") or ""
 
 
 def get_manifest_path(

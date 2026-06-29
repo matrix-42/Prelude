@@ -322,9 +322,55 @@ def branch_id(branch: str) -> str:
     return "b-" + hashlib.sha256(norm).hexdigest()[:16]
 
 
+def normalize_subfolder(subfolder: Optional[str]) -> str:
+    """Canonical repo-relative POSIX subfolder, or '' for the whole repo.
+
+    Subfolder-scoped wikis (docs/SUBFOLDER_WIKI_DESIGN.md) fold the subfolder
+    into the identity segment. Normalization rules (order matters):
+      - '\\' -> '/'; reject absolute / drive / UNC paths BEFORE stripping
+        separators; reject any '..' segment (do not silently drop); drop '.'
+        and empty segments (collapses repeats + leading './' + trailing '/').
+      - Normalize FIRST, then emptiness is the canonical "whole repo".
+      - NFC; do NOT lowercase (Git can hold case-distinct paths; the hash is
+        exact).
+    Raises ValueError on absolute/escaping paths (these must never reach identity).
+    """
+    if not subfolder:
+        return ""
+    s = subfolder.replace("\\", "/")
+    stripped = s.strip("/")
+    # Reject drive (C:) and absolute paths (leading '/' WITH content). A bare
+    # '/' (or '//') has no content after stripping → it means the repo root =
+    # whole repo ("") , not an absolute path.
+    if re.match(r"^[A-Za-z]:", s) or (s.startswith("/") and stripped):
+        raise ValueError(
+            f"subfolder must be repo-relative, not absolute/drive: {subfolder!r}"
+        )
+    parts = [p for p in stripped.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"subfolder must not contain '..': {subfolder!r}")
+    return unicodedata.normalize("NFC", "/".join(parts))
+
+
+def scope_id(branch: str, subfolder: Optional[str] = "") -> str:
+    """Identity segment for a wiki = branch + optional subfolder scope.
+
+    **Default no-op:** an empty (or whitespace/'.'/'/') subfolder returns
+    `branch_id(branch)` BYTE-FOR-BYTE — so existing whole-repo wikis keep
+    identical keys and no migration is needed. A non-empty subfolder folds the
+    normalized scope into the same opaque `b-<hex>` segment (shape unchanged), so
+    two wikis of the same repo+branch but different subfolders get DISTINCT keys.
+    """
+    sub = normalize_subfolder(subfolder)
+    if not sub:
+        return branch_id(branch)  # identical to today — no concat, no drift
+    norm = (unicodedata.normalize("NFC", branch) + "\x00" + sub).encode("utf-8")
+    return "b-" + hashlib.sha256(norm).hexdigest()[:16]
+
+
 def make_repo_key(
     repo_type: str, owner: str, repo: str, language: str,
-    branch: str,
+    branch: str, subfolder: str = "",
 ) -> str:
     """Branch-aware repo identity. ALWAYS the 5-part form
     `{type}__{owner}__{repo}__{branch_id}__{language}` — two wikis for the
@@ -343,7 +389,7 @@ def make_repo_key(
             "make_repo_key requires a non-empty branch — branchless 4-part "
             "keys are no longer supported (resolve the canonical branch first)"
         )
-    return f"{repo_type}__{owner}__{repo}__{branch_id(branch)}__{language}"
+    return f"{repo_type}__{owner}__{repo}__{scope_id(branch, subfolder)}__{language}"
 
 
 _BRANCH_ID_RE = re.compile(r"^b-[0-9a-f]{8,}$")
