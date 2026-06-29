@@ -121,9 +121,34 @@ class JobScheduler:
                 await self._fire_cron_schedules()
             except Exception:
                 logger.exception("_fire_cron_schedules error")
+            try:
+                await self._prune_old_rows()
+            except Exception:
+                logger.exception("_prune_old_rows error")
 
     def stop(self) -> None:
         self._stop.set()
+
+    # ------------------------------------------------------------------
+    # Retention (keep jobs.db bounded — see docs/AUDIT_LOG_DESIGN.md §3.4)
+    # ------------------------------------------------------------------
+
+    async def _prune_old_rows(self) -> None:
+        """Daily-gated prune across audit_log + the event tables + old terminal
+        jobs. Gated by kv_state.last_pruned_at so it runs ~once/day, not every
+        tick."""
+        last = await self._store.get_kv("last_pruned_at")
+        now = now_aware()
+        if last:
+            try:
+                if (now - datetime.fromisoformat(last)) < timedelta(hours=23):
+                    return
+            except ValueError:
+                pass  # malformed bookkeeping value → prune now, then rewrite it
+        counts = await self._store.prune_old_rows()
+        await self._store.set_kv("last_pruned_at", now.isoformat())
+        if any(counts.values()):
+            logger.info(json.dumps({"event": "prune_old_rows", **counts}))
 
     # ------------------------------------------------------------------
     # Rate-limit promotion

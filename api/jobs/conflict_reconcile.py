@@ -155,6 +155,20 @@ async def handle_conflict_reconcile(job, store) -> None:
         current_step=f"done — {resolved} resolved of {total}",
         pages_total=total, pages_completed=total, pages_done=[]))
 
+    # One audit row per run (not per conflict — per-conflict history lives in
+    # wiki_conflict_events). Skip empty nightly runs to keep the ledger clean.
+    if total:
+        from api.job_model import TriggerType
+        from api import audit
+        await audit.record(
+            store, action=audit.A.CONFLICT_RECONCILE_RUN,
+            actor_kind=("scheduler" if job.trigger == TriggerType.SCHEDULED
+                        else "api"),
+            detail={"examined": total, "resolved": resolved,
+                    "llm_checked": llm_done, "still_pending": total - resolved},
+            job_id=job.job_id,
+        )
+
 
 async def _verify_and_fix(job, c, ctx, current_md):
     """Ask the LLM whether the page misdescribes the BASELINE source, and fix

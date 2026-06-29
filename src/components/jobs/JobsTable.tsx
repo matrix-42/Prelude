@@ -5,6 +5,7 @@ import { Job, JobStatus, JobType } from '@/types/jobs';
 import { StatusBadge } from './StatusBadge';
 import { ProgressBar } from './ProgressBar';
 import { RelativeTime } from './RelativeTime';
+import { repoLabel } from '@/utils/repoLabel';
 
 
 type StatusFilter = 'all' | 'active' | 'completed' | 'failed';
@@ -159,24 +160,26 @@ export function JobsTable({
                     (onRowClick ? 'cursor-pointer' : '')
                   }
                 >
-                  <td className="px-3 py-2 font-mono text-xs text-gray-600 dark:text-gray-400">
+                  <td className="px-3 py-2 font-mono text-sm text-gray-600 dark:text-gray-400">
                     {job.job_id.slice(0, 8)}…
                   </td>
                   {showRepoColumn && (
-                    <td className="px-3 py-2 text-xs">{job.repo_key}</td>
+                    <td className="px-3 py-2 text-sm" title={job.repo_key}>
+                      {repoLabel(job.repo_key)}
+                    </td>
                   )}
-                  <td className="px-3 py-2 text-xs">{job.job_type}</td>
+                  <td className="px-3 py-2 text-sm">{job.job_type}</td>
                   <td className="px-3 py-2">
                     <StatusBadge status={job.status} retryAt={job.retry_at} />
                   </td>
-                  <td className="px-3 py-2 text-xs text-gray-600 dark:text-gray-400">
+                  <td className="px-3 py-2 text-sm text-gray-600 dark:text-gray-400">
                     <RelativeTime iso={job.started_at ?? job.created_at} />
                   </td>
-                  <td className="px-3 py-2 text-xs text-gray-600 dark:text-gray-400">
+                  <td className="px-3 py-2 text-sm text-gray-600 dark:text-gray-400">
                     {formatDuration(job.started_at, job.completed_at)}
                   </td>
                   <td className="px-3 py-2 w-64">
-                    <div className="text-xs text-gray-700 dark:text-gray-300 truncate">
+                    <div className="text-sm text-gray-700 dark:text-gray-300 truncate">
                       {job.progress.current_step || '—'}
                     </div>
                     {job.progress.pages_total > 0 && (

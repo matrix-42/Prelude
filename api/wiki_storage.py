@@ -876,7 +876,10 @@ def read_full_wiki_multi(
         root_sections.append("__repo__")
 
     # --- Module sections ---
-    guidance_used: Optional[str] = None
+    # Baseline from generation.yaml (repo/run level) so "In effect" doesn't
+    # depend solely on a module manifest carrying guidance_used (Codex
+    # fragility fix). A module manifest value still fills in if gen lacks it.
+    guidance_used: Optional[str] = gen.get("guidance_used")
     record_modules = {m["name"]: m for m in gen.get("record", {}).get("modules", [])}
     if os.path.isdir(modules_dir):
         for mod_dir in sorted(os.listdir(modules_dir)):

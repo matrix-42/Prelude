@@ -613,6 +613,21 @@ def _read_resume(job: PreludeJob) -> dict:
 # Handler
 # ---------------------------------------------------------------------------
 
+async def _emit_baseline_advanced(store, job, since_sha, head, pages_updated):
+    """One audit row per run when the baseline advances (see
+    docs/AUDIT_LOG_DESIGN.md §4.3). actor from the job's trigger."""
+    from api.job_model import TriggerType
+    from api import audit
+    await audit.record(
+        store, action=audit.A.STALE_UPDATE_BASELINE,
+        actor_kind=("scheduler" if job.trigger == TriggerType.SCHEDULED
+                    else "api"),
+        repo_key=job.repo_key,
+        detail={"from": since_sha, "to": head, "pages_updated": pages_updated},
+        job_id=job.job_id,
+    )
+
+
 async def handle_stale_update(job: PreludeJob, store) -> None:
     """STALE_UPDATE entry point. Single async function; all I/O routes
     through wiki_storage / git_log / wiki_llm / wiki_markdown.
@@ -756,6 +771,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
     if not changed:
         logger.info(f"[{job.job_id}] no file diff between {since_sha[:8]}..{head[:8]}")
         _record_stale_run(repo_type, owner, repo, language, head, expected_branch, repo_path=repo_path)
+        await _emit_baseline_advanced(store, job, since_sha, head, 0)
         return
 
     page_sources_index = wiki_storage.read_page_sources(
@@ -809,6 +825,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
     if not selected:
         logger.info(f"[{job.job_id}] selector returned 0 pages; nothing to update")
         _record_stale_run(repo_type, owner, repo, language, head, expected_branch, repo_path=repo_path)
+        await _emit_baseline_advanced(store, job, since_sha, head, 0)
         await store.update_progress(job.job_id, JobProgress(
             steps_total=4, steps_done=4,
             current_step="no pages required updating",
@@ -970,6 +987,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
     # ----- Done. Record new baseline. -----
     all_completed = len(pages_completed) + len(cross_completed)
     _record_stale_run(repo_type, owner, repo, language, head, expected_branch, repo_path=repo_path)
+    await _emit_baseline_advanced(store, job, since_sha, head, all_completed)
     await store.update_progress(job.job_id, JobProgress(
         steps_total=5, steps_done=5,
         current_step=f"updated {all_completed} pages",

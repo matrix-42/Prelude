@@ -231,6 +231,14 @@ async def _generate_module(
     if effective_guidance:
         params["custom_guidance"] = effective_guidance
 
+    # Forward the file-level filters so they apply per-module. Module sub-jobs
+    # scan the module subdir, so basename patterns (e.g. '*Secret.py') match
+    # anywhere; path-anchored patterns remain repo-relative (best-effort).
+    if request.excluded_files:
+        params["excluded_files"] = request.excluded_files
+    if request.included_files:
+        params["included_files"] = request.included_files
+
     t0 = time.time()
     status = "completed"
     error: str | None = None

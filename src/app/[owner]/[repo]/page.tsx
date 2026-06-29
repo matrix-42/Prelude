@@ -495,6 +495,22 @@ export default function RepoWikiPage() {
   const [modelIncludedFiles, setModelIncludedFiles] = useState(searchParams.get('included_files') ?? '');
 
 
+  // Apply persisted generation settings (file filters) from a wiki_cache
+  // response into the modal state. Apply-only: sets the four filter fields
+  // when `file_filters` is present, and never clears them on a missing block
+  // (preserves prior behavior). Single source of truth for the 3 cache-read
+  // sites (mount-with-pages, mount-no-pages, completion reload) so filters
+  // always repopulate identically. See FullRegen/onboarding persistence.
+  const applyCachedGenerationSettings = useCallback((cachedData: { file_filters?: Record<string, string | null> | null }) => {
+    const ff = cachedData?.file_filters;
+    if (ff) {
+      setModelExcludedDirs(ff.excluded_dirs ?? '');
+      setModelExcludedFiles(ff.excluded_files ?? '');
+      setModelIncludedDirs(ff.included_dirs ?? '');
+      setModelIncludedFiles(ff.included_files ?? '');
+    }
+  }, []);
+
   // Create a flag to ensure the effect only runs once
   const effectRan = React.useRef(false);
 
@@ -513,6 +529,12 @@ export default function RepoWikiPage() {
 
   // Repo-specific guidance (content of <repo>/.prelude/guidance.md)
   // If the home page stashed pending guidance, pick it up on mount.
+  // One-shot guard: when onboarding stashed guidance, protect it from being
+  // clobbered by the FIRST guidance-file load (the file is empty until the
+  // first generation persists it). Consumed after one load so a later repo
+  // switch (the page can persist across owner/repo nav — no key= remount)
+  // does NOT carry this repo's text onto another repo. See guidance load effect.
+  const pendingGuidanceRef = useRef(false);
   const [guidanceText, setGuidanceText] = useState<string>(() => {
     if (typeof window === 'undefined') return '';
     try {
@@ -520,6 +542,7 @@ export default function RepoWikiPage() {
       const pending = sessionStorage.getItem(key);
       if (pending) {
         sessionStorage.removeItem(key);
+        pendingGuidanceRef.current = true;  // protect through the first empty-file load
         return pending;
       }
     } catch { /* noop */ }
@@ -647,6 +670,10 @@ export default function RepoWikiPage() {
                 if (cachedData.generated_pages) setGeneratedPages(cachedData.generated_pages);
                 if (cachedData.git) setGitInfo(cachedData.git);
                 if (typeof cachedData.guidance_used !== 'undefined') setGuidanceUsed(cachedData.guidance_used ?? null);
+                // Restore file filters too — without this the modal loses the
+                // user's Exclude/Include after a generation completes (the
+                // common onboard→generate→Regenerate path).
+                applyCachedGenerationSettings(cachedData);
               }
             }
           } catch (e) {
@@ -670,8 +697,9 @@ export default function RepoWikiPage() {
     }, 2000);
     // branch / branchOverride are read by the completion branch-mismatch
     // guard — must be deps or a URL ?branch= change leaves a stale closure
-    // that could render the wrong-branch wiki.
-  }, [currentPageId, branch, branchOverride]);
+    // that could render the wrong-branch wiki. applyCachedGenerationSettings
+    // is a stable useCallback (restores filters on completion).
+  }, [currentPageId, branch, branchOverride, applyCachedGenerationSettings]);
 
   // Backend-driven context generation
   const startBackendGeneration = useCallback(async (
@@ -717,8 +745,12 @@ export default function RepoWikiPage() {
 
       // Only send custom_guidance when it differs from the on-disk file.
       // Otherwise leave it out so the backend reads the file itself.
+      // custom_guidance_save persists it to .prelude/guidance.md so it
+      // prefills on the next Regenerate (fixes onboarding guidance being lost).
+      // Guarded by non-empty + dirty, so an empty regen never wipes saved guidance.
       if (guidanceText.trim() && guidanceText !== guidanceFileText) {
         requestBody.custom_guidance = guidanceText;
+        requestBody.custom_guidance_save = true;
       }
 
       const response = await fetch('/api/wiki/generate', {
@@ -1181,12 +1213,7 @@ export default function RepoWikiPage() {
               }
 
               // Restore last-used file filters so the modal pre-populates correctly
-              if (cachedData.file_filters) {
-                setModelExcludedDirs(cachedData.file_filters.excluded_dirs ?? '');
-                setModelExcludedFiles(cachedData.file_filters.excluded_files ?? '');
-                setModelIncludedDirs(cachedData.file_filters.included_dirs ?? '');
-                setModelIncludedFiles(cachedData.file_filters.included_files ?? '');
-              }
+              applyCachedGenerationSettings(cachedData);
 
               setWikiStructure(cachedStructure);
               setGeneratedPages(cachedData.generated_pages);
@@ -1207,12 +1234,7 @@ export default function RepoWikiPage() {
               // Don't auto-trigger a new job — open the modal so the user can choose to regenerate.
               console.log('Wiki exists on disk but has no completed pages. Opening regeneration modal.');
               // Restore filters if present
-              if (cachedData.file_filters) {
-                setModelExcludedDirs(cachedData.file_filters.excluded_dirs ?? '');
-                setModelExcludedFiles(cachedData.file_filters.excluded_files ?? '');
-                setModelIncludedDirs(cachedData.file_filters.included_dirs ?? '');
-                setModelIncludedFiles(cachedData.file_filters.included_files ?? '');
-              }
+              applyCachedGenerationSettings(cachedData);
               setWikiExistsOnDisk(true);
               setIsLoading(false);
               setLoadingMessage(undefined);
@@ -1296,7 +1318,7 @@ export default function RepoWikiPage() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   // reloadNonce is bumped by the branch-change effect to re-run this
   // one-shot loader for the new branch.
-  }, [reloadNonce, effectiveRepoInfo, effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, language, messages.loading?.fetchingCache, startBackendGeneration, startJobPolling]);
+  }, [reloadNonce, effectiveRepoInfo, effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, language, messages.loading?.fetchingCache, startBackendGeneration, startJobPolling, applyCachedGenerationSettings]);
 
   // Load stored guidance for this repo identity (any repo type).
   useEffect(() => {
@@ -1309,10 +1331,22 @@ export default function RepoWikiPage() {
     fetch(`/api/wiki/guidance?${qs}`)
       .then(r => r.ok ? r.json() : null)
       .then(d => {
-        if (d) {
-          setGuidanceText(d.text || '');
-          setGuidanceFileText(d.text || '');
-          setGuidancePath(d.path || '');
+        if (!d) return;
+        // Always track the on-disk baseline (drives dirty-state for the editor).
+        setGuidanceFileText(d.text || '');
+        setGuidancePath(d.path || '');
+        if (d.text) {
+          // File has content → authoritative; adopt it.
+          setGuidanceText(d.text);
+          pendingGuidanceRef.current = false;
+        } else if (pendingGuidanceRef.current) {
+          // Empty file but onboarding stashed pending guidance for THIS mount —
+          // keep it (don't clobber); consume the one-shot so a later repo
+          // switch clears correctly instead of leaking this repo's text.
+          pendingGuidanceRef.current = false;
+        } else {
+          // Empty file, no pending → clear (correct on repo switch).
+          setGuidanceText('');
         }
       })
       .catch(e => console.warn('guidance load failed', e));

@@ -178,6 +178,36 @@ CREATE TABLE IF NOT EXISTS wiki_conflict_events (
 );
 CREATE INDEX IF NOT EXISTS idx_wiki_conflict_events_cid
     ON wiki_conflict_events (conflict_id, id);
+
+-- Cross-cutting audit ledger (see docs/AUDIT_LOG_DESIGN.md). Coarse-grained:
+-- significant operator/config/security actions + one summary row per background
+-- job outcome. Fine-grained history stays in job_events / wiki_conflict_events.
+-- NEVER stores secret values (secret actions log name + repo_key only).
+CREATE TABLE IF NOT EXISTS audit_log (
+    id          INTEGER PRIMARY KEY,
+    ts          TEXT NOT NULL,
+    actor_kind  TEXT NOT NULL,              -- 'api' | 'scheduler' | 'system'
+    actor       TEXT,                       -- best-effort IP for 'api'; else NULL
+    via_token   TEXT,                       -- 'conflict-token' | 'diag-token' | NULL
+    action      TEXT NOT NULL,
+    repo_key    TEXT,
+    target      TEXT,
+    outcome     TEXT NOT NULL DEFAULT 'ok', -- 'ok' | 'denied' | 'error'
+    detail      TEXT NOT NULL DEFAULT '{}', -- JSON; never secrets
+    job_id      TEXT                        -- no FK: ledger outlives ephemeral jobs
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts     ON audit_log (ts DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_repo   ON audit_log (repo_key, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log (action, ts DESC);
+
+-- Tiny key/value scratch for store bookkeeping (e.g. last_pruned_at). A new
+-- table (not a server_state column) so it materializes on existing DBs via the
+-- CREATE TABLE IF NOT EXISTS path (column adds would need an ALTER).
+CREATE TABLE IF NOT EXISTS kv_state (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+
+-- ts indexes so age-based pruning of the event tables doesn't full-scan.
+CREATE INDEX IF NOT EXISTS idx_job_events_ts           ON job_events (ts);
+CREATE INDEX IF NOT EXISTS idx_wiki_conflict_events_ts ON wiki_conflict_events (ts);
 """
 
 
@@ -1657,6 +1687,176 @@ class JobStore:
                        reset_at=r["reset_at"])
             for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Audit log (see docs/AUDIT_LOG_DESIGN.md)
+    # ------------------------------------------------------------------
+
+    async def record_audit(
+        self, *, action: str, actor_kind: str = "system",
+        actor: Optional[str] = None, via_token: Optional[str] = None,
+        repo_key: Optional[str] = None, target: Optional[str] = None,
+        outcome: str = "ok", detail: Optional[dict] = None,
+        job_id: Optional[str] = None,
+    ) -> None:
+        await self._run(
+            self._record_audit_sync, action, actor_kind, actor, via_token,
+            repo_key, target, outcome, detail, job_id,
+        )
+
+    def _record_audit_sync(self, action, actor_kind, actor, via_token,
+                           repo_key, target, outcome, detail, job_id):
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO audit_log (ts, actor_kind, actor, via_token, "
+                "action, repo_key, target, outcome, detail, job_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (now_aware().isoformat(), actor_kind, actor, via_token, action,
+                 repo_key, target, outcome,
+                 json.dumps(detail or {}, sort_keys=True), job_id),
+            )
+
+    async def list_audit(
+        self, *, repo_key: Optional[str] = None, action: Optional[str] = None,
+        since: Optional[str] = None, before_id: Optional[int] = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        return await self._run(
+            self._list_audit_sync, repo_key, action, since, before_id, limit,
+        )
+
+    def _list_audit_sync(self, repo_key, action, since, before_id, limit):
+        where, params = [], []
+        if repo_key:
+            where.append("repo_key = ?"); params.append(repo_key)
+        if action:
+            where.append("action = ?"); params.append(action)
+        if since:
+            where.append("ts >= ?"); params.append(since)
+        if before_id:
+            where.append("id < ?"); params.append(before_id)
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        params.append(max(1, min(int(limit), 1000)))
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM audit_log{clause} ORDER BY id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        out = []
+        for r in rows:
+            try:
+                detail = json.loads(r["detail"]) if r["detail"] else {}
+            except (ValueError, TypeError):
+                detail = {}
+            out.append({
+                "id": r["id"], "ts": r["ts"], "actor_kind": r["actor_kind"],
+                "actor": r["actor"], "via_token": r["via_token"],
+                "action": r["action"], "repo_key": r["repo_key"],
+                "target": r["target"], "outcome": r["outcome"],
+                "detail": detail, "job_id": r["job_id"],
+            })
+        return out
+
+    # ------------------------------------------------------------------
+    # kv_state bookkeeping
+    # ------------------------------------------------------------------
+
+    async def get_kv(self, key: str) -> Optional[str]:
+        return await self._run(self._get_kv_sync, key)
+
+    def _get_kv_sync(self, key):
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT v FROM kv_state WHERE k=?", (key,)).fetchone()
+        return row["v"] if row else None
+
+    async def set_kv(self, key: str, value: str) -> None:
+        await self._run(self._set_kv_sync, key, value)
+
+    def _set_kv_sync(self, key, value):
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO kv_state (k, v) VALUES (?, ?) "
+                "ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                (key, value),
+            )
+
+    # ------------------------------------------------------------------
+    # Retention / prune (bounded growth — keeps jobs.db from overflowing)
+    # ------------------------------------------------------------------
+
+    async def prune_old_rows(self) -> dict:
+        """Age + row-cap prune across audit_log + the event tables + old
+        terminal jobs. FK-safe and never touches live jobs' history.
+        Returns a per-table deleted-count dict. Reads env knobs (defaults in
+        docs/AUDIT_LOG_DESIGN.md §3.4)."""
+        return await self._run(self._prune_old_rows_sync)
+
+    def _prune_old_rows_sync(self) -> dict:
+        audit_days = _env_int("PRELUDE_AUDIT_RETENTION_DAYS", 180)
+        audit_max = _env_int("PRELUDE_AUDIT_MAX_ROWS", 100_000)
+        event_days = _env_int("PRELUDE_EVENT_RETENTION_DAYS", 180)
+        event_max = _env_int("PRELUDE_EVENT_MAX_ROWS", 200_000)
+        job_days = _env_int("PRELUDE_JOB_RETENTION_DAYS", 180)
+        now = now_aware()
+        audit_cut = (now - timedelta(days=audit_days)).isoformat()
+        event_cut = (now - timedelta(days=event_days)).isoformat()
+        job_cut = (now - timedelta(days=job_days)).isoformat()
+        term = tuple(s.value for s in TERMINAL_STATUSES)
+        term_ph = ",".join("?" * len(term))
+        counts: dict[str, int] = {}
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # audit_log: age, then hard row-cap.
+                n = conn.execute("DELETE FROM audit_log WHERE ts < ?",
+                                 (audit_cut,)).rowcount
+                n += conn.execute(
+                    "DELETE FROM audit_log WHERE id NOT IN "
+                    "(SELECT id FROM audit_log ORDER BY id DESC LIMIT ?)",
+                    (audit_max,)).rowcount
+                counts["audit_log"] = n
+
+                # wiki_conflict_events: age, then cap.
+                n = conn.execute("DELETE FROM wiki_conflict_events WHERE ts < ?",
+                                 (event_cut,)).rowcount
+                n += conn.execute(
+                    "DELETE FROM wiki_conflict_events WHERE id NOT IN "
+                    "(SELECT id FROM wiki_conflict_events ORDER BY id DESC LIMIT ?)",
+                    (event_max,)).rowcount
+                counts["wiki_conflict_events"] = n
+
+                # job_events: prune ONLY for terminal jobs (keep full history
+                # for live jobs operators are debugging). Age + cap, both
+                # filtered to terminal-job events.
+                n = conn.execute(
+                    f"DELETE FROM job_events WHERE ts < ? AND job_id IN "
+                    f"(SELECT job_id FROM jobs WHERE status IN ({term_ph}))",
+                    (event_cut, *term)).rowcount
+                n += conn.execute(
+                    f"DELETE FROM job_events WHERE job_id IN "
+                    f"(SELECT job_id FROM jobs WHERE status IN ({term_ph})) "
+                    f"AND id NOT IN (SELECT id FROM job_events ORDER BY id DESC LIMIT ?)",
+                    (*term, event_max)).rowcount
+                counts["job_events"] = n
+
+                # jobs: only old TERMINAL jobs; delete their events first
+                # (FK: job_events.job_id REFERENCES jobs(job_id), no cascade).
+                old_jobs = [r["job_id"] for r in conn.execute(
+                    f"SELECT job_id FROM jobs WHERE status IN ({term_ph}) "
+                    f"AND completed_at IS NOT NULL AND completed_at < ?",
+                    (*term, job_cut)).fetchall()]
+                jn = 0
+                for jid in old_jobs:
+                    conn.execute("DELETE FROM job_events WHERE job_id = ?", (jid,))
+                    jn += conn.execute("DELETE FROM jobs WHERE job_id = ?",
+                                       (jid,)).rowcount
+                counts["jobs"] = jn
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return counts
 
 
 def staggered_cron_for_key(

@@ -75,47 +75,13 @@ export default function Home() {
   };
 
   const [repositoryInput, setRepositoryInput] = useState('');
-  const filterDebounceRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const loadFiltersFromBackend = async (repoUrl: string) => {
-    const parsed = parseRepositoryInput(repoUrl);
-    if (!parsed || parsed.type === 'local') return;
-    try {
-      const params = new URLSearchParams({
-        owner: parsed.owner,
-        repo: parsed.repo,
-        repo_type: parsed.type,
-        language,
-      });
-      const res = await fetch(`/api/wiki_cache?${params}`);
-      if (!res.ok) return;
-      const data = await res.json();
-      const ff = data?.file_filters;
-      if (ff) {
-        setExcludedDirs(ff.excluded_dirs ?? '');
-        setExcludedFiles(ff.excluded_files ?? '');
-        setIncludedDirs(ff.included_dirs ?? '');
-        setIncludedFiles(ff.included_files ?? '');
-      }
-    } catch {
-      // backend not available or no existing wiki — leave fields empty
-    }
-  };
-
+  // Existing-wiki filter prefill is handled branch-aware by the collision
+  // probe effect below (it already fetches /api/wiki_cache?branch=). The old
+  // branchless loadFiltersFromBackend path was dead (400) and was removed.
   const handleRepositoryInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const newRepoUrl = e.target.value;
-    setRepositoryInput(newRepoUrl);
-    if (filterDebounceRef.current) clearTimeout(filterDebounceRef.current);
-    if (newRepoUrl.trim()) {
-      filterDebounceRef.current = setTimeout(() => loadFiltersFromBackend(newRepoUrl), 250);
-    }
+    setRepositoryInput(e.target.value);
   };
-
-  useEffect(() => {
-    if (repositoryInput) {
-      loadFiltersFromBackend(repositoryInput);
-    }
-  }, []);
 
   const [excludedDirs, setExcludedDirs] = useState('');
   const [excludedFiles, setExcludedFiles] = useState('');
@@ -190,6 +156,17 @@ export default function Home() {
             repoUrl: parsed.localPath ? null : input,
             localPath: parsed.localPath || null,
           });
+          // Prefill the Exclude/Include fields from the existing wiki's saved
+          // filters (branch-aware — reuses this probe's cache fetch; the old
+          // loadFiltersFromBackend path was dead because /api/wiki_cache now
+          // requires a branch).
+          const ff = body.file_filters;
+          if (ff) {
+            setExcludedDirs(ff.excluded_dirs ?? '');
+            setExcludedFiles(ff.excluded_files ?? '');
+            setIncludedDirs(ff.included_dirs ?? '');
+            setIncludedFiles(ff.included_files ?? '');
+          }
         }
       } catch { /* network — no notice */ }
     }, 400);
