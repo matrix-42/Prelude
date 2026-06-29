@@ -178,11 +178,20 @@ async def _verify_and_fix(job, c, ctx, current_md):
     from api import wiki_prompts
     from api.git_log import citation_path, read_file_at_commit
 
-    rt, ow, rp, lg, branch, storage_dir, repo_path, baseline = ctx
+    rt, ow, rp, lg, branch, storage_dir, repo_path, baseline = ctx[:8]
+    subfolder = _ctx_subfolder(ctx)
     cpath = citation_path(c.source_ref)
     baseline_source = None
     if repo_path and baseline and cpath:
-        baseline_source = read_file_at_commit(repo_path, baseline, cpath)
+        # `git show <commit>:<path>` resolves <path> from the git ROOT regardless
+        # of cwd/-C (read_file_at_commit shells `git -C repo_path show`). The
+        # citation is SCOPE-relative for a scoped wiki, so it must be prefixed
+        # with the subfolder to become CLONE-relative — otherwise git show reads
+        # the wrong file (or nothing). repo_path (= scope_root) only steers which
+        # .git is used; it still walks up to the clone root's .git. Whole-repo
+        # ('' subfolder) → no prefix → byte-identical to pre-P6.
+        show_path = f"{subfolder}/{cpath}" if subfolder else cpath
+        baseline_source = read_file_at_commit(repo_path, baseline, show_path)
 
     tmpl = wiki_prompts.load("conflict_reconcile")
     prompt = tmpl.format(
@@ -243,8 +252,20 @@ async def _verify_and_fix(job, c, ctx, current_md):
 
 def _wiki_context(repo_key):
     """Return (repo_type, owner, repo, language, branch, storage_dir,
-    repo_path, baseline) for a conflict's wiki, or None if the wiki is gone /
-    the key is unparseable."""
+    repo_path, baseline, subfolder) for a conflict's wiki, or None if the
+    wiki is gone / the key is unparseable.
+
+    P6: the conflict's repo_key is the SCOPED 5-part key (the subfolder is
+    hashed into its identity segment), so `subfolder_for_key` recovers the right
+    scope from generation.yaml ('' for whole-repo). storage_dir + baseline + the
+    page read are then scoped — a subfolder conflict never touches the whole-repo
+    wiki's manifest/baseline/pages. Whole-repo ('') is byte-identical to before.
+
+    `subfolder` is APPENDED last (not inserted) so the legacy positional
+    contract is preserved: storage_dir stays at index 5, repo_path at 6,
+    baseline at 7 — callers/tests that built the 8-tuple keep working, and
+    `*_`-style unpacks ignore the new field. Reader helpers default it to ''.
+    """
     try:
         rt, ow, rp, lg = parse_repo_key(repo_key)
     except Exception:
@@ -258,11 +279,48 @@ def _wiki_context(repo_key):
     # rather than crashing the reconcile run.
     if not branch:
         return None
-    storage_dir = wiki_storage.get_storage_dir(ow, rp, rt, lg, branch)
+    # P6 — recover the scope FAIL-CLOSED. A scoped conflict that silently fell
+    # back to subfolder="" would target the WHOLE-REPO wiki (read its pages,
+    # edit them, advance its baseline) — exactly the corruption we must prevent.
+    # Mirror the P4 status cross-check: only TRUST a recovered subfolder when it
+    # hashes back to the key's identity segment. If the key is provably scoped
+    # (segment != branch_id(branch)) but we cannot recover a subfolder that
+    # validates, the wiki is unavailable for this conflict (-> None ->
+    # dismissed_invalid with a clear reason) rather than reading whole-repo.
+    from api.job_model import _try_split_5part, branch_id as _bid, scope_id as _sid
+    _split = _try_split_5part(repo_key)
+    _key_seg = _split[3] if _split else None
+    try:
+        subfolder = wiki_storage.subfolder_for_key(repo_key)
+    except Exception:
+        subfolder = None  # recovery error — decide below against the key segment
+    try:
+        _is_scoped_key = _key_seg is not None and _key_seg != _bid(branch)
+    except Exception:
+        _is_scoped_key = _key_seg is not None
+    if _is_scoped_key:
+        # The key demands a non-empty scope. Refuse unless the recovered value
+        # reproduces the exact identity segment.
+        if not subfolder:
+            return None
+        try:
+            if _sid(branch, subfolder) != _key_seg:
+                return None
+        except Exception:
+            return None
+    else:
+        # Whole-repo key (segment == branch_id(branch)): the scope MUST be ''.
+        # Cross-check the OTHER direction too — corrupt generation.yaml carrying
+        # a non-empty init.subfolder must NOT redirect a whole-repo conflict into
+        # a scoped dir. Force '' regardless of what subfolder_for_key returned
+        # (and a recovery error/None also collapses to '') → byte-identical to
+        # pre-P6.
+        subfolder = ""
+    storage_dir = wiki_storage.get_storage_dir(ow, rp, rt, lg, branch, subfolder)
     if not os.path.isdir(storage_dir):
         return None
     try:
-        baseline = _baseline_commit(rt, ow, rp, lg, branch)
+        baseline = _baseline_commit(rt, ow, rp, lg, branch, subfolder)
     except Exception:
         baseline = None
     repo_path = None
@@ -275,19 +333,26 @@ def _wiki_context(repo_key):
             repo_path = (gen.get("init") or {}).get("repo_path")
     except Exception:
         repo_path = None
-    return (rt, ow, rp, lg, branch, storage_dir, repo_path, baseline)
+    return (rt, ow, rp, lg, branch, storage_dir, repo_path, baseline, subfolder)
+
+
+def _ctx_subfolder(ctx) -> str:
+    """Recover the scope from a wiki ctx, defaulting to '' for a legacy 8-tuple
+    (whole-repo). `subfolder` is the appended 9th element."""
+    return ctx[8] if len(ctx) > 8 else ""
 
 
 def _read_current_page(ctx, page_id):
     rt, ow, rp, lg, branch, *_ = ctx
+    subfolder = _ctx_subfolder(ctx)
     try:
-        return wiki_storage.read_page(ow, rp, rt, lg, page_id, branch)
+        return wiki_storage.read_page(ow, rp, rt, lg, page_id, branch, subfolder)
     except Exception:
         return None
 
 
 def _page_path(ctx, page_id) -> str:
-    storage_dir = ctx[5]
+    storage_dir = ctx[5]  # storage_dir stays at index 5 (subfolder appended last)
     return str(wiki_storage._resolve_multi_page_path(storage_dir, page_id))
 
 

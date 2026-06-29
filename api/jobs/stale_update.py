@@ -35,6 +35,7 @@ from api.git_log import (
     head_sha,
     is_git_repo,
     pull as _git_pull,
+    repo_toplevel as git_log_repo_toplevel,
 )
 from api.job_model import (
     JobProgress,
@@ -129,6 +130,19 @@ def _sources_to_repo_relative(page_id: str, sources: list) -> list:
     every per-page diff empty and the updater emit "no edits" on
     multi-module wikis. Repo-level (``__repo__…``) pages already carry
     repo-relative paths and are left untouched.
+
+    KNOWN GAP (pre-existing, NOT introduced by subfolder/P6): a single
+    SYNTHETIC-ROOT module (`wiki_modules` append-synthetic-root, ``path == "."``,
+    name == repo slug) records its `filePaths` relative to the analysis root
+    itself, so the slug prefix here (e.g. ``acme/gui/x.py``) does NOT intersect
+    the root-relative changed files → the per-page diff is empty and the updater
+    falls back to agentic investigation. This affects whole-repo AND scoped
+    synthetic-root wikis identically. A precise fix needs PERSISTED module
+    `path`/`synthetic_root` metadata the handler can read (generation does not
+    persist it where this code can see it), so it is out of P6's subfolder scope
+    and tracked separately; it is LLM-compensated today. The scoped MULTI-MODULE
+    case (real module dirs, e.g. ``fortincm/gui``) is correct via this slug
+    prefix combined with `--relative` at scope_root.
     """
     if page_id.startswith("__repo__"):
         return list(sources)
@@ -138,15 +152,36 @@ def _sources_to_repo_relative(page_id: str, sources: list) -> list:
     return [f"{mod}/{s}" for s in sources]
 
 
+def _require_scope_root(subfolder: str, scope_root: str, clone_root: str,
+                        *, after_pull: bool = False) -> None:
+    """Raise a clear RuntimeError if a scoped wiki's analysis root is missing.
+
+    Called twice for a scoped run: BEFORE the pull (the subfolder may already be
+    gone in the checkout) and AFTER it (a pull can delete the subfolder). Without
+    this, a missing scope_root would diff to an empty change set and silently
+    advance the baseline against a wiki whose source root no longer exists.
+    """
+    if os.path.isdir(scope_root):
+        return
+    when = "after the pull" if after_pull else "in the checkout"
+    raise RuntimeError(
+        f"STALE_UPDATE scope root does not exist {when}: subfolder "
+        f"{subfolder!r} resolves to {scope_root!r}, which is not a directory "
+        f"under the checkout at {clone_root!r}. The subfolder may have been "
+        f"moved or deleted upstream — re-onboard the wiki."
+    )
+
+
 # ---------------------------------------------------------------------------
 # Manifest-side state helpers
 # ---------------------------------------------------------------------------
 
-def _read_manifest_raw(repo_type, owner, repo, language, branch=None) -> dict:
+def _read_manifest_raw(repo_type, owner, repo, language, branch=None, subfolder="") -> dict:
     """Return manifest.json contents as a dict, or {} if missing/corrupt.
 
-    Branch-aware: reads from the 5-part (repo, branch) storage dir."""
-    path = wiki_storage.get_manifest_path(owner, repo, repo_type, language, branch)
+    Branch+scope-aware: reads from the 5-part (repo, branch, subfolder)
+    storage dir. `subfolder` (default '') is a no-op for whole-repo wikis."""
+    path = wiki_storage.get_manifest_path(owner, repo, repo_type, language, branch, subfolder)
     if not os.path.isfile(path):
         return {}
     try:
@@ -157,21 +192,24 @@ def _read_manifest_raw(repo_type, owner, repo, language, branch=None) -> dict:
         return {}
 
 
-def _write_manifest_raw(repo_type, owner, repo, language, manifest: dict, branch=None) -> None:
-    path = wiki_storage.get_manifest_path(owner, repo, repo_type, language, branch)
+def _write_manifest_raw(repo_type, owner, repo, language, manifest: dict, branch=None, subfolder="") -> None:
+    path = wiki_storage.get_manifest_path(owner, repo, repo_type, language, branch, subfolder)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
 
 
-def _baseline_commit(repo_type, owner, repo, language, branch=None) -> str | None:
+def _baseline_commit(repo_type, owner, repo, language, branch=None, subfolder="") -> str | None:
     """Return the commit SHA the wiki was last brought up-to-date against.
 
     Falls back to the original generation commit if no stale_update_state
     has been recorded yet. None if no baseline at all.
 
     Phase 3/4: branch-aware — looks at the (repo, branch) storage dir.
+    P6: `subfolder` (default '') scopes to the subfolder wiki's dir; '' is a
+    byte-identical no-op (whole-repo). conflict_reconcile imports this; the new
+    trailing param is optional so existing callers are unaffected.
     """
-    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language, branch)
+    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language, branch, subfolder)
     state = wiki_storage.load_wiki_state(storage_dir)
     if state.get("last_run_commit"):
         return state["last_run_commit"]
@@ -188,7 +226,7 @@ def _baseline_commit(repo_type, owner, repo, language, branch=None) -> str | Non
                 return commit
         except Exception:
             pass
-    m = _read_manifest_raw(repo_type, owner, repo, language, branch)
+    m = _read_manifest_raw(repo_type, owner, repo, language, branch, subfolder)
     git_m = m.get("git") or {}
     sha = git_m.get("commit_sha") or git_m.get("commit")
     if sha:
@@ -210,7 +248,7 @@ def _baseline_commit(repo_type, owner, repo, language, branch=None) -> str | Non
 
 def _record_stale_run(
     repo_type, owner, repo, language, head: str, branch=None,
-    repo_path: str | None = None,
+    subfolder="", repo_path: str | None = None,
 ) -> None:
     """Phase 3/4: branch-aware — records baseline in the (repo, branch) dir.
 
@@ -221,8 +259,13 @@ def _record_stale_run(
     change) must advance with the baseline. Live finding: without this,
     the home page kept showing the May-18 commit after a run that
     absorbed 3 weeks of commits.
+
+    P6: `subfolder` (default '', after branch / before repo_path) records the
+    baseline into the SCOPED dir so a subfolder stale-update never advances the
+    whole-repo wiki's baseline. `repo_path` passed by the caller is the
+    CLONE_ROOT (capture_git_info documents the whole repo); '' is a no-op.
     """
-    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language, branch)
+    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language, branch, subfolder)
     wiki_storage.save_wiki_state(storage_dir, {
         "last_run_commit": head,
         "last_run_at": now_aware().isoformat(),
@@ -642,6 +685,39 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
     repo_path = params.get("local_path")
     max_pages = int(params.get("max_pages", DEFAULT_MAX_PAGES))
     expected_branch = (params.get("branch") or "").strip() or None
+    # Use the stored subfolder VERBATIM (no .strip()): it is already the
+    # canonical normalized value that built the 5-part key. Stripping could alter
+    # a name with significant whitespace → a different scope_id hash → wrong dir.
+    # get_storage_dir/scope_id re-normalize it to match the key.
+    subfolder = params.get("subfolder") or ""
+
+    # Authoritative scope guard (fail-CLOSED). The job's repo_key segment encodes
+    # the identity scope_id(branch, subfolder). Verify the RESOLVED
+    # (expected_branch, subfolder) actually reconstructs it — this is the single
+    # source of truth, independent of however params/scheduler/_enrich produced
+    # the values. It catches: (a) a scoped key whose subfolder is empty/unset
+    # (a recovery that failed validation upstream) — which would otherwise read+
+    # write the WHOLE-REPO wiki; and (b) a wrong/corrupt subfolder (e.g. a stale
+    # schedule's non-empty value that bypassed _enrich). Mirrors the P4 status /
+    # conflict cross-check. Whole-repo keys: scope_id(branch,"")==branch_id==
+    # segment → passes. Only enforced when the branch is known (5-part identity).
+    from api.job_model import (
+        _try_split_5part as _ts5, scope_id as _scope_id,
+    )
+    _p5 = _ts5(job.repo_key)
+    if _p5 is not None and expected_branch:
+        try:
+            _ok = _scope_id(expected_branch, subfolder) == _p5[3]
+        except Exception:
+            _ok = False
+        if not _ok:
+            raise RuntimeError(
+                f"STALE_UPDATE scope mismatch for {job.repo_key!r}: resolved "
+                f"(branch={expected_branch!r}, subfolder={subfolder!r}) does not "
+                f"reconstruct the key's identity segment {_p5[3]!r}. The wiki's "
+                "subfolder scope is unrecoverable or inconsistent — re-onboard "
+                "the repo so generation.yaml records init.subfolder."
+            )
 
     if not repo_path or not os.path.isdir(repo_path):
         raise RuntimeError(
@@ -650,23 +726,58 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
     if not is_git_repo(repo_path):
         raise RuntimeError(f"STALE_UPDATE requires a git repo at {repo_path!r}")
 
+    # P6 — two roots for a subfolder-scoped wiki:
+    #   clone_root = the git checkout (where .git lives; the WHOLE repo)
+    #   scope_root = clone_root/<subfolder> (the analysis root for this wiki)
+    # repo_path (params.local_path) is AMBIGUOUS for a scoped wiki — clone_root
+    # for a local onboard but scope_root for a remote one
+    # (_enrich_scheduled_params fills it from init.repo_path = scope_root), so we
+    # resolve the clone_root unambiguously with `git rev-parse --show-toplevel`.
+    # GIT-METADATA ops (pull / HEAD / branch-drift / git-info) use clone_root
+    # (whole repo); ANALYSIS ops (diff / selector / updater LLM cwd) use
+    # scope_root.
+    #
+    # WHOLE-REPO (subfolder=='') is a true no-op: clone_root == scope_root ==
+    # repo_path, and we DELIBERATELY skip the toplevel git call so the path is
+    # byte-identical to pre-P6 (no extra subprocess, and callers that stub git
+    # for the whole-repo flow are unaffected).
+    if subfolder:
+        try:
+            clone_root = git_log_repo_toplevel(repo_path)
+        except GitError as e:
+            raise RuntimeError(
+                f"STALE_UPDATE could not resolve the git toplevel of "
+                f"{repo_path!r} for subfolder scope {subfolder!r}: {e}"
+            ) from e
+        scope_root = os.path.join(clone_root, subfolder)
+        # PRE-pull scope check: a scoped wiki MUST have a real analysis root. Fail
+        # with a clear error rather than diffing a non-existent dir (which would
+        # yield empty changes and silently advance the baseline against a wiki
+        # whose source root is gone). Re-checked AFTER the pull below, since a
+        # pull can delete the subfolder.
+        _require_scope_root(subfolder, scope_root, clone_root)
+    else:
+        clone_root = repo_path
+        scope_root = repo_path
+
     # Phase 3/4: branch-drift guard. We will not update the wiki for branch X
     # using commits from branch Y. For local repos and clones we inspect HEAD;
     # detached HEAD or any inability to read it is treated as a mismatch.
     if expected_branch:
         from api.branch_resolve import _local_head_branch
-        actual = _local_head_branch(repo_path)
+        # Branch is a property of the whole checkout → resolve at clone_root.
+        actual = _local_head_branch(clone_root)
         if actual is None:
             raise RuntimeError(
                 f"STALE_UPDATE branch drift: expected branch {expected_branch!r} "
-                f"but local checkout at {repo_path!r} has no resolvable HEAD "
+                f"but local checkout at {clone_root!r} has no resolvable HEAD "
                 f"(detached or not a git repo). Re-clone the repo on "
                 f"{expected_branch!r} before re-running."
             )
         if actual != expected_branch:
             raise RuntimeError(
                 f"STALE_UPDATE branch drift: expected branch {expected_branch!r} "
-                f"but local checkout at {repo_path!r} is on branch {actual!r}. "
+                f"but local checkout at {clone_root!r} is on branch {actual!r}. "
                 f"Check out {expected_branch!r} (or regenerate the wiki for "
                 f"{actual!r}) before re-running."
             )
@@ -681,13 +792,19 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         if ct:
             from api import secret_store
             token = secret_store.decrypt(ct)
+    # Git-metadata ops run at clone_root (the whole checkout). The shared clone
+    # is serialized against sibling-scope STALE_UPDATE/CONFLICT_RECONCILE jobs by
+    # the executor's per-provider LLM lock (job_executor._run_with_provider_lock
+    # + jobs.LLM_JOB_TYPES) — there is a single provider, so two LLM jobs never
+    # run concurrently and no two scoped jobs can `git pull` clone_root at once.
+    # Hence no separate per-clone_root lock is needed here.
     try:
-        head_before_pull = head_sha(repo_path)
+        head_before_pull = head_sha(clone_root)
     except GitError:
         head_before_pull = None
-    pull_status = _git_pull(repo_path, token=token, repo_type=repo_type)
+    pull_status = _git_pull(clone_root, token=token, repo_type=repo_type)
     try:
-        head_after_pull = head_sha(repo_path)
+        head_after_pull = head_sha(clone_root)
     except GitError:
         head_after_pull = None
     moved = (
@@ -708,7 +825,14 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             f"may be stale; will not report a clean up-to-date if nothing changed"
         )
 
-    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language, expected_branch)
+    # POST-pull scope check: the pull may have removed the subfolder upstream.
+    # Re-validate so a pulled-away scope fails with the clear diagnostic instead
+    # of diffing a missing dir and advancing the baseline. (No-op for whole-repo:
+    # scope_root == clone_root which we already confirmed is a git work tree.)
+    if subfolder:
+        _require_scope_root(subfolder, scope_root, clone_root, after_pull=True)
+
+    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language, expected_branch, subfolder)
 
     # Resume context: progress baseline.
     resume = _read_resume(job)
@@ -727,15 +851,16 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         "cross_selected": cross_selected_cached,
     })
 
-    # Determine baseline → HEAD.
-    since_sha = _baseline_commit(repo_type, owner, repo, language, expected_branch)
+    # Determine baseline → HEAD. Baseline lives in the SCOPED dir; HEAD is a
+    # whole-repo fact → clone_root.
+    since_sha = _baseline_commit(repo_type, owner, repo, language, expected_branch, subfolder)
     if not since_sha:
         raise RuntimeError(
             "No baseline commit recorded — was this repo generated under "
             "a version that captured git info?"
         )
     try:
-        head = head_sha(repo_path)
+        head = head_sha(clone_root)
     except GitError as e:
         raise RuntimeError(f"failed to resolve HEAD: {e}") from e
 
@@ -762,24 +887,32 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         ))
         return
 
-    # Compute change set + candidate pages.
+    # Compute change set + candidate pages. The diff runs at scope_root with
+    # `--relative` → for a scoped wiki it yields only files changed under the
+    # subfolder, scope-relative (matching the scope-rooted manifest sources);
+    # for whole-repo it is root-relative / all files (unchanged).
     try:
-        changed = changed_files_since(repo_path, since=since_sha)
+        changed = changed_files_since(scope_root, since=since_sha)
     except GitError as e:
         raise RuntimeError(f"git diff failed: {e}") from e
 
     if not changed:
         logger.info(f"[{job.job_id}] no file diff between {since_sha[:8]}..{head[:8]}")
-        _record_stale_run(repo_type, owner, repo, language, head, expected_branch, repo_path=repo_path)
+        _record_stale_run(repo_type, owner, repo, language, head, expected_branch,
+                          subfolder, repo_path=clone_root)
         await _emit_baseline_advanced(store, job, since_sha, head, 0)
         return
 
     page_sources_index = wiki_storage.read_page_sources(
-        owner, repo, repo_type, language, expected_branch,
+        owner, repo, repo_type, language, expected_branch, subfolder,
     )
-    # Stored source paths are MODULE-relative; git's changed-file set is
-    # repo-relative. Reconcile so per-page diffs (and candidate matching
-    # below) actually intersect the change set on multi-module wikis.
+    # Stored source paths are MODULE-relative; the changed-file set is
+    # SCOPE-relative (clone_root-relative for whole-repo, subfolder-relative for
+    # a scoped wiki — `--relative` at scope_root). Reconcile so per-page diffs
+    # (and candidate matching below) actually intersect the change set on real
+    # multi-module wikis: prefixing the module name yields `<mod>/<src>` which
+    # matches the diff paths. (Synthetic-root precision gap is pre-existing and
+    # LLM-compensated — see _sources_to_repo_relative.)
     page_sources_index = {
         pid: _sources_to_repo_relative(pid, srcs)
         for pid, srcs in page_sources_index.items()
@@ -793,8 +926,11 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
     # the list meaningful on merge-based repos (mainline merges + direct
     # pushes; not the thousands of commits inside merged feature branches).
     # _format_commit_log applies a char backstop for pathological windows.
+    # `git log A..HEAD` (no pathspec) is cwd-independent, so clone_root here is
+    # byte-identical to scope_root for the whole-repo case; we use clone_root as
+    # the whole-repo commit window the selector reasons over.
     commits = commits_since(
-        repo_path, since=since_sha, first_parent=True,
+        clone_root, since=since_sha, first_parent=True,
     )
 
     # ----- Selector phase (LLM) -----
@@ -803,7 +939,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             steps_total=4, steps_done=1, current_step="selecting pages",
         ))
         selected = await _select_pages_to_update(
-            job=job, repo_path=repo_path, storage_dir=storage_dir,
+            job=job, repo_path=scope_root, storage_dir=storage_dir,
             candidate_pages=candidate_pages, commits=commits,
             changed_files=changed, since_sha=since_sha, head=head,
             max_pages=max_pages,
@@ -824,7 +960,8 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
 
     if not selected:
         logger.info(f"[{job.job_id}] selector returned 0 pages; nothing to update")
-        _record_stale_run(repo_type, owner, repo, language, head, expected_branch, repo_path=repo_path)
+        _record_stale_run(repo_type, owner, repo, language, head, expected_branch,
+                          subfolder, repo_path=clone_root)
         await _emit_baseline_advanced(store, job, since_sha, head, 0)
         await store.update_progress(job.job_id, JobProgress(
             steps_total=4, steps_done=4,
@@ -839,7 +976,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         page_id = entry["page_id"]
         if page_id in pages_completed:
             continue  # resumed past this one
-        existing_md = wiki_storage.read_page(owner, repo, repo_type, language, page_id, expected_branch)
+        existing_md = wiki_storage.read_page(owner, repo, repo_type, language, page_id, expected_branch, subfolder)
         if not existing_md:
             logger.warning(
                 f"[{job.job_id}] page {page_id} no longer exists on disk; skipping"
@@ -849,7 +986,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
 
         page_sources = page_sources_index.get(page_id, [])
         page_diff, diff_scope = _page_diff_with_fallback(
-            repo_path, since_sha, page_id, page_sources, changed,
+            scope_root, since_sha, page_id, page_sources, changed,
         )
 
         page_path = wiki_storage._resolve_multi_page_path(storage_dir, page_id)
@@ -865,7 +1002,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             new_md = await _update_page_in_place(
                 job=job, page_id=page_id, page_path=str(page_path),
                 existing_md=existing_md, page_sources=page_sources,
-                page_diff=page_diff, commits=commits, repo_path=repo_path,
+                page_diff=page_diff, commits=commits, repo_path=scope_root,
                 wiki_root=storage_dir, since_sha=since_sha, head=head,
                 selection_reason=str(entry.get("reason") or ""),
                 diff_scope=diff_scope,
@@ -906,7 +1043,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             pages_done=list(pages_completed),
         ))
         cross_selected = await _select_cross_module_pages(
-            job=job, repo_path=repo_path, storage_dir=storage_dir,
+            job=job, repo_path=scope_root, storage_dir=storage_dir,
             commits=commits, changed_files=changed,
             module_updates=list(pages_completed),
             since_sha=since_sha, head=head, max_cross=max_cross,
@@ -932,7 +1069,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         if page_id in cross_completed:
             continue
 
-        existing_md = wiki_storage.read_page(owner, repo, repo_type, language, page_id, expected_branch)
+        existing_md = wiki_storage.read_page(owner, repo, repo_type, language, page_id, expected_branch, subfolder)
         if not existing_md:
             logger.warning(f"[{job.job_id}] cross-module page {page_id} missing; skipping")
             cross_completed.append(page_id)
@@ -941,7 +1078,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         page_path = wiki_storage._resolve_multi_page_path(storage_dir, page_id)
         page_sources = page_sources_index.get(page_id, [])
         page_diff, diff_scope = _page_diff_with_fallback(
-            repo_path, since_sha, page_id, page_sources, changed,
+            scope_root, since_sha, page_id, page_sources, changed,
         )
 
         await store.update_progress(job.job_id, JobProgress(
@@ -956,7 +1093,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             new_md = await _update_page_in_place(
                 job=job, page_id=page_id, page_path=str(page_path),
                 existing_md=existing_md, page_sources=page_sources,
-                page_diff=page_diff, commits=commits, repo_path=repo_path,
+                page_diff=page_diff, commits=commits, repo_path=scope_root,
                 wiki_root=storage_dir, since_sha=since_sha, head=head,
                 selection_reason=str(entry.get("reason") or ""),
                 diff_scope=diff_scope,
@@ -986,7 +1123,8 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
 
     # ----- Done. Record new baseline. -----
     all_completed = len(pages_completed) + len(cross_completed)
-    _record_stale_run(repo_type, owner, repo, language, head, expected_branch, repo_path=repo_path)
+    _record_stale_run(repo_type, owner, repo, language, head, expected_branch,
+                      subfolder, repo_path=clone_root)
     await _emit_baseline_advanced(store, job, since_sha, head, all_completed)
     await store.update_progress(job.job_id, JobProgress(
         steps_total=5, steps_done=5,

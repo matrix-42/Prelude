@@ -109,6 +109,21 @@ def head_sha(repo_path: str) -> str:
     return _run_git(repo_path, "rev-parse", "HEAD").strip()
 
 
+def repo_toplevel(repo_path: str) -> str:
+    """Return the git checkout root (where `.git` lives), resolved from any
+    subdirectory of the work tree.
+
+    Subfolder-scoped wikis run analysis at `scope_root = clone_root/subfolder`
+    but git-metadata operations (pull, HEAD, branch-drift) must run at the
+    `clone_root`. `repo_path` (params.local_path) is AMBIGUOUS — it is the
+    clone root for a local onboard but the scope root for a remote one
+    (`_enrich_scheduled_params` fills it from `init.repo_path = scope_root`).
+    `git rev-parse --show-toplevel` resolves the clone root unambiguously
+    regardless of which one we were handed. For a whole-repo wiki repo_path is
+    already the clone root, so this is a byte-identical no-op."""
+    return _run_git(repo_path, "rev-parse", "--show-toplevel").strip()
+
+
 def is_git_repo(repo_path: str) -> bool:
     """True if `repo_path` is inside a git work tree."""
     try:
@@ -188,17 +203,28 @@ def pull(
 def changed_files_since(
     repo_path: str, since: str, *, include_added: bool = True,
 ) -> list[str]:
-    """Return repo-relative paths that differ between `since` and HEAD.
+    """Return CWD-relative paths that differ between `since` and HEAD.
 
-    Uses `git diff --name-only`. When `include_added=True` (default),
-    new files are included; when False, only modified or deleted files
-    are returned.
+    Uses `git diff --name-only --relative`. When `include_added=True`
+    (default), new files are included; when False, only modified or deleted
+    files are returned.
+
+    `--relative` makes the output relative to `repo_path` (the cwd) and
+    **filters to files under it**:
+      - At the clone root (whole-repo wiki) `--relative` is a no-op — paths
+        are already repo-root-relative and all files are returned (byte-
+        identical to before this flag).
+      - At `scope_root = clone_root/subfolder` (a scoped wiki) it returns
+        ONLY files changed under the subfolder, with the subfolder prefix
+        stripped — i.e. scope-relative paths, matching the scope-rooted
+        manifest's module-relative sources (`_sources_to_repo_relative`)
+        and the `f.startswith(f"{mod}/")` module fallback in the handler.
 
     Empty list if `since` equals HEAD (nothing to diff).
     """
     if not since:
         raise ValueError("changed_files_since requires a non-empty `since`")
-    args = ["diff", "--name-only"]
+    args = ["diff", "--name-only", "--relative"]
     if not include_added:
         args.extend(["--diff-filter=MD"])
     args.extend([f"{since}..HEAD"])
@@ -268,7 +294,12 @@ def diff_for_files(
         raise ValueError("diff_for_files requires a non-empty `since`")
     if not files:
         return ""
-    args = ["diff", "--no-color", f"{since}..HEAD", "--", *files]
+    # `--relative`: pathspecs and diff-header paths are CWD-relative. At a
+    # scope_root the `files` are scope-relative (from changed_files_since /
+    # _sources_to_repo_relative), so they resolve correctly and the headers
+    # match. At the clone root it is a no-op (paths already repo-root-relative,
+    # all files reachable) — whole-repo diffs are byte-identical.
+    args = ["diff", "--no-color", "--relative", f"{since}..HEAD", "--", *files]
     raw = _run_git(repo_path, *args)
     if len(raw) > max_chars:
         return (
@@ -292,6 +323,12 @@ def _safe_repo_relpath(path: Optional[str]) -> Optional[str]:
         return None
     if "\x00" in path or "\\" in path:
         return None
+    # ACCEPT (pre-existing traversal safety, unchanged by P6): .strip() trims the
+    # whole path's leading/trailing whitespace before segment validation. A
+    # subfolder prefix added by the conflict path (`<subfolder>/<cpath>`) is the
+    # stored CANONICAL subfolder (whitespace-leading names are non-canonical and
+    # rejected upstream at onboarding by normalize_subfolder), so this does not
+    # weaken the escape check for scoped reads.
     p = path.strip()
     if not p or p.startswith("/"):
         return None

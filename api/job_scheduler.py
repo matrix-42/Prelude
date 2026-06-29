@@ -32,21 +32,46 @@ logger = logging.getLogger(__name__)
 def _enrich_scheduled_params(repo_key: str, params: dict) -> dict:
     """Fill in fields that the schedule row doesn't store but the job handler needs.
 
-    Recovers `local_path` (handler param; = init.repo_path) and `branch`
-    from the wiki's generation.yaml, for both local repos and cloned
-    github/gitlab repos.
+    Recovers `local_path` (handler param; = init.repo_path), `branch`, AND
+    `subfolder` from the wiki's generation.yaml, for both local repos and
+    cloned github/gitlab repos.
 
-    Branch-aware: the storage dir is resolved from the FULL repo_key via
-    get_storage_dir_by_key — including the 5-part `b-<hex>` branch
-    segment — so a scheduled STALE_UPDATE for branch 7.6 reads the 7.6
-    wiki's generation.yaml. The previous version re-derived a 4-part key
-    (dropping the branch_id) and read the wrong/absent legacy dir, so
-    `local_path`/`branch` came back None and the handler failed its
-    "requires local_path" precondition before the pull.
+    Branch+scope-aware: the storage dir is resolved from the FULL repo_key via
+    get_storage_dir_by_key — including the 5-part `b-<hex>` segment (which folds
+    in the subfolder for a scoped wiki) — so a scheduled STALE_UPDATE for branch
+    7.6 / subfolder `fortincm` reads THAT wiki's generation.yaml. The previous
+    version re-derived a 4-part key (dropping the branch_id) and read the
+    wrong/absent legacy dir, so `local_path`/`branch` came back None and the
+    handler failed its "requires local_path" precondition before the pull.
+
+    P6: `init.subfolder` must be recovered the same way as branch/local_path,
+    but VALIDATED against the key (mirroring the P4/conflict cross-check) so
+    corrupt metadata can't mis-scope the run. A scheduled (cron-fired) scoped
+    STALE_UPDATE carries NO params (the schedule row stores only
+    job_type/repo_key/cron), so without recovery the handler would run with
+    subfolder="" and read/write the WHOLE-REPO wiki — corrupting it (same class
+    as the old branchless-scheduler-enrich bug). We only set `subfolder` when
+    `scope_id(recovered_branch, recovered_subfolder) == the key's b-<hex>
+    segment`. If the key is provably scoped (segment != branch_id(branch)) but
+    the recovered subfolder doesn't validate, we DELIBERATELY leave subfolder
+    unset — the handler's scope_root/existence guard then fails loudly rather
+    than silently corrupting the whole-repo wiki. Whole-repo: `init.subfolder`
+    absent/'' → params stays subfolder-less → byte-identical.
     """
+    from api.job_model import (
+        _try_split_5part, branch_id as _bid, scope_id as _sid,
+    )
     have_path = bool(params.get("local_path"))
     have_branch = bool(params.get("branch"))
-    if have_path and have_branch:
+    # subfolder recovery is needed when the key is missing it OR carries an
+    # empty value while the key itself is scoped (an empty existing value must
+    # not suppress recovery for a scoped key). A whole-repo key with the field
+    # already present (even '') is left untouched (no re-read).
+    _split = _try_split_5part(repo_key)
+    _key_seg = _split[3] if _split else None
+    _params_sub = params.get("subfolder")
+    have_subfolder = ("subfolder" in params) and bool(_params_sub)
+    if have_path and have_branch and have_subfolder:
         return params
     try:
         import yaml as _yaml
@@ -69,6 +94,29 @@ def _enrich_scheduled_params(repo_key: str, params: dict) -> dict:
         _branch = _init.get("branch") or _git.get("branch")
         if _branch:
             out["branch"] = _branch
+    if not have_subfolder:
+        _branch_for_check = out.get("branch")
+        _subfolder = _init.get("subfolder")
+        # Decide whether the key is provably scoped (its segment differs from
+        # the bare branch_id). Only validate/set when we have a branch + a 5-part
+        # segment to cross-check against.
+        if _branch_for_check and _key_seg is not None:
+            try:
+                _scoped_key = _key_seg != _bid(_branch_for_check)
+            except Exception:
+                _scoped_key = True  # branch_id failed → be conservative
+            if _scoped_key:
+                # Provably scoped key: set subfolder ONLY if it reproduces the
+                # exact identity segment; otherwise leave it UNSET so the
+                # handler's scope guard fails loudly (never fall to whole-repo).
+                if _subfolder:
+                    try:
+                        if _sid(_branch_for_check, _subfolder) == _key_seg:
+                            out["subfolder"] = _subfolder
+                    except Exception:
+                        pass
+            # Whole-repo key (segment == branch_id): leave subfolder-less even if
+            # generation.yaml carries a stray value — keeps the no-op contract.
     return out
 
 
