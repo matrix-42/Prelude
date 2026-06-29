@@ -533,6 +533,20 @@ export default function RepoWikiPage() {
   // loader last ran for (the NUL separator can't occur in either value);
   // null until the first load starts.
   const loadedForScopeRef = useRef<string | null>(null);
+  // Modal-first onboarding: a FRESH arrival at a repo with no wiki opens the
+  // Generate Context modal instead of auto-starting generation (so the user
+  // can set Branch/Subfolder/filters/guidance first). But when the user
+  // clicks the modal's Generate AND the chosen scope (branch/subfolder)
+  // differs from the URL, confirmRefresh must NAVIGATE first (to write
+  // ?subfolder=/?branch=) and return — generation then has to start AFTER
+  // the scope-reset re-runs loadData under the new URL. This ref carries that
+  // explicit "the user asked to generate" intent across the navigation:
+  // confirmRefresh sets it true right before such a push, and loadData
+  // consumes it (start generation) instead of re-opening the modal. A plain
+  // arrival (flag false) always opens the modal — never auto-generates. The
+  // scope-reset effect deliberately does NOT clear it, so it survives the
+  // one navigation it is meant to bridge.
+  const pendingGenerateRef = useRef(false);
   // Dedupe key for the guidance load: the identity the last successful (or
   // in-flight) load was for. For a WHOLE-REPO wiki the branch component is
   // '' (guidance is branch-agnostic/legacy) so branch edits are a no-op and
@@ -1113,9 +1127,15 @@ export default function RepoWikiPage() {
       // new URL preserving other params; useRouter().push so App Router
       // commits the navigation and the scope-reset effect (keyed on
       // [branch, subfolder]) fires — it bumps scopeEpochRef and re-runs
-      // loadData, which auto-starts generation under the new scope. This is
-      // exactly how branch already works; routing through the URL keeps the
+      // loadData under the new scope. routing through the URL keeps the
       // scopeEpochRef async-correctness intact (no need to bump it here).
+      //
+      // Modal-first onboarding: loadData no longer auto-starts generation on
+      // a fresh URL — it opens the modal. But the user just clicked Generate,
+      // so flag that explicit intent: the post-navigation loadData consumes
+      // it and starts generation under the new scope (instead of re-opening
+      // the modal). A plain arrival never sets this flag.
+      pendingGenerateRef.current = true;
       const sp = new URLSearchParams(searchParams?.toString() ?? '');
       if (targetBranch) sp.set('branch', targetBranch);
       // Reflect the subfolder so the scoped wiki is viewable and reloads its
@@ -1449,11 +1469,38 @@ export default function RepoWikiPage() {
           return;
         }
 
-        // Final epoch gate: never start an old-scope generation after a
-        // branch/subfolder flip (the reload will start the correct one).
+        // Final epoch gate: never act on an old-scope load after a
+        // branch/subfolder flip (the reload will handle the new scope).
         if (scopeEpochRef.current !== myEpoch) return;
-        console.log('Starting backend context generation');
-        startBackendGeneration();
+
+        // The user already clicked Generate and confirmRefresh navigated to
+        // this (new-scope) URL — honor that explicit intent and start
+        // generation now, under the resolved scope, rather than re-opening
+        // the modal. Consume the one-shot flag so a later plain reload of
+        // this same URL opens the modal instead of silently regenerating.
+        if (pendingGenerateRef.current) {
+          pendingGenerateRef.current = false;
+          console.log('Pending generate intent — starting backend context generation.');
+          startBackendGeneration();
+          return;
+        }
+
+        // FRESH ONBOARD (modal-first): no completed wiki, no incomplete
+        // wiki dir, and no active job for this (branch, subfolder) identity.
+        // Do NOT auto-start generation — that would drop the user straight
+        // into a "Generating: 0/0" spinner with no chance to set the
+        // (now modal-only) Subfolder field, choose a Branch, or adjust
+        // filters/guidance. Instead open the Generate Context modal with
+        // isRegen=false (generatedPages is empty + wikiExistsOnDisk is false
+        // here, so the modal renders fresh with Branch AND Subfolder
+        // EDITABLE). The user reviews/sets options and clicks Generate,
+        // which routes through confirmRefresh → startBackendGeneration using
+        // branchOverride/subfolderOverride + the modal's filters/guidance,
+        // and (when the scope changes) updates the URL to ?subfolder=….
+        console.log('No wiki for this identity — opening Generate Context modal (fresh onboard).');
+        setIsLoading(false);
+        setLoadingMessage(undefined);
+        setIsGenerationModalOpen(true);
       };
 
       loadData();
