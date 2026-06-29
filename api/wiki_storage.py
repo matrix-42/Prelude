@@ -1073,7 +1073,15 @@ def read_full_wiki_multi(
     return {
         "wiki_structure": wiki_structure,
         "generated_pages": generated_pages,
-        "repo": {"owner": owner, "repo": repo, "type": repo_type, "localPath": gen.get("init", {}).get("repo_path"), "repoUrl": None},
+        # localPath must be the CLONE ROOT, not the analysis root: for a
+        # subfolder-scoped wiki `init.repo_path` is the scope_root
+        # (clone/<subfolder>), and the FE pairs this with `?subfolder=` — using
+        # scope_root would double-apply the subfolder on view/regen. Prefer
+        # `init.clone_root` (persisted for scoped wikis); fall back to repo_path
+        # for whole-repo wikis where clone_root == repo_path (byte-identical).
+        "repo": {"owner": owner, "repo": repo, "type": repo_type,
+                 "localPath": gen.get("init", {}).get("clone_root") or gen.get("init", {}).get("repo_path"),
+                 "repoUrl": None},
         "provider": None,
         "model": None,
         "git": gen.get("git"),

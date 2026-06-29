@@ -3077,7 +3077,15 @@ async def get_processed_projects():
                         title=repo_name,
                         description=gen.get("description") or wiki["repo"],
                         git=gen.get("git"),
-                        local_path=init.get("repo_path"),
+                        # local_path must be the CLONE ROOT, not the analysis
+                        # root: for a subfolder-scoped wiki `init.repo_path` is
+                        # the scope_root (clone/<subfolder>), so pairing it with
+                        # `?subfolder=` in the UI link would double-apply the
+                        # subfolder (clone/<sub>/<sub>) and break regen. Prefer
+                        # `init.clone_root` (persisted for scoped wikis); fall
+                        # back to repo_path for whole-repo wikis where
+                        # clone_root == repo_path (byte-identical).
+                        local_path=init.get("clone_root") or init.get("repo_path"),
                         auto_update=auto_update,
                     )
                 )
