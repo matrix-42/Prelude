@@ -24,12 +24,6 @@ interface ConfigurationModalProps {
   branch: string;
   setBranch: (value: string) => void;
 
-  // Subfolder (optional) — ONBOARD-ONLY identity dimension. Display-only
-  // here: the actual value is owned by the home-page form state and is
-  // threaded into the generate flow by `handleGenerateWiki`. Empty/omitted
-  // ⇒ whole repo, and nothing subfolder-related renders (no-op).
-  subfolder?: string;
-
   // Access token
   accessToken: string;
   setAccessToken: (value: string) => void;
@@ -70,7 +64,6 @@ export default function ConfigurationModal({
   setSelectedPlatform,
   branch,
   setBranch,
-  subfolder,
   accessToken,
   setAccessToken,
   excludedDirs,
@@ -127,19 +120,6 @@ export default function ConfigurationModal({
                 {repositoryInput}
               </div>
             </div>
-
-            {/* Subfolder scope (read-only) — only shown when onboarding a
-                subfolder-scoped wiki; absent ⇒ whole repo (nothing rendered). */}
-            {subfolder && subfolder.trim() && (
-              <div className="mb-4">
-                <label className="block text-sm font-medium text-[var(--foreground)] mb-2">
-                  Subfolder
-                </label>
-                <div className="bg-[var(--background)]/70 p-3 rounded-md border border-[var(--border-color)] text-sm text-[var(--foreground)] font-mono">
-                  {subfolder.trim()}
-                </div>
-              </div>
-            )}
 
             {/* Language selection */}
             <div className="mb-4">

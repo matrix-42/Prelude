@@ -389,6 +389,18 @@ export default function RepoWikiPage() {
   useEffect(() => {
     setBranchOverride(branch ?? '');
   }, [branch]);
+  // `subfolderOverride` is the live (modal-editable) subfolder intent,
+  // the exact analog of `branchOverride`. Seeded from the URL `?subfolder=`
+  // and resynced when the URL changes. Subfolder is an ONBOARD-ONLY identity
+  // dimension: the modal field is editable for a FRESH onboard and read-only
+  // at regen (it equals the URL subfolder then, like branch). Empty ⇒ whole
+  // repo ⇒ no `subfolder` is added to any request body/URL (byte-identical to
+  // the pre-feature flow). The effective onboard subfolder used by the
+  // resolve/lookup/generate paths below is `(subfolderOverride ?? subfolder)`.
+  const [subfolderOverride, setSubfolderOverride] = useState(subfolder);
+  useEffect(() => {
+    setSubfolderOverride(subfolder);
+  }, [subfolder]);
   // Phase 4 E (no backward compat): the FE NEVER constructs a 4-part
   // legacy repo_key. Instead, the canonical 5-part `repo_key` is
   // resolved server-side via /api/branch/canonical whenever the
@@ -421,6 +433,11 @@ export default function RepoWikiPage() {
     (async () => {
       try {
         const reqB = (branchOverride ?? branch ?? '').trim();
+        // Effective onboard subfolder — the live modal value at a fresh
+        // onboard, the URL value at regen (they're equal then). Mirrors
+        // `reqB` so the user's typed subfolder re-routes every dependent
+        // lookup the instant it changes, exactly like branchOverride.
+        const reqSub = (subfolderOverride ?? subfolder).trim();
         const r = await fetch('/api/branch/canonical', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -434,7 +451,7 @@ export default function RepoWikiPage() {
             // every dependent lookup (secret store, active-job attach,
             // AutoUpdateCard schedules, export/skill) addresses the scoped
             // wiki. Empty ⇒ omitted (plain branch key, unchanged).
-            ...(subfolder ? { subfolder } : {}),
+            ...(reqSub ? { subfolder: reqSub } : {}),
             repo_url: effectiveRepoInfo.type === 'local'
               ? null
               : getRepoUrl(effectiveRepoInfo),
@@ -456,7 +473,7 @@ export default function RepoWikiPage() {
       } catch { /* offline / boot — leave empty; gated by callers */ }
     })();
     return () => { cancelled = true; };
-  }, [effectiveRepoInfo, language, branch, branchOverride, subfolder]);
+  }, [effectiveRepoInfo, language, branch, branchOverride, subfolder, subfolderOverride]);
   useEffect(() => {
     let cancelled = false;
     if (!effectiveRepoKey) return;
@@ -633,9 +650,14 @@ export default function RepoWikiPage() {
     ...((branch ?? branchOverride ?? '').trim()
       ? { branch: (branch ?? branchOverride ?? '').trim() }
       : {}),
-    // Subfolder scope for the completion-reload cache fetch. Empty ⇒ no
-    // key added (whole-repo cache lookup, byte-identical).
-    ...(subfolder ? { subfolder } : {}),
+    // Subfolder scope for the completion-reload cache fetch. Use the
+    // effective onboard subfolder (live modal value at a fresh onboard,
+    // URL value at regen) so the reload hits the scoped dir even before the
+    // post-generate URL resync settles — mirrors branch's override fallback.
+    // Empty ⇒ no key added (whole-repo cache lookup, byte-identical).
+    ...((subfolderOverride ?? subfolder).trim()
+      ? { subfolder: (subfolderOverride ?? subfolder).trim() }
+      : {}),
   };
 
   // Attach the polling loop to an already-known job ID (used both by
@@ -813,10 +835,13 @@ export default function RepoWikiPage() {
         requestBody.repo_url = repoUrl;
       }
       if (branchOverride) requestBody.branch = branchOverride;
-      // Subfolder is read-only at regen — it comes from the URL (the wiki's
-      // stored identity), never from an editable field. Empty ⇒ omitted so
-      // the whole-repo generate body is byte-identical.
-      if (subfolder) requestBody.subfolder = subfolder;
+      // Subfolder is the effective onboard value: the modal-editable
+      // `subfolderOverride` for a FRESH onboard, the URL `subfolder` at regen
+      // (they're equal then, since the field is read-only at regen). Mirrors
+      // `branchOverride`. Empty ⇒ NO `subfolder` key so the whole-repo
+      // generate body stays byte-identical to the pre-feature flow.
+      const genSubfolder = (subfolderOverride ?? subfolder).trim();
+      if (genSubfolder) requestBody.subfolder = genSubfolder;
       if (currentToken) requestBody.token = currentToken;
       if (effExcludedDirs)  requestBody.excluded_dirs  = effExcludedDirs;
       if (effExcludedFiles) requestBody.excluded_files = effExcludedFiles;
@@ -883,7 +908,7 @@ export default function RepoWikiPage() {
       setError(err instanceof Error ? err.message : 'Failed to start generation');
       setIsLoading(false);
     }
-  }, [effectiveRepoInfo, language, currentToken, branchOverride, subfolder,
+  }, [effectiveRepoInfo, language, currentToken, branchOverride, subfolder, subfolderOverride,
       modelExcludedDirs, modelExcludedFiles, modelIncludedDirs, modelIncludedFiles,
       guidanceText, guidanceFileText, startJobPolling]);
 
@@ -1038,6 +1063,12 @@ export default function RepoWikiPage() {
     // loadData re-run auto-triggers generation under the new URL.
     const curB = (branch ?? '').trim();
     const overrideB = (branchOverride ?? '').trim();
+    // Effective onboard subfolder: the modal-editable value for a fresh
+    // onboard, the URL value at regen (equal then, field is read-only). A
+    // subfolder change is a SCOPE change — handled the same way as a branch
+    // change below (navigate first so the URL drives the reload + epoch bump).
+    const curSub = (subfolder ?? '').trim();
+    const targetSub = (subfolderOverride ?? subfolder).trim();
     let targetBranch = curB;
     try {
       const r = await fetch('/api/branch/canonical', {
@@ -1049,10 +1080,11 @@ export default function RepoWikiPage() {
           repo: effectiveRepoInfo.repo,
           language,
           branch: overrideB || null,
-          // Subfolder is fixed for this wiki (read-only at regen) — pass it
-          // so canonical resolution stays on the scoped identity. Empty ⇒
-          // omitted (whole-repo, unchanged).
-          ...(subfolder ? { subfolder } : {}),
+          // Resolve canonical for the scoped identity. Use the EFFECTIVE
+          // subfolder (modal-editable at fresh onboard, URL value at regen)
+          // so a fresh subfolder onboard resolves the branch for that scope.
+          // Empty ⇒ omitted (whole-repo, unchanged).
+          ...(targetSub ? { subfolder: targetSub } : {}),
           repo_url: effectiveRepoInfo.type === 'local'
             ? null
             : getRepoUrl(effectiveRepoInfo),
@@ -1076,11 +1108,22 @@ export default function RepoWikiPage() {
       setIsLoading(false);
       return;
     }
-    if (targetBranch && targetBranch !== curB) {
-      // Build new URL preserving other params; useRouter().push so
-      // App Router commits the navigation and useEffect handlers fire.
+    if ((targetBranch && targetBranch !== curB) || targetSub !== curSub) {
+      // Branch OR subfolder changed → this is a new/different scope. Build the
+      // new URL preserving other params; useRouter().push so App Router
+      // commits the navigation and the scope-reset effect (keyed on
+      // [branch, subfolder]) fires — it bumps scopeEpochRef and re-runs
+      // loadData, which auto-starts generation under the new scope. This is
+      // exactly how branch already works; routing through the URL keeps the
+      // scopeEpochRef async-correctness intact (no need to bump it here).
       const sp = new URLSearchParams(searchParams?.toString() ?? '');
-      sp.set('branch', targetBranch);
+      if (targetBranch) sp.set('branch', targetBranch);
+      // Reflect the subfolder so the scoped wiki is viewable and reloads its
+      // scope. Single-encode via URLSearchParams (NOT encodeURIComponent) to
+      // match branch and the repo page's single-decode read. Empty ⇒ remove
+      // any `subfolder=` so the whole-repo URL stays byte-identical.
+      if (targetSub) sp.set('subfolder', targetSub);
+      else sp.delete('subfolder');
       router.push(`${window.location.pathname}?${sp.toString()}`);
       return;
     }
@@ -1094,7 +1137,7 @@ export default function RepoWikiPage() {
     setEmbeddingError(false);
 
     await startBackendGeneration(true, filterOverrides);
-  }, [effectiveRepoInfo, language, branch, branchOverride, subfolder,
+  }, [effectiveRepoInfo, language, branch, branchOverride, subfolder, subfolderOverride,
       searchParams, router, startBackendGeneration]);
 
   // All preconditions required before auto-starting generation.
@@ -1368,6 +1411,11 @@ export default function RepoWikiPage() {
             }> = await activeRes.json();
             if (scopeEpochRef.current !== myEpoch) return; // scope changed mid-await
             const reqBranch = branchIntentRef.current;
+            // Effective subfolder scope — folds in the modal override exactly
+            // like branchIntentRef folds in branchOverride, so a fresh-onboard
+            // job (created with the typed subfolder) is matched once the URL
+            // resync settles. Equal to the URL subfolder at regen.
+            const reqSubfolder = (subfolderOverride ?? subfolder).trim();
             const active = jobs.find(
               j => j.job_type === 'GENERATE_WIKI' &&
                    ['PENDING', 'RUNNING', 'RATE_LIMITED'].includes(j.status) &&
@@ -1382,7 +1430,7 @@ export default function RepoWikiPage() {
                    // stale (old-scope) effectiveRepoKey during a transition.
                    (!reqBranch ||
                     (j.params?.branch ?? '').trim() === reqBranch) &&
-                   (j.params?.subfolder ?? '').trim() === subfolder,
+                   (j.params?.subfolder ?? '').trim() === reqSubfolder,
             );
             if (active) {
               console.log('Attaching to active generation job:', active.job_id);
@@ -1439,10 +1487,14 @@ export default function RepoWikiPage() {
     // For the whole repo we send NEITHER (the legacy repo-level path —
     // byte-identical to today, no regression).
     const reqB = (branchOverride ?? branch ?? '').trim();
-    if (subfolder) {
+    // Effective subfolder scope — modal-editable at fresh onboard, URL value
+    // at regen (mirrors reqB). For a scoped wiki guidance is read under
+    // (branch, subfolder); for the whole repo neither is sent (legacy path).
+    const reqSub = (subfolderOverride ?? subfolder).trim();
+    if (reqSub) {
       if (!reqB) return;   // scoped wiki, branch not resolved yet → wait
       sp.set('branch', reqB);
-      sp.set('subfolder', subfolder);
+      sp.set('subfolder', reqSub);
     }
     // Dedupe: claim this exact identity synchronously so a re-render during
     // the async window can't spawn a duplicate fetch. The branch component is
@@ -1452,7 +1504,7 @@ export default function RepoWikiPage() {
     // null on EVERY non-success path (non-2xx, no data, cancelled, error,
     // cleanup) so the key stays pinned ONLY after a successful apply — a
     // failed/cancelled/scope-changed load never permanently skips a retry.
-    const loadKey = `${effectiveRepoInfo.owner}\x00${effectiveRepoInfo.repo}\x00${effectiveRepoInfo.type}\x00${subfolder ? reqB : ''}\x00${subfolder}`;
+    const loadKey = `${effectiveRepoInfo.owner}\x00${effectiveRepoInfo.repo}\x00${effectiveRepoInfo.type}\x00${reqSub ? reqB : ''}\x00${reqSub}`;
     if (guidanceLoadedKeyRef.current === loadKey) return;
     guidanceLoadedKeyRef.current = loadKey;          // claim (in-flight)
     const releaseClaim = () => {
@@ -1499,7 +1551,7 @@ export default function RepoWikiPage() {
     // so the new run isn't blocked, and flip cancelled so the in-flight apply
     // is dropped.
     return () => { cancelled = true; releaseClaim(); };
-  }, [effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, subfolder, branch, branchOverride]);
+  }, [effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, subfolder, subfolderOverride, branch, branchOverride]);
 
   const saveGuidance = useCallback(async () => {
     setGuidanceBusy(true);
@@ -1514,9 +1566,11 @@ export default function RepoWikiPage() {
       // so it doesn't overwrite the whole-repo / legacy guidance file. A
       // scoped wiki MUST carry a branch — if it isn't resolved yet, refuse
       // rather than fall back to a legacy unscoped write (which would
-      // clobber the wrong file). Empty subfolder ⇒ neither field sent
-      // (legacy path, byte-identical).
-      if (subfolder) {
+      // clobber the wrong file). Uses the EFFECTIVE subfolder (modal-editable
+      // at fresh onboard, URL value at regen). Empty subfolder ⇒ neither field
+      // sent (legacy path, byte-identical).
+      const reqSub = (subfolderOverride ?? subfolder).trim();
+      if (reqSub) {
         const reqB = (branchOverride ?? branch ?? '').trim();
         if (!reqB) {
           throw new Error(
@@ -1525,7 +1579,7 @@ export default function RepoWikiPage() {
           );
         }
         body.branch = reqB;
-        body.subfolder = subfolder;
+        body.subfolder = reqSub;
       }
       const res = await fetch('/api/wiki/guidance', {
         method: 'POST',
@@ -1537,7 +1591,7 @@ export default function RepoWikiPage() {
     } finally {
       setGuidanceBusy(false);
     }
-  }, [effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, guidanceText, subfolder, branch, branchOverride]);
+  }, [effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, guidanceText, subfolder, subfolderOverride, branch, branchOverride]);
 
 
 
@@ -1851,10 +1905,12 @@ export default function RepoWikiPage() {
         repositoryType={effectiveRepoInfo.type as 'github' | 'gitlab' | 'bitbucket'}
         branch={branchOverride}
         onBranchChange={setBranchOverride}
-        // Subfolder is part of identity and READ-ONLY (you can't change a
-        // wiki's subfolder any more than its branch). Displayed only — never
-        // an editable input. Empty ⇒ nothing subfolder-related renders.
-        subfolder={subfolder}
+        // Subfolder mirrors branch: the modal field is EDITABLE for a fresh
+        // onboard and read-only at regen (the modal disables it when isRegen).
+        // Pass the live override + its setter exactly like branch. Empty ⇒
+        // whole repo ⇒ no `subfolder` reaches any URL/body downstream.
+        subfolder={subfolderOverride}
+        onSubfolderChange={setSubfolderOverride}
         authRequired={authRequired}
         authCode={authCode}                 setAuthCode={setAuthCode}
         isAuthLoading={isAuthLoading}

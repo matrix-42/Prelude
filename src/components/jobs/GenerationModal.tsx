@@ -85,10 +85,12 @@ interface GenerationModalProps {
   repositoryType?: 'github' | 'gitlab' | 'bitbucket';
   branch?: string;
   onBranchChange?: (v: string) => void;
-  /** Subfolder scope of this wiki (subfolder-scoped wikis). READ-ONLY —
-   *  part of identity, never editable here (like branch at regen, but
-   *  always fixed). Empty/undefined ⇒ whole repo ⇒ nothing is rendered. */
+  /** Subfolder scope of this wiki (subfolder-scoped wikis). Mirrors `branch`:
+   *  EDITABLE for a fresh onboard, read-only at regen (disabled when isRegen,
+   *  since subfolder is fixed identity once generated). Empty ⇒ whole repo
+   *  (still rendered, like Branch). The parent passes the live override. */
   subfolder?: string;
+  onSubfolderChange?: (v: string) => void;
   authRequired: boolean;
   authCode: string;        setAuthCode: (v: string) => void;
   isAuthLoading: boolean;
@@ -117,7 +119,7 @@ export function GenerationModal({
   showTokenInput, hasStoredToken = false, onClearStoredToken,
   repositoryType = 'github',
   branch = '', onBranchChange,
-  subfolder = '',
+  subfolder = '', onSubfolderChange,
   authRequired, authCode, setAuthCode, isAuthLoading,
   focusOnOpen,
   onGenerate,
@@ -441,23 +443,28 @@ export function GenerationModal({
               </span>
             </div>
 
-            {/* Subfolder scope — READ-ONLY display (part of identity, never
-                editable here). Only shown for subfolder-scoped wikis; a
-                whole-repo wiki renders nothing (byte-identical UX). */}
-            {subfolder && subfolder.trim() && (
-              <div className="flex items-center gap-3 mt-3">
-                <label className="text-sm text-[var(--foreground)] whitespace-nowrap">Subfolder</label>
-                <span
-                  data-testid="gen-subfolder"
-                  className="px-3 py-1.5 text-sm rounded-md bg-[var(--background)] text-[var(--foreground)] border border-[var(--border-color)] font-mono"
-                >
-                  {subfolder.trim()}
-                </span>
-                <span className="text-xs text-[var(--muted)]">
-                  This wiki is scoped to a subfolder — fixed for its lifetime.
-                </span>
-              </div>
-            )}
+            {/* Subfolder scope — mirrors the Branch field exactly: EDITABLE
+                for a fresh onboard, read-only at regen (subfolder is fixed
+                identity once a wiki is generated, just like branch). Always
+                rendered (empty = whole repo), like Branch. */}
+            <div className="flex items-center gap-3 mt-3">
+              <label htmlFor="gen-subfolder" className="text-sm text-[var(--foreground)] whitespace-nowrap">Subfolder</label>
+              <input
+                id="gen-subfolder"
+                data-testid="gen-subfolder"
+                type="text"
+                value={subfolder}
+                onChange={(e) => onSubfolderChange?.(e.target.value)}
+                placeholder="e.g. fortincm — leave blank for the whole repo"
+                disabled={busy || isRegen}
+                className="input-japanese w-72 px-3 py-1.5 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono disabled:opacity-50 disabled:cursor-not-allowed"
+              />
+              <span className="text-xs text-[var(--muted)]">
+                {isRegen
+                  ? 'Subfolder is fixed for this wiki — create a new wiki to scope a different subfolder.'
+                  : 'Leave blank for the whole repo. A subfolder builds a separate, scoped wiki.'}
+              </span>
+            </div>
           </div>
 
           {/* ── Token / Auth (non-local repos only) ── */}
