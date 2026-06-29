@@ -112,7 +112,9 @@ export async function startStack(opts: StackOpts = {}): Promise<Stack> {
         // Auto-allow tmp_path for /local_repo/structure.
         PRELUDE_LOCAL_REPO_ROOTS: tmpHome,
         // Ensure NODE_ENV doesn't trigger watchfiles in test runs.
-        NODE_ENV: 'production',
+        // `as const` so it types as the "production" literal (not `string`),
+        // satisfying spawn()'s NodeJS.ProcessEnv union for NODE_ENV.
+        NODE_ENV: 'production' as const,
     };
 
     const backendEnv = {
