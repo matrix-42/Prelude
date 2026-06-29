@@ -212,6 +212,10 @@ class ProcessedProjectEntry(BaseModel):
     # `generation.yaml`; pre-multi-module legacy dirs (post-migration:
     # none on supported deployments) carry `null`.
     branch: Optional[str] = None
+    # Subfolder scope (docs/SUBFOLDER_WIKI_DESIGN.md). "" / None ⇒ whole-repo
+    # wiki; a non-empty value is the subfolder this wiki is rooted at, so the
+    # FE can render scoped wikis distinctly and build `?subfolder=` URLs.
+    subfolder: Optional[str] = None
     title: Optional[str] = None  # wiki_structure.title from manifest
     description: Optional[str] = None  # wiki_structure.description
     git: Optional[Dict[str, Any]] = None  # Git metadata captured at generation time
@@ -279,6 +283,9 @@ class WikiCacheRequest(BaseModel):
     provider: str
     model: str
     branch: Optional[str] = None
+    # Subfolder scope (docs/SUBFOLDER_WIKI_DESIGN.md). Empty/None ⇒ whole-repo
+    # (byte-identical to today); a non-empty value writes to the scoped dir.
+    subfolder: Optional[str] = None
 
 class WikiExportRequest(BaseModel):
     """
@@ -753,6 +760,12 @@ async def wiki_status(job_id: str):
     except Exception:
         job_params = {}
     job_branch = (job_params.get("branch") or "").strip() or None
+    # Subfolder scope (docs/SUBFOLDER_WIKI_DESIGN.md): an omitted/empty
+    # subfolder is byte-identical to today (resolves the plain branch dir).
+    # Use the params value VERBATIM — P3 persists the already-normalized
+    # subfolder, so re-stripping could corrupt a scope with legitimate
+    # leading/trailing characters.
+    job_subfolder = job_params.get("subfolder") or ""
 
     # Read manifest from disk — wiki_structure is not on PreludeJob.
     from api import wiki_storage
@@ -775,9 +788,50 @@ async def wiki_status(job_id: str):
                     "the legacy 4-part path. Re-onboard the repo."
                 ),
             )
+    # Defense-in-depth (subfolder): when params didn't carry the subfolder but
+    # the key's scope segment is NOT a bare branch_id, the subfolder is hashed
+    # into the key — recover it from generation.yaml so a scoped job's status
+    # reads its OWN dir. This runs regardless of whether the branch was
+    # recovered above. Whole-repo keys (segment == branch_id) are detected
+    # WITHOUT a disk read, so the hot status-poll path stays cheap.
+    #
+    # CRITICAL: the recovered value is UNVALIDATED metadata, so it is TRUSTED
+    # only when `scope_id(branch, recovered) == key segment` — i.e. it actually
+    # reconstructs THIS key. That guard rejects corrupt/mismatched init.subfolder
+    # (which would otherwise read a sibling or whole-repo dir) and unsafe values
+    # (scope_id raises on `..`/abs → caught → never a 500). On any doubt we
+    # 503 (below) rather than read a wrong scope — never silently fall back to "".
+    if not job_subfolder and job_branch:
+        from api.job_model import branch_id as _bid, scope_id as _scope
+        _p5 = _ts5(job.repo_key)
+        if _p5 is not None and _p5[3] != _bid(job_branch):
+            _rec = ""
+            try:
+                _cand = wiki_storage.subfolder_for_key(job.repo_key) or ""
+                if _cand and _scope(job_branch, _cand) == _p5[3]:
+                    _rec = _cand
+            except Exception:
+                _rec = ""
+            if _rec:
+                job_subfolder = _rec
+            else:
+                # The key is provably scoped but its subfolder is unrecoverable
+                # from generation.yaml (missing / mismatched / unsafe metadata).
+                # Refuse rather than silently read+report the WHOLE-REPO wiki's
+                # pages for a scoped job (mirrors the branch-unrecoverable 503
+                # above). Re-onboarding rewrites a consistent generation.yaml.
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        f"job {job_id} carries scoped repo_key {job.repo_key!r} "
+                        "but its subfolder scope is unrecoverable from "
+                        "generation.yaml — status would read the wrong scope. "
+                        "Re-onboard the repo."
+                    ),
+                )
     manifest = (
         wiki_storage.read_manifest(
-            owner, repo, repo_type, language, job_branch,
+            owner, repo, repo_type, language, job_branch, job_subfolder,
         ) or {}
     )
     wiki_structure = manifest.get("wiki_structure", {})
@@ -785,7 +839,7 @@ async def wiki_status(job_id: str):
     completed_pages: dict = {}
     for page in wiki_structure.get("pages", []):
         content = wiki_storage.read_page(
-            owner, repo, repo_type, language, page["id"], job_branch,
+            owner, repo, repo_type, language, page["id"], job_branch, job_subfolder,
         )
         if not content:
             continue
@@ -1006,6 +1060,11 @@ class _BranchResolveBody(BaseModel):
     # Token is used ONLY for the in-request ls-remote auth; it is NOT
     # persisted by this endpoint. Use `/api/secrets/token` PUT to persist.
     token: Optional[str] = None
+    # Subfolder scope (docs/SUBFOLDER_WIKI_DESIGN.md). Empty ⇒ whole-repo
+    # identity (byte-identical to today). A non-empty subfolder folds into
+    # the returned repo_key so the FE can match it against the project list
+    # to detect collisions. This endpoint DOUBLES AS THE IDENTITY PROBE.
+    subfolder: str = ""
 
 
 @app.post("/api/branch/canonical")
@@ -1017,11 +1076,17 @@ async def resolve_branch_canonical(body: _BranchResolveBody):
     every client-side identity matches the server's — no 4-part keys
     are ever constructed by the browser. Migration-only, no
     backward-compat — calling without a resolvable branch is a 400.
+
+    Subfolder-aware (P4): when `body.subfolder` is set, the returned
+    `repo_key` folds the normalized scope into the identity segment, so the
+    FE can match it against the project list to detect collisions (whole-repo
+    vs subfolder, sibling subfolders). Empty ⇒ byte-identical to today.
+    An unsafe subfolder (path traversal / absolute) is a 400.
     """
     from api.branch_resolve import (
         resolve_canonical_branch, BranchResolutionError,
     )
-    from api.job_model import make_repo_key as _mk
+    from api.job_model import make_repo_key as _mk, normalize_subfolder as _norm
     try:
         canonical = resolve_canonical_branch(
             requested_branch=body.branch,
@@ -1032,8 +1097,13 @@ async def resolve_branch_canonical(body: _BranchResolveBody):
         )
     except BranchResolutionError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    try:
+        _norm(body.subfolder)  # validate (raises on unsafe ..,/abs,drive)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     repo_key = _mk(
         body.repo_type, body.owner, body.repo, body.language, canonical,
+        body.subfolder,
     )
     return {"branch": canonical, "repo_key": repo_key}
 
@@ -2368,13 +2438,17 @@ os.makedirs(WIKI_CACHE_DIR, exist_ok=True)
 
 
 async def read_wiki_cache(owner: str, repo: str, repo_type: str, language: str,
-                           branch: Optional[str] = None) -> Optional[WikiCacheData]:
+                           branch: Optional[str] = None,
+                           subfolder: str = "") -> Optional[WikiCacheData]:
     """Read wiki cache from the (branch-aware when `branch` given) file
     storage. Migration-only project: there is no legacy single-JSON
     fallback — pre-multi-module caches were rewritten by the Phase 5
     storage migration at startup.
+
+    `subfolder` (default '') scopes the identity dir — an omitted/empty
+    subfolder resolves the plain branch dir (byte-identical to today).
     """
-    data = wiki_storage.read_full_wiki(owner, repo, repo_type, language, branch)
+    data = wiki_storage.read_full_wiki(owner, repo, repo_type, language, branch, subfolder)
     if not data:
         return None
     try:
@@ -2398,14 +2472,23 @@ async def save_wiki_cache(data: WikiCacheRequest) -> bool:
         repo_type = data.repo.type
         lang = data.language
         branch = (data.branch or "").strip() or None
+        # Subfolder scope: NORMALIZE (not just strip) so whole-repo aliases
+        # ("", ".", "/") collapse to "" and are never recorded as a literal
+        # init.subfolder="." (which would misclassify the project listing).
+        # Matches P3's write-path treatment. The POST endpoint validates first,
+        # so an unsafe value 400s there rather than 500ing here.
+        from api.job_model import normalize_subfolder as _norm_sub
+        sub = _norm_sub(data.subfolder or "")
 
-        storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, lang, branch)
+        storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, lang, branch, sub)
         init_block: Dict[str, Any] = {
             "owner": owner, "repo": repo,
             "repo_type": repo_type, "language": lang,
         }
         if branch:
             init_block["branch"] = branch
+        if sub:
+            init_block["subfolder"] = sub
         wiki_storage.update_generation_yaml_safe(
             storage_dir,
             updates={"init": init_block},
@@ -2448,10 +2531,20 @@ async def get_cached_wiki(
             "Omitting this is a 400; no legacy 4-part path remains."
         ),
     ),
+    subfolder: str = Query(
+        "",
+        description=(
+            "Subfolder scope (docs/SUBFOLDER_WIKI_DESIGN.md). Empty ⇒ whole "
+            "repo (byte-identical to today). A non-empty value reads the "
+            "subfolder-scoped wiki; whole-repo and subfolder wikis of the "
+            "same repo+branch are distinct. Unsafe paths (.. / absolute) → 400."
+        ),
+    ),
 ):
     """Retrieves cached wiki data (structure + generated pages) for a
-    (repo, branch) pair. Phase 4 E: branch is required — no legacy
-    4-part cache lookup exists.
+    (repo, branch, subfolder) identity. Phase 4 E: branch is required — no
+    legacy 4-part cache lookup exists. P4: subfolder (default '') scopes the
+    identity; whole-repo and subfolder wikis coexist as distinct entries.
     """
     branch_norm = (branch or "").strip()
     if not branch_norm:
@@ -2462,13 +2555,18 @@ async def get_cached_wiki(
                 "Use /api/branch/canonical to resolve the canonical branch first."
             ),
         )
+    from api.job_model import normalize_subfolder
+    try:
+        _sub = normalize_subfolder(subfolder)  # raises on unsafe; aliases→""
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     # Language validation
     supported_langs = configs["lang_config"]["supported_languages"]
     if not supported_langs.__contains__(language):
         language = configs["lang_config"]["default"]
 
-    logger.info(f"Attempting to retrieve wiki cache for {owner}/{repo} ({repo_type}), branch={branch_norm}, lang: {language}")
-    cached_data = await read_wiki_cache(owner, repo, repo_type, language, branch_norm)
+    logger.info(f"Attempting to retrieve wiki cache for {owner}/{repo} ({repo_type}), branch={branch_norm}, subfolder={_sub!r}, lang: {language}")
+    cached_data = await read_wiki_cache(owner, repo, repo_type, language, branch_norm, _sub)
     if cached_data:
         return cached_data
     else:
@@ -2490,6 +2588,14 @@ async def store_wiki_cache(request_data: WikiCacheRequest):
             status_code=400,
             detail="branch is required (branch-as-identity); no branchless wiki cache writes",
         )
+
+    # Validate the subfolder scope → 400 on an unsafe value (so save_wiki_cache's
+    # broad except doesn't turn it into a 500).
+    from api.job_model import normalize_subfolder
+    try:
+        normalize_subfolder(request_data.subfolder)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     # Language validation
     supported_langs = configs["lang_config"]["supported_languages"]
@@ -2513,6 +2619,10 @@ class WikiFiltersRequest(BaseModel):
     repo_url: Optional[str] = None
     local_path: Optional[str] = None
     branch: Optional[str] = None
+    # Subfolder scope (docs/SUBFOLDER_WIKI_DESIGN.md). Empty/None ⇒ whole-repo
+    # filters dir (byte-identical to today); a non-empty value scopes filters
+    # to the subfolder wiki so whole-repo and subfolder filters don't share.
+    subfolder: Optional[str] = None
     token: Optional[str] = None
     excluded_dirs: Optional[str] = None
     excluded_files: Optional[str] = None
@@ -2531,6 +2641,13 @@ async def save_wiki_filters(request: WikiFiltersRequest, http_request: Request =
     # Phase 3: resolve the canonical branch so filters land in the 5-part
     # branch-keyed dir (the same dir generation later reads them from).
     from api.branch_resolve import resolve_canonical_branch, BranchResolutionError
+    from api.job_model import normalize_subfolder
+    # P4: subfolder (default '') scopes filters to the subfolder wiki so
+    # whole-repo and subfolder filters of the same repo+branch don't share.
+    try:
+        _sub = normalize_subfolder(request.subfolder)  # raises on unsafe ..,/abs
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     try:
         canonical_branch = resolve_canonical_branch(
             requested_branch=request.branch,
@@ -2552,16 +2669,18 @@ async def save_wiki_filters(request: WikiFiltersRequest, http_request: Request =
                 "included_files": request.included_files or "",
             },
             canonical_branch,
+            _sub,
         )
         try:
             _filt_key = make_repo_key(request.repo_type, request.owner,
                                       request.repo, request.language,
-                                      canonical_branch)
+                                      canonical_branch, _sub)
         except Exception:
             _filt_key = None
         await audit.record(store=_get_store(), action=audit.A.FILTERS_SAVE,
                            request=http_request, repo_key=_filt_key,
-                           detail={"branch": canonical_branch})
+                           detail={"branch": canonical_branch,
+                                   **({"subfolder": _sub} if _sub else {})})
         return {"ok": True}
     except Exception as e:
         logger.error(f"save_wiki_filters failed: {e}")
@@ -2582,11 +2701,22 @@ async def delete_wiki_cache(
             "Omitting this is a 400; no legacy 4-part bare-key delete remains."
         ),
     ),
+    subfolder: str = Query(
+        "",
+        description=(
+            "Subfolder scope (docs/SUBFOLDER_WIKI_DESIGN.md). Empty ⇒ whole "
+            "repo (byte-identical to today). A non-empty value deletes ONLY "
+            "the subfolder-scoped wiki + ITS schedule; sibling scopes and the "
+            "whole-repo wiki are untouched. Unsafe paths (.. / absolute) → 400."
+        ),
+    ),
     authorization_code: Optional[str] = Query(None, description="Authorization code"),
     request: Request = None,
 ):
     """Deletes the wiki cache + STALE_UPDATE schedule for a SPECIFIC
-    (repo, branch) pair. Phase 4 E: branch is required.
+    (repo, branch, subfolder) identity. Phase 4 E: branch is required.
+    P4: subfolder (default '') scopes the delete — deleting a scoped wiki
+    leaves the whole-repo wiki and sibling scopes intact.
     """
     branch_norm = (branch or "").strip()
     if not branch_norm:
@@ -2597,6 +2727,11 @@ async def delete_wiki_cache(
                 "Use /api/branch/canonical to resolve the canonical branch first."
             ),
         )
+    from api.job_model import normalize_subfolder
+    try:
+        _sub = normalize_subfolder(subfolder)  # raises on unsafe ..,/abs; aliases→""
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     # Language validation
     supported_langs = configs["lang_config"]["supported_languages"]
     if not supported_langs.__contains__(language):
@@ -2609,17 +2744,19 @@ async def delete_wiki_cache(
 
     logger.info(
         f"Attempting to delete wiki cache for {owner}/{repo} ({repo_type}), "
-        f"branch={branch_norm}, lang: {language}"
+        f"branch={branch_norm}, subfolder={_sub!r}, lang: {language}"
     )
 
-    # Delete file-based storage (branch-aware). Migration-only project:
+    # Delete file-based storage (branch+scope-aware). Migration-only project:
     # the legacy single-JSON cache fallback was stripped in Phase 4.
-    deleted = wiki_storage.delete_wiki(owner, repo, repo_type, language, branch_norm)
+    deleted = wiki_storage.delete_wiki(owner, repo, repo_type, language, branch_norm, _sub)
 
     # Delete any associated STALE_UPDATE schedule so the auto-update
-    # job does not fire for a wiki that no longer exists.
+    # job does not fire for a wiki that no longer exists. Subfolder is
+    # folded into the key so deleting a scoped wiki removes ITS schedule,
+    # not the whole-repo one.
     from api.job_model import make_repo_key, JobType
-    repo_key = make_repo_key(repo_type, owner, repo, language, branch_norm)
+    repo_key = make_repo_key(repo_type, owner, repo, language, branch_norm, _sub)
     store = _get_store()
     try:
         schedules = await store.list_schedules()
@@ -2632,7 +2769,9 @@ async def delete_wiki_cache(
 
     if deleted:
         await audit.record(store, action=audit.A.WIKI_CACHE_DELETE, request=request,
-                           repo_key=repo_key, detail={"branch": branch_norm})
+                           repo_key=repo_key,
+                           detail={"branch": branch_norm,
+                                   **({"subfolder": _sub} if _sub else {})})
         return {"message": f"Wiki cache for {owner}/{repo} ({language}) deleted successfully"}
     else:
         raise HTTPException(status_code=404, detail="Wiki cache not found")
@@ -2874,10 +3013,13 @@ async def get_processed_projects():
                         "in generation.yaml (re-onboard to restore it)"
                     )
                     continue
-                storage_dir = wiki_storage.get_storage_dir(
-                    wiki["owner"], wiki["repo"], wiki["repo_type"],
-                    wiki["language"], wiki_branch,
-                )
+                # P4 bug fix: resolve the dir straight from the wiki's OWN
+                # 5-part key (which has the subfolder hashed into it), not by
+                # rebuilding from parts (owner/repo/branch) — the latter drops
+                # the subfolder and mis-attributes a scoped wiki to the
+                # whole-repo dir. get_storage_dir_by_key is correct for every
+                # scope (whole-repo and subfolder).
+                storage_dir = wiki_storage.get_storage_dir_by_key(wiki["key"])
                 gen_path = os.path.join(storage_dir, "generation.yaml")
                 gen: dict = {}
                 if os.path.isfile(gen_path):
@@ -2929,6 +3071,9 @@ async def get_processed_projects():
                         # so the UI can round-trip identity (link, delete,
                         # filter). list_all_wikis already includes it.
                         branch=wiki_branch,
+                        # P4: subfolder scope from generation.yaml init block;
+                        # whole-repo wikis carry "" / absent → None.
+                        subfolder=init.get("subfolder") or None,
                         title=repo_name,
                         description=gen.get("description") or wiki["repo"],
                         git=gen.get("git"),
