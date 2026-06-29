@@ -196,9 +196,20 @@ async def _generate_module(
     # NOT re-resolve a branch (it's a local path), so this is the single
     # source of truth for the module's branch identity.
     parent_branch = getattr(parent_job, "branch", None) or getattr(request, "branch", None)
+    # The parent's subfolder scope is folded into the module's synthetic repo
+    # name so same-named modules of DIFFERENT scopes (same repo+branch) — e.g.
+    # root-acme's `common` AND acme/fortincm's `common` — get DISTINCT override
+    # keys + nested dirs (no cross-write). Whole-repo parent ("") ⇒ byte-
+    # identical to today. The module sub-job itself keeps subfolder="" and
+    # inherits the parent's scoped dir via the override below; the scope is
+    # carried purely through this synthetic repo-name string.
+    parent_subfolder = getattr(parent_job, "subfolder", "") or getattr(request, "subfolder", "")
+    module_repo = wiki_storage.module_repo_name(
+        request.repo, module_name, parent_branch, parent_subfolder,
+    )
     flat_key = wiki_storage.make_module_key(
         request.repo_type, request.owner, request.repo, module_name,
-        request.language, parent_branch,
+        request.language, parent_branch, parent_subfolder,
     )
     nested = wiki_root / "modules" / module_name
     nested.mkdir(parents=True, exist_ok=True)
@@ -210,7 +221,10 @@ async def _generate_module(
     legacy_id = f"module-{module_name}-{_uuid.uuid4()}"
     params = {
         "owner": request.owner,
-        "repo": f"{request.repo}_{module_name}",
+        # SAME synthetic repo name as the override key above, so the sub-job's
+        # branch-threaded storage calls compute the matching key → hit the
+        # override → write into `nested` (under the parent's scoped dir).
+        "repo": module_repo,
         "repo_type": "local",
         "local_path": module_path,
         "provider": request.provider,
@@ -388,9 +402,15 @@ async def run_multi_module_wiki(
     job.pages_total = total_pages
     job.pages_completed = 0
 
+    # The PARENT wiki storage dir is computed WITH the subfolder scope so a
+    # subfolder wiki's modules nest under its distinct identity dir (and
+    # whole-repo vs subfolder coexist). Modules themselves keep subfolder=""
+    # (they inherit this parent dir via set_storage_dir_override). When
+    # subfolder=="" this is byte-identical to the whole-repo dir.
     wiki_root = Path(wiki_storage.get_storage_dir(
         request.owner, request.repo, request.repo_type, request.language,
         request.branch,  # Phase 3: branch-aware storage dir
+        getattr(request, "subfolder", ""),  # subfolder scope (part of identity)
     ))
 
     # Seed generation.yaml with discovery plan defaults if not already present.

@@ -48,7 +48,7 @@ INSIDE_MULTI_MODULE: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 from api import wiki_storage
 from api import wiki_prompts
-from api.job_model import RateLimitError, RetryableError
+from api.job_model import RateLimitError, RetryableError, normalize_subfolder
 from api.wiki_analysis import (
     analyze_codebase,
     fetch_local_repo_structure,
@@ -95,6 +95,10 @@ class WikiGenerateRequest(BaseModel):
     local_path: Optional[str] = None
     token: Optional[str] = None
     branch: Optional[str] = None  # clone this branch; None = remote default
+    # Subfolder scope (docs/SUBFOLDER_WIKI_DESIGN.md). "" = whole repo (default,
+    # byte-identical to today). A non-empty value roots the wiki at <clone>/<sub>
+    # and folds into the identity (scope_id) → a distinct, coexisting wiki.
+    subfolder: str = ""
     provider: str = "claude-code-subscription"
     model: Optional[str] = None
     language: str = "en"
@@ -126,6 +130,7 @@ class WikiJob(BaseModel):
     model: Optional[str] = None
     language: str = "en"
     branch: Optional[str] = None  # canonical resolved branch (Phase 3 identity)
+    subfolder: str = ""  # subfolder scope (part of identity); "" = whole repo
     tier: str = "large"
     created_at: float = 0.0
     updated_at: float = 0.0
@@ -184,6 +189,7 @@ def _save_manifest(job: WikiJob, request: Optional[WikiGenerateRequest] = None):
             guidance_used=job.guidance_used,
             file_filters=file_filters,
             branch=getattr(job, "branch", None),
+            subfolder=getattr(job, "subfolder", ""),
         )
     except Exception as e:
         logger.error(f"Failed to save manifest: {e}")
@@ -192,7 +198,7 @@ def _save_manifest(job: WikiJob, request: Optional[WikiGenerateRequest] = None):
     try:
         storage_dir = wiki_storage.get_storage_dir(
             job.owner, job.repo, job.repo_type, job.language,
-            getattr(job, "branch", None),
+            getattr(job, "branch", None), getattr(job, "subfolder", ""),
         )
         wiki_storage.update_generation_yaml_safe(
             storage_dir,
@@ -282,6 +288,7 @@ def _save_page_md(job: WikiJob, page_id: str, content: str):
             job.owner, job.repo, job.repo_type, job.language,
             page_id=page_id, content=content,
             branch=getattr(job, "branch", None),
+            subfolder=getattr(job, "subfolder", ""),
         )
     except Exception as e:
         logger.error(f"Failed to save page {page_id}: {e}")
@@ -327,18 +334,10 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
         # Freeze the guidance that was actually used, so the manifest keeps it
         # even if the user later edits .prelude/guidance.md.
         job.guidance_used = guidance_text or None
-        # Persist the frozen snapshot at the REPO/run level (generation.yaml),
-        # not only in module manifests. read_full_wiki uses this as the baseline
-        # so "In effect" no longer hinges on a module manifest carrying it
-        # (Codex fragility note). Branch-aware; best-effort.
-        try:
-            _sd = wiki_storage.get_storage_dir(
-                request.owner, request.repo, request.repo_type,
-                request.language, request.branch)
-            wiki_storage.update_generation_yaml_safe(
-                _sd, {"guidance_used": job.guidance_used})
-        except Exception as _e:
-            logger.debug(f"[{job_id}] could not persist guidance_used to generation.yaml: {_e}")
+        # NOTE: guidance_used is persisted to the wiki's generation.yaml LATER,
+        # AFTER the subfolder scope is validated — writing it here (before the
+        # clone + scope existence/symlink check) would create an orphan
+        # generation.yaml for an invalid scope (Codex). See the scoping block.
 
         # Capture git metadata for display on the generated context.
         # Soft mode: a dirty working tree does not block; it just gets flagged.
@@ -387,11 +386,91 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             save_repo_dir = str(cloned)
             repo_path = save_repo_dir
             logger.info(f"[{job_id}] Using cloned repo at {repo_path}")
-            # Capture git info from the clone now that the path is known.
+            # Capture git info from the clone now that the path is known. Git
+            # always runs at the CLONE ROOT (repo_path), never scope_root.
             if not job.git_info:
                 job.git_info = capture_git_info(repo_path)
+
+        # ---- Subfolder scoping (docs/SUBFOLDER_WIKI_DESIGN.md §8) ----
+        # repo_path is now the CLONE ROOT (= git root). The generation/analysis
+        # root is scope_root = clone_root + normalized subfolder. When the
+        # subfolder is "" (the default), scope_root == clone_root → byte-
+        # identical to today (no behavioral change). A non-empty subfolder
+        # roots discovery/analysis/structure at <clone>/<subfolder> so the
+        # subfolder's own full multi-module structure is discovered, while git
+        # (capture_git_info above, and STALE_UPDATE later) stays at clone_root.
+        clone_root = repo_path
+        _norm_sub = normalize_subfolder(request.subfolder)
+        scope_root = os.path.join(clone_root, _norm_sub) if _norm_sub else clone_root
+        if _norm_sub:
+            if not os.path.isdir(scope_root):
+                raise ValueError(
+                    f"subfolder {request.subfolder!r} does not exist in the repo "
+                    f"(resolved to {scope_root!r})"
+                )
+            # Symlink containment: normalize_subfolder already rejects
+            # '..'/absolute/drive paths, but an IN-REPO symlink can still point
+            # outside the clone. Resolve realpaths and require scope_root to be
+            # inside (or equal to) clone_root, else reject. Use commonpath so a
+            # clone_root of '/' doesn't false-reject every child (Codex).
+            _real_clone = os.path.realpath(clone_root)
+            _real_scope = os.path.realpath(scope_root)
+            try:
+                _contained = os.path.commonpath([_real_scope, _real_clone]) == _real_clone
+            except ValueError:
+                _contained = False  # different drives / mixed abs+rel
+            if not _contained:
+                raise ValueError(
+                    f"subfolder {request.subfolder!r} escapes the repo via a "
+                    f"symlink (resolves to {_real_scope!r} outside {_real_clone!r})"
+                )
+            logger.info(f"[{job_id}] Subfolder scope: {_norm_sub!r} → scope_root={scope_root}")
+        # save_repo_dir is the analysis root (large tier uses it for Grep/Read
+        # tool access); it must follow scope_root so analysis is scoped too.
+        save_repo_dir = scope_root
+
+        # Now that scope_root is validated, persist the frozen guidance_used at
+        # the REPO/run level (generation.yaml). Done here (post-validation) so an
+        # invalid scope never leaves an orphan generation.yaml (Codex).
+        try:
+            _sd = wiki_storage.get_storage_dir(
+                request.owner, request.repo, request.repo_type,
+                request.language, request.branch, request.subfolder)
+            wiki_storage.update_generation_yaml_safe(
+                _sd, {"guidance_used": job.guidance_used})
+        except Exception as _e:
+            logger.debug(f"[{job_id}] could not persist guidance_used to generation.yaml: {_e}")
+
+        # Persist the two roots + the normalized subfolder into generation.yaml
+        # init so STALE_UPDATE (git at clone_root) and the agentic LLM
+        # (cwd=scope_root) both resolve, and subfolder_for_key can recover the
+        # scope. CRITICAL no-op contract: for a WHOLE-REPO wiki (subfolder=="")
+        # we write NOTHING new here — the existing _default_generation_plan path
+        # (run by the orchestrator) is the sole init writer, so generation.yaml
+        # stays byte-identical to today and carries no new empty `subfolder`/
+        # `clone_root`/`scope_root` keys. Only a SCOPED wiki gets these fields.
+        if _norm_sub:
+            try:
+                _scope_sd = wiki_storage.get_storage_dir(
+                    request.owner, request.repo, request.repo_type,
+                    request.language, request.branch, request.subfolder)
+                wiki_storage.update_generation_yaml_safe(
+                    _scope_sd,
+                    updates={"init": {
+                        "owner": request.owner, "repo": request.repo,
+                        "repo_type": request.repo_type, "language": request.language,
+                        "branch": request.branch,
+                        "subfolder": _norm_sub,
+                        "clone_root": clone_root,
+                        "scope_root": scope_root,
+                        "repo_path": scope_root,
+                    }},
+                )
+            except Exception as _e:
+                logger.debug(f"[{job_id}] could not persist scope init to generation.yaml: {_e}")
+
         file_tree, readme = fetch_local_repo_structure(
-            repo_path, excluded_dirs=ph1_excluded_dirs, file_filter=ph1_file_filter)
+            scope_root, excluded_dirs=ph1_excluded_dirs, file_filter=ph1_file_filter)
 
         # All repos route through the multi-module orchestrator. Inner calls
         # (INSIDE_MULTI_MODULE=True, i.e. the orchestrator calling back for a
@@ -411,8 +490,12 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                 [unquote(d) for d in request.included_dirs.split('\n') if d.strip()]
                 if request.included_dirs else None
             )
+            # Discovery + module paths root at scope_root (= clone_root when
+            # subfolder==""). A subfolder that is itself multi-module thus
+            # yields its CHILD modules (full multi-module), exactly like
+            # onboarding that folder standalone.
             _modules = _discover_modules(
-                Path(repo_path),
+                Path(scope_root),
                 top_level_excludes=(
                     [unquote(d) for d in request.excluded_dirs.split('\n') if d.strip()]
                     if request.excluded_dirs else None
@@ -420,7 +503,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                 include=include_list,
             )
             _modules = _ensure_modules(
-                Path(repo_path), _modules, request.repo, include=include_list
+                Path(scope_root), _modules, request.repo, include=include_list
             )
             logger.info(
                 f"[{job_id}] Routing to orchestrator: "
@@ -429,7 +512,11 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             job.status = JobStatus.GENERATING_PAGES
             job.current_step = "Multi-module generation"
             from api.wiki_orchestrator import run_multi_module_wiki
-            await run_multi_module_wiki(job_id, job, request, repo_path, _modules,
+            # Pass scope_root as the orchestrator's repo_path: module sub-paths
+            # (Path(repo_path)/module["path"]) and the generation-root metadata
+            # are scope-relative. Git metadata (git_info) was captured at the
+            # clone root and is passed separately.
+            await run_multi_module_wiki(job_id, job, request, scope_root, _modules,
                                         git_info=job.git_info)
             # Persist file_filters into the parent manifest so Regenerate
             # Context modal can restore them on next page load.
@@ -442,6 +529,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                     "included_files": request.included_files,
                 },
                 branch=getattr(job, "branch", None),
+                subfolder=getattr(job, "subfolder", ""),
             )
             job.status = JobStatus.COMPLETED
             job.progress_pct = 1.0
@@ -518,7 +606,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
             # which scans pages on disk and returns the wrong page count on resume.
             _manifest_path = wiki_storage.get_manifest_path(
                 job.owner, job.repo, job.repo_type, job.language,
-                getattr(job, "branch", None),
+                getattr(job, "branch", None), getattr(job, "subfolder", ""),
             )
             manifest: Optional[Dict[str, Any]] = None
             if os.path.isfile(_manifest_path):
@@ -538,7 +626,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                         pid = page["id"]
                         content = wiki_storage.read_page(
                             job.owner, job.repo, job.repo_type, job.language, pid,
-                            getattr(job, "branch", None),
+                            getattr(job, "branch", None), getattr(job, "subfolder", ""),
                         )
                         if content and len(content) >= _MIN_PAGE_CHARS_BY_TIER.get(job.tier, MIN_PAGE_CHARS):
                             page["content"] = content
@@ -581,7 +669,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                             if p["id"] not in required_synthesis
                             and not wiki_storage.has_revised_marker(
                                 job.owner, job.repo, job.repo_type, job.language, p["id"],
-                                getattr(job, "branch", None),
+                                getattr(job, "branch", None), getattr(job, "subfolder", ""),
                             )
                         ]
                         if not missing_synth and not unmarked:
@@ -692,7 +780,8 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                 try:
                     debug_dir = os.path.join(
                         get_storage_dir(job.owner, job.repo, job.repo_type, job.language,
-                                        getattr(job, "branch", None)), "debug"
+                                        getattr(job, "branch", None),
+                                        getattr(job, "subfolder", "")), "debug"
                     )
                     os.makedirs(debug_dir, exist_ok=True)
                     with open(os.path.join(debug_dir, "structure_response.xml"), "w", encoding="utf-8") as _f:
@@ -903,6 +992,7 @@ async def start_generation(request: WikiGenerateRequest) -> str:
         model=request.model,
         language=request.language,
         branch=request.branch,  # Phase 3: branch is part of wiki identity
+        subfolder=request.subfolder,  # subfolder scope (part of identity)
         tier=request.tier,
         created_at=time.time(),
         updated_at=time.time(),

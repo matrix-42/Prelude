@@ -182,6 +182,10 @@ async def _generate_single_repo(
         model=request.model,
         language=request.language,
         branch=request.branch,  # Phase 3: branch is part of wiki identity
+        # Subfolder scope (docs/SUBFOLDER_WIKI_DESIGN.md). "" = whole repo
+        # (byte-identical to today). Threaded into every storage call so a
+        # scoped wiki's pages land under its distinct identity dir.
+        subfolder=request.subfolder,
         tier=request.tier,
         created_at=time.time(),
         updated_at=time.time(),

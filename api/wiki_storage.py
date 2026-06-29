@@ -71,9 +71,40 @@ def make_wiki_key(
     return _make(repo_type, owner, repo, language, branch, subfolder)
 
 
+def module_scope_tag(branch: Optional[str], parent_subfolder: str = "") -> str:
+    """Short tag folded into a module sub-wiki's synthetic repo name to keep
+    same-named modules of DIFFERENT scopes (same repo+branch) from colliding.
+
+    **No-op when the parent is whole-repo** (`parent_subfolder == ""`): returns
+    "" so the module repo name is byte-identical to today. When the parent is a
+    subfolder wiki, returns the parent's FULL `scope_id` + "_" (e.g.
+    `b-<16hex>_`), so e.g. root-acme's `common` module and acme/fortincm's
+    `common` module get DISTINCT override keys + nested dirs (no cross-write).
+
+    We embed the full 64-bit scope_id (not a truncated 8-hex tag) with its
+    `b-` prefix: collision-resistant, and the `b-<16hex>` middle component is
+    not a plausible real module/dir name, so concatenation is unambiguous in
+    practice (a whole-repo module would have to be literally named
+    `b-<16hex>_<name>` to collide)."""
+    from api.job_model import normalize_subfolder, scope_id
+    if not normalize_subfolder(parent_subfolder):
+        return ""
+    # scope_id requires a non-empty branch; module sub-wikis always carry the
+    # parent's resolved branch.
+    return scope_id(branch, parent_subfolder) + "_"
+
+
+def module_repo_name(parent_repo: str, module_name: str,
+                     branch: Optional[str] = None, parent_subfolder: str = "") -> str:
+    """Synthetic local-repo name for a module sub-wiki. Whole-repo parent
+    (parent_subfolder=="") → `f"{parent_repo}_{module_name}"` (byte-identical to
+    today); scoped parent → `f"{parent_repo}_{scope_tag}{module_name}"`."""
+    return f"{parent_repo}_{module_scope_tag(branch, parent_subfolder)}{module_name}"
+
+
 def make_module_key(parent_repo_type: str, owner: str, parent_repo: str,
                     module_name: str, language: str,
-                    branch: Optional[str] = None) -> str:
+                    branch: Optional[str] = None, parent_subfolder: str = "") -> str:
     """Key for a module sub-wiki. Modules are always generated as local repos.
 
     Branch-aware: carries the PARENT wiki's resolved branch so the module
@@ -81,8 +112,16 @@ def make_module_key(parent_repo_type: str, owner: str, parent_repo: str,
     identical 5-part key and hit the storage-dir override that redirects
     output into the parent's modules/<name>/ dir. Without the branch the
     key would be a legacy 4-part (branchless) key and the override would
-    not match → module output would leak into a top-level 4-part dir."""
-    return make_wiki_key("local", owner, f"{parent_repo}_{module_name}", language, branch)
+    not match → module output would leak into a top-level 4-part dir.
+
+    `parent_subfolder` (default '') folds the parent's scope into the synthetic
+    repo name so two same-named modules of different scopes (same repo+branch)
+    get DISTINCT keys. Whole-repo parent ⇒ byte-identical to today."""
+    return make_wiki_key(
+        "local", owner,
+        module_repo_name(parent_repo, module_name, branch, parent_subfolder),
+        language, branch,
+    )
 
 
 def get_storage_dir(
@@ -240,24 +279,24 @@ def subfolder_for_key(key: str) -> str:
 
 def get_manifest_path(
     owner: str, repo: str, repo_type: str, language: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> str:
-    return os.path.join(get_storage_dir(owner, repo, repo_type, language, branch), "manifest.json")
+    return os.path.join(get_storage_dir(owner, repo, repo_type, language, branch, subfolder), "manifest.json")
 
 
 def get_pages_dir(
     owner: str, repo: str, repo_type: str, language: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> str:
-    return os.path.join(get_storage_dir(owner, repo, repo_type, language, branch), "pages")
+    return os.path.join(get_storage_dir(owner, repo, repo_type, language, branch, subfolder), "pages")
 
 
 def get_page_path(
     owner: str, repo: str, repo_type: str, language: str, page_id: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> str:
     safe_id = _safe_filename(page_id)
-    return os.path.join(get_pages_dir(owner, repo, repo_type, language, branch), f"{safe_id}.md")
+    return os.path.join(get_pages_dir(owner, repo, repo_type, language, branch, subfolder), f"{safe_id}.md")
 
 
 def _safe_filename(name: str) -> str:
@@ -279,10 +318,10 @@ def _extract_h1(file_path: str) -> Optional[str]:
 
 def ensure_storage_dir(
     owner: str, repo: str, repo_type: str, language: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> None:
     """Create the storage directory and pages/ subdirectory if missing."""
-    pages_dir = get_pages_dir(owner, repo, repo_type, language, branch)
+    pages_dir = get_pages_dir(owner, repo, repo_type, language, branch, subfolder)
     os.makedirs(pages_dir, exist_ok=True)
 
 
@@ -389,27 +428,27 @@ def save_wiki_state(storage_dir: str, state: dict) -> None:
 
 
 def get_rounds_dir(owner: str, repo: str, repo_type: str, language: str, page_id: str,
-                   branch: Optional[str] = None) -> str:
+                   branch: Optional[str] = None, subfolder: str = "") -> str:
     safe_id = _safe_filename(page_id)
-    return os.path.join(get_storage_dir(owner, repo, repo_type, language, branch), "rounds", safe_id)
+    return os.path.join(get_storage_dir(owner, repo, repo_type, language, branch, subfolder), "rounds", safe_id)
 
 
 def round_cache_path(
     owner: str, repo: str, repo_type: str, language: str,
     page_id: str, round_name: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> str:
     """round_name is a short slug e.g. 'round1_api', 'facts', 'revised.marker'."""
-    return os.path.join(get_rounds_dir(owner, repo, repo_type, language, page_id, branch), round_name)
+    return os.path.join(get_rounds_dir(owner, repo, repo_type, language, page_id, branch, subfolder), round_name)
 
 
 def read_round_cache(
     owner: str, repo: str, repo_type: str, language: str,
     page_id: str, round_name: str, min_chars: int = 0,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> Optional[str]:
     """Read cached round output. Returns None if missing or below min_chars."""
-    path = round_cache_path(owner, repo, repo_type, language, page_id, round_name, branch)
+    path = round_cache_path(owner, repo, repo_type, language, page_id, round_name, branch, subfolder)
     if not os.path.exists(path):
         return None
     try:
@@ -426,10 +465,10 @@ def read_round_cache(
 def save_round_cache(
     owner: str, repo: str, repo_type: str, language: str,
     page_id: str, round_name: str, content: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> None:
     """Write a cache entry. Caller is responsible for size-gating before save."""
-    rounds_dir = get_rounds_dir(owner, repo, repo_type, language, page_id, branch)
+    rounds_dir = get_rounds_dir(owner, repo, repo_type, language, page_id, branch, subfolder)
     os.makedirs(rounds_dir, exist_ok=True)
     path = os.path.join(rounds_dir, round_name)
     with open(path, 'w', encoding='utf-8') as f:
@@ -439,17 +478,17 @@ def save_round_cache(
 
 def has_revised_marker(
     owner: str, repo: str, repo_type: str, language: str, page_id: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> bool:
     return os.path.exists(
-        round_cache_path(owner, repo, repo_type, language, page_id, "revised.marker", branch)
+        round_cache_path(owner, repo, repo_type, language, page_id, "revised.marker", branch, subfolder)
     )
 
 
 def touch_revised_marker(
     owner: str, repo: str, repo_type: str, language: str, page_id: str,
     reason: str = "revised",
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> None:
     """Mark a page as Phase-6-complete.
 
@@ -461,7 +500,7 @@ def touch_revised_marker(
     future TS-callgraph improvement can grep for "skipped:no-neighbors" to
     reprocess exactly those pages without a force-rebuild.
     """
-    rounds_dir = get_rounds_dir(owner, repo, repo_type, language, page_id, branch)
+    rounds_dir = get_rounds_dir(owner, repo, repo_type, language, page_id, branch, subfolder)
     os.makedirs(rounds_dir, exist_ok=True)
     path = os.path.join(rounds_dir, "revised.marker")
     with open(path, 'w', encoding='utf-8') as f:
@@ -478,14 +517,16 @@ def save_manifest(
     guidance_used: Optional[str] = None,
     file_filters: Optional[Dict[str, Any]] = None,
     branch: Optional[str] = None,
+    subfolder: str = "",
 ) -> None:
     """Write the manifest.json with structure metadata only (no page content).
 
     Branch-aware: the manifest is co-located in the same 5-part storage dir as
     the pages (or, for module sub-jobs, the parent's modules/ dir via the
-    storage override) — never a branchless 4-part dir."""
-    ensure_storage_dir(owner, repo, repo_type, language, branch)
-    manifest_path = get_manifest_path(owner, repo, repo_type, language, branch)
+    storage override) — never a branchless 4-part dir. `subfolder` (default '')
+    scopes the identity dir (whole-repo vs subfolder coexist)."""
+    ensure_storage_dir(owner, repo, repo_type, language, branch, subfolder)
+    manifest_path = get_manifest_path(owner, repo, repo_type, language, branch, subfolder)
 
     # Strip page content from the structure (it lives in .md files)
     structure_copy = json.loads(json.dumps(wiki_structure))
@@ -513,14 +554,14 @@ def save_manifest(
 def patch_manifest_file_filters(
     owner: str, repo: str, repo_type: str, language: str,
     file_filters: Dict[str, Any],
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> None:
     """Merge file_filters into an existing manifest.json without overwriting other fields.
 
     Used for multi-module wikis where the parent manifest is written by the
     orchestrator (via generation.yaml) but does not carry file_filters.
     """
-    manifest_path = get_manifest_path(owner, repo, repo_type, language, branch)
+    manifest_path = get_manifest_path(owner, repo, repo_type, language, branch, subfolder)
     manifest: Dict[str, Any] = {}
     if os.path.isfile(manifest_path):
         try:
@@ -529,7 +570,7 @@ def patch_manifest_file_filters(
         except Exception:
             pass
     manifest["file_filters"] = file_filters
-    ensure_storage_dir(owner, repo, repo_type, language, branch)
+    ensure_storage_dir(owner, repo, repo_type, language, branch, subfolder)
     with open(manifest_path, "w", encoding="utf-8") as _f:
         json.dump(manifest, _f, indent=2)
     logger.debug(f"Patched file_filters into manifest: {manifest_path}")
@@ -538,7 +579,7 @@ def patch_manifest_file_filters(
 def save_file_filters(
     owner: str, repo: str, repo_type: str, language: str,
     file_filters: Dict[str, Any],
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> None:
     """Persist file_filters to generation.yaml immediately (pre-completion).
 
@@ -548,31 +589,33 @@ def save_file_filters(
     metadata and is only updated at job completion.
 
     Phase 3: branch-aware — filters land in the (repo, branch) wiki dir
-    so two branches of the same repo don't share file_filters.
+    so two branches of the same repo don't share file_filters. `subfolder`
+    (default '') scopes further so whole-repo and subfolder wikis don't share.
 
     Creates the wiki directory and a minimal generation.yaml if neither exists.
     """
-    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch, subfolder)
     update_generation_yaml_safe(storage_dir, {"file_filters": file_filters})
     logger.debug(f"Saved file_filters to {os.path.join(storage_dir, 'generation.yaml')}")
 
 
 def load_file_filters(
     owner: str, repo: str, repo_type: str, language: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Read file_filters from generation.yaml.
 
     Phase 4 fix: branch-aware. Without `branch`, this would read from
     the legacy 4-part storage dir and return None for branch-aware
     wikis, leaving the regen modal's file-filter inputs blank.
+    `subfolder` (default '') scopes the identity dir.
     """
     try:
         import yaml as _yaml
     except ImportError:
         return None
 
-    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch, subfolder)
     gen_path = os.path.join(storage_dir, "generation.yaml")
     if os.path.isfile(gen_path):
         try:
@@ -588,13 +631,14 @@ def load_file_filters(
 def save_page(
     owner: str, repo: str, repo_type: str, language: str,
     page_id: str, content: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> None:
     """Write a single page's markdown content to disk (branch-aware: lands in
     the 5-part storage dir, or — for module sub-jobs — the parent's modules/
-    dir via the 5-part storage override)."""
-    ensure_storage_dir(owner, repo, repo_type, language, branch)
-    page_path = get_page_path(owner, repo, repo_type, language, page_id, branch)
+    dir via the 5-part storage override). `subfolder` (default '') scopes the
+    identity dir."""
+    ensure_storage_dir(owner, repo, repo_type, language, branch, subfolder)
+    page_path = get_page_path(owner, repo, repo_type, language, page_id, branch, subfolder)
     with open(page_path, 'w', encoding='utf-8') as f:
         f.write(content)
     logger.debug(f"Saved page: {page_path}")
@@ -602,7 +646,7 @@ def save_page(
 
 def read_manifest(
     owner: str, repo: str, repo_type: str, language: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Return a manifest suitable for /api/wiki/lookup/list and wiki_status.
 
@@ -616,9 +660,10 @@ def read_manifest(
     Falls back to a file-scan when no manifest.json exists yet.
 
     Branch-aware: `branch` selects the 5-part storage dir (required —
-    a missing branch raises via make_repo_key).
+    a missing branch raises via make_repo_key). `subfolder` (default '')
+    scopes the identity dir.
     """
-    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch, subfolder)
     gen_path = os.path.join(storage_dir, "generation.yaml")
     try:
         import yaml as _yaml
@@ -748,12 +793,13 @@ def _resolve_multi_page_path(storage_dir: str, page_id: str) -> Optional[str]:
 
 def read_page(
     owner: str, repo: str, repo_type: str, language: str, page_id: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> Optional[str]:
     """Read a single page's markdown content. Returns None if not found.
 
-    Phase 3/4: branch-aware when `branch` is provided."""
-    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
+    Phase 3/4: branch-aware when `branch` is provided. `subfolder` (default '')
+    scopes the identity dir."""
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch, subfolder)
     path = _resolve_multi_page_path(storage_dir, page_id)
 
     if path is None or not os.path.exists(path):
@@ -767,9 +813,9 @@ def read_page(
 
 
 def list_completed_page_ids(owner: str, repo: str, repo_type: str, language: str,
-                            branch: Optional[str] = None) -> List[str]:
+                            branch: Optional[str] = None, subfolder: str = "") -> List[str]:
     """Return the list of page_ids that have a .md file on disk."""
-    pages_dir = get_pages_dir(owner, repo, repo_type, language, branch)
+    pages_dir = get_pages_dir(owner, repo, repo_type, language, branch, subfolder)
     if not os.path.isdir(pages_dir):
         return []
     return [os.path.splitext(f)[0] for f in os.listdir(pages_dir) if f.endswith('.md')]
@@ -781,7 +827,7 @@ def list_completed_page_ids(owner: str, repo: str, repo_type: str, language: str
 
 def read_page_sources(
     owner: str, repo: str, repo_type: str, language: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> Dict[str, List[str]]:
     """Map `page_id → [source_file, ...]` for every page recorded on disk.
 
@@ -789,9 +835,10 @@ def read_page_sources(
     and the optional repo-level manifest.json (namespaced as `__repo__<page_id>`).
     Source paths are returned verbatim from the manifest.
 
-    Phase 3/4: branch-aware when `branch` is provided.
+    Phase 3/4: branch-aware when `branch` is provided. `subfolder` (default '')
+    scopes the identity dir.
     """
-    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch, subfolder)
     out: Dict[str, List[str]] = {}
 
     def _consume(manifest: Dict[str, Any], prefix: str) -> None:
@@ -813,7 +860,7 @@ def read_page_sources(
             except Exception as e:
                 logger.warning(f"read_page_sources: failed to read {mod_manifest}: {e}")
 
-    repo_manifest_path = get_manifest_path(owner, repo, repo_type, language, branch)
+    repo_manifest_path = get_manifest_path(owner, repo, repo_type, language, branch, subfolder)
     if os.path.isfile(repo_manifest_path):
         try:
             with open(repo_manifest_path, "r", encoding="utf-8") as f:
@@ -827,7 +874,7 @@ def read_page_sources(
 def pages_affected_by(
     owner: str, repo: str, repo_type: str, language: str,
     changed_files: List[str] | set,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> set:
     """Page IDs whose source list intersects `changed_files`.
 
@@ -836,12 +883,12 @@ def pages_affected_by(
     `changed_files` returns an empty set without reading the manifest.
 
     Used by `STALE_UPDATE` to compute the regen target list from
-    `git log --name-only`.
+    `git log --name-only`. `subfolder` (default '') scopes the identity dir.
     """
     changed = set(changed_files or ())
     if not changed:
         return set()
-    sources = read_page_sources(owner, repo, repo_type, language, branch)
+    sources = read_page_sources(owner, repo, repo_type, language, branch, subfolder)
     return {
         page_id for page_id, files in sources.items()
         if changed.intersection(files)
@@ -850,7 +897,7 @@ def pages_affected_by(
 
 def read_full_wiki_multi(
     owner: str, repo: str, repo_type: str, language: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> Optional[Dict[str, Any]]:
     """
     Assemble a multi-module wiki into the WikiCacheData shape.
@@ -863,14 +910,15 @@ def read_full_wiki_multi(
     Repo-level pages use prefix "__repo__".
 
     Branch-aware: `branch` selects the 5-part storage dir (required —
-    a missing branch raises via make_repo_key).
+    a missing branch raises via make_repo_key). `subfolder` (default '')
+    scopes the identity dir.
     """
     try:
         import yaml
     except ImportError:
         return None
 
-    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch, subfolder)
     gen_path = os.path.join(storage_dir, "generation.yaml")
     if not os.path.isfile(gen_path):
         return None
@@ -1031,30 +1079,32 @@ def read_full_wiki_multi(
         "git": gen.get("git"),
         "guidance_used": guidance_used,
         "multi_module": True,
-        "file_filters": load_file_filters(owner, repo, repo_type, language, branch),
+        "file_filters": load_file_filters(owner, repo, repo_type, language, branch, subfolder),
     }
 
 
 def read_full_wiki(
     owner: str, repo: str, repo_type: str, language: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Assemble the full wiki into the WikiCacheData shape. Branch-aware
-    when `branch` is provided (Phase 3 / branch-as-identity)."""
-    return read_full_wiki_multi(owner, repo, repo_type, language, branch)
+    when `branch` is provided (Phase 3 / branch-as-identity). `subfolder`
+    (default '') scopes the identity dir."""
+    return read_full_wiki_multi(owner, repo, repo_type, language, branch, subfolder)
 
 
 def delete_wiki(
     owner: str, repo: str, repo_type: str, language: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> bool:
     """Delete the entire wiki storage directory.
 
     Phase 3/4: branch-aware — when `branch` is provided, only the
     5-part branch-keyed dir is deleted; other branches of the same
-    repo are untouched."""
+    repo are untouched. `subfolder` (default '') scopes the identity dir,
+    so deleting a scope leaves sibling scopes/whole-repo intact."""
     import shutil
-    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch, subfolder)
     if not os.path.exists(storage_dir):
         return False
     try:
@@ -1070,16 +1120,17 @@ ARCHIVE_KEEP = 10
 
 
 def archive_wiki(owner: str, repo: str, repo_type: str, language: str,
-                 branch: Optional[str] = None) -> Optional[str]:
+                 branch: Optional[str] = None, subfolder: str = "") -> Optional[str]:
     """Move the current wiki dir aside as an archive; return the archive path.
 
     The archive name is `<key>.archive-<YYYYMMDD-HHmmss>` next to the original.
     Also prunes older archives, keeping at most ARCHIVE_KEEP most recent.
 
     Returns the new archive path, or None if there was nothing to archive.
+    `subfolder` (default '') scopes the identity dir.
     """
     import shutil
-    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch, subfolder)
     if not os.path.isdir(storage_dir):
         return None
 
@@ -1118,21 +1169,22 @@ def archive_wiki(owner: str, repo: str, repo_type: str, language: str,
 def search_pages(
     owner: str, repo: str, repo_type: str, language: str,
     query: str, max_results: int = 20,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> List[Dict[str, Any]]:
     """Simple grep search across all page .md files. Returns matching pages with snippets.
 
-    Phase 3/4: branch-aware when `branch` is provided.
+    Phase 3/4: branch-aware when `branch` is provided. `subfolder` (default '')
+    scopes the identity dir.
     """
     # Branch-aware path resolution. The pages dir lives at storage/pages but
     # multi-module wikis store under storage/modules/<m>/pages; search needs
     # both. We point storage_dir at the branch-aware root and walk from there.
-    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch)
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch, subfolder)
     pages_dir = os.path.join(storage_dir, "pages")
     if not os.path.isdir(pages_dir):
         return []
 
-    manifest = read_manifest(owner, repo, repo_type, language, branch) or {}
+    manifest = read_manifest(owner, repo, repo_type, language, branch, subfolder) or {}
     structure_pages = {p["id"]: p for p in manifest.get("wiki_structure", {}).get("pages", [])}
 
     query_lower = query.lower()
