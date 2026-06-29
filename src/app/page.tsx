@@ -90,6 +90,12 @@ export default function Home() {
   const [guidance, setGuidance] = useState('');
   const [selectedPlatform, setSelectedPlatform] = useState<'github' | 'gitlab' | 'bitbucket'>('github');
   const [branch, setBranch] = useState('');
+  // Subfolder is ONBOARD-ONLY and part of wiki identity (subfolder-scoped
+  // wikis). Empty = whole repo (the 99% case → byte-identical to the old
+  // flow: no `subfolder` param ever appears in a URL or request body). A
+  // non-empty value scopes generation + view to that subfolder so the
+  // whole-repo wiki and a subfolder wiki of the same repo+branch coexist.
+  const [subfolder, setSubfolder] = useState('');
   const [accessToken, setAccessToken] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -107,6 +113,10 @@ export default function Home() {
     repo: string;
     repoType: string;
     branch: string;
+    // The EXACT subfolder identity this collision was probed at ('' =
+    // whole repo). Carried so the "open existing wiki" link targets the
+    // right scope, and so the notice can name which scope already exists.
+    subfolder: string;
     repoUrl: string | null;
     localPath: string | null;
   } | null>(null);
@@ -115,10 +125,21 @@ export default function Home() {
     // Debounce so we don't probe on every keystroke.
     if (existingProbeRef.current) clearTimeout(existingProbeRef.current);
     setExistingWiki(null);
+    // Cancellation guard: an in-flight probe for an OLD scope (or repo URL,
+    // branch, language…) can resolve AFTER a newer probe has started and
+    // clobber the newer result with stale data. The cleanup below flips
+    // `cancelled` so a superseded probe writes NOTHING.
+    let cancelled = false;
     const input = repositoryInput.trim();
     if (!input) return;
     const parsed = parseRepositoryInput(input);
     if (!parsed) return;
+    // The EXACT subfolder identity being probed. The collision probe must
+    // check (repo, default branch, THIS subfolder) — not the whole repo —
+    // so onboarding subfolder "fortincm" when only the whole-repo wiki
+    // exists shows NO collision (distinct identity → they coexist), while
+    // onboarding "fortincm" when a "fortincm" wiki already exists DOES.
+    const probeSubfolder = subfolder.trim() || '';
     existingProbeRef.current = setTimeout(async () => {
       try {
         // Step 1: resolve canonical branch + 5-part repo_key.
@@ -132,6 +153,9 @@ export default function Home() {
             repo: parsed.repo,
             language: selectedLanguage,
             branch: null,  // probe the DEFAULT only
+            // Subfolder folds into the identity hash (empty ⇒ byte-identical
+            // to the whole-repo probe). The backend defaults it to "".
+            ...(probeSubfolder ? { subfolder: probeSubfolder } : {}),
             repo_url: parsed.localPath ? null : input,
             local_path: parsed.localPath || null,
             token: accessToken || null,
@@ -140,19 +164,25 @@ export default function Home() {
         if (!probe.ok) return; // private repo / unreachable — no notice
         const { branch: defBranch } = await probe.json();
         if (!defBranch) return;
-        // Step 2: does a wiki exist for that (repo, default branch)?
+        // Step 2: does a wiki exist for that EXACT (repo, default branch,
+        // subfolder) identity? Scope the cache lookup by subfolder too so a
+        // distinct scope never reports a phantom collision.
         const sp = new URLSearchParams({
           owner: parsed.owner, repo: parsed.repo,
           repo_type: apiType, language: selectedLanguage,
           branch: defBranch,
         });
+        if (probeSubfolder) sp.set('subfolder', probeSubfolder);
         const cache = await fetch(`/api/wiki_cache?${sp.toString()}`);
         if (!cache.ok) return;
         const body = await cache.json();
         if (body && body.wiki_structure) {
+          // Superseded by a newer probe while we awaited → write nothing.
+          if (cancelled) return;
           setExistingWiki({
             owner: parsed.owner, repo: parsed.repo, repoType: apiType,
             branch: defBranch,
+            subfolder: probeSubfolder,
             repoUrl: parsed.localPath ? null : input,
             localPath: parsed.localPath || null,
           });
@@ -161,7 +191,7 @@ export default function Home() {
           // loadFiltersFromBackend path was dead because /api/wiki_cache now
           // requires a branch).
           const ff = body.file_filters;
-          if (ff) {
+          if (ff && !cancelled) {
             setExcludedDirs(ff.excluded_dirs ?? '');
             setExcludedFiles(ff.excluded_files ?? '');
             setIncludedDirs(ff.included_dirs ?? '');
@@ -171,10 +201,13 @@ export default function Home() {
       } catch { /* network — no notice */ }
     }, 400);
     return () => {
+      // Flip the guard FIRST so any in-flight async probe from this effect
+      // run aborts before its state writes, then clear the debounce timer.
+      cancelled = true;
       if (existingProbeRef.current) clearTimeout(existingProbeRef.current);
     };
-    // Inputs that change the (repo, default-branch) identity probe.
-  }, [repositoryInput, selectedPlatform, selectedLanguage, accessToken]);
+    // Inputs that change the (repo, default-branch, subfolder) identity probe.
+  }, [repositoryInput, selectedPlatform, selectedLanguage, accessToken, subfolder]);
 
   /** Build the URL to view the existing wiki (no modal, just open it). */
   const collisionForkHref = (): string => {
@@ -186,6 +219,13 @@ export default function Home() {
     });
     if (existingWiki.repoUrl) p.set('repo_url', encodeURIComponent(existingWiki.repoUrl));
     if (existingWiki.localPath) p.set('local_path', encodeURIComponent(existingWiki.localPath));
+    // Carry the subfolder scope so "open existing wiki" opens the SAME
+    // scoped wiki the collision was about (not the whole-repo one). Empty
+    // ⇒ nothing appended (byte-identical whole-repo URL). Single-encode via
+    // URLSearchParams (NOT encodeURIComponent) to match branch's convention
+    // and the repo page's single-decode read — double-encoding would corrupt
+    // a nested subfolder ("a/b" → "a%252Fb").
+    if (existingWiki.subfolder) p.set('subfolder', existingWiki.subfolder);
     return `/${existingWiki.owner}/${existingWiki.repo}?${p.toString()}`;
   };
   // When the user clicks "Onboard another branch", reveal an inline
@@ -400,6 +440,9 @@ export default function Home() {
     // without a token), surface the error and stop — no silent default.
     const params = new URLSearchParams();
     const apiType = (type === 'local' ? type : selectedPlatform) || 'github';
+    // Subfolder identity (onboard-only). Empty ⇒ omitted everywhere below so
+    // the whole-repo flow stays byte-identical.
+    const subfolderTrim = subfolder.trim();
     let canonicalBranch = '';
     let canonicalRepoKey = '';
     try {
@@ -412,6 +455,9 @@ export default function Home() {
           repo,
           language: selectedLanguage,
           branch: explicitBranch || null,
+          // Fold the subfolder into the resolved identity / repo_key so the
+          // token store + downstream lookups address the scoped wiki.
+          ...(subfolderTrim ? { subfolder: subfolderTrim } : {}),
           repo_url: localPath ? null : repositoryInput,
           local_path: localPath || null,
           token: accessToken || null,
@@ -454,6 +500,10 @@ export default function Home() {
         owner, repo, repo_type: apiType,
         language: selectedLanguage, branch: canonicalBranch,
       });
+      // Scope the existence check by subfolder so a distinct scope (e.g.
+      // a fortincm wiki when only the whole-repo wiki exists) does NOT
+      // surface a phantom collision — they are separate wikis.
+      if (subfolderTrim) sp.set('subfolder', subfolderTrim);
       const cache = await fetch(`/api/wiki_cache?${sp.toString()}`);
       if (cache.ok) {
         const body = await cache.json();
@@ -465,6 +515,7 @@ export default function Home() {
           setExistingWiki({
             owner, repo, repoType: apiType,
             branch: canonicalBranch,
+            subfolder: subfolderTrim,
             repoUrl: localPath ? null : repositoryInput,
             localPath: localPath || null,
           });
@@ -527,6 +578,14 @@ export default function Home() {
 
     // Add language parameter
     params.append('language', selectedLanguage);
+    // Carry the subfolder scope into the repo-page URL so generation +
+    // view are scoped to it. Empty ⇒ append NOTHING (byte-identical URL,
+    // the whole-repo flow is unchanged). Single-encode via URLSearchParams
+    // (NOT encodeURIComponent) to match branch/language here and the repo
+    // page's single-decode read — double-encoding corrupts a nested "a/b".
+    if (subfolderTrim) {
+      params.append('subfolder', subfolderTrim);
+    }
     // No intent=generate flag — the home page's Generate flow always
     // lands on either (a) a fresh-onboard page if no wiki exists for
     // this (repo, branch), or (b) the collision-fork affordance
@@ -601,6 +660,22 @@ export default function Home() {
                 {isSubmitting ? t('common.processing') : t('common.generateWiki')}
               </button>
             </div>
+            {/* Subfolder (optional) — onboard-only, part of wiki identity.
+                Leave blank to build the whole repo (the default). A value
+                like "fortincm" builds a SEPARATE wiki rooted at that
+                subfolder, coexisting with the whole-repo wiki of the same
+                repo + branch. */}
+            <div className="flex flex-col gap-1">
+              <input
+                id="onboard-subfolder"
+                type="text"
+                value={subfolder}
+                onChange={(e) => setSubfolder(e.target.value)}
+                placeholder="Subfolder (optional) — e.g. fortincm; leave blank for the whole repo"
+                aria-label="Subfolder (optional)"
+                className="input-japanese block w-full px-3 py-2 text-sm border-[var(--border-color)] rounded-lg bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
+              />
+            </div>
             {/* Collision fork — when the typed URL resolves to a
                 (repo, canonical-branch) pair that's already onboarded,
                 surface BOTH paths the user might want: view the
@@ -612,8 +687,16 @@ export default function Home() {
               <div className="rounded-lg border border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/5 px-4 py-3 mt-1">
                 <div className="text-sm text-[var(--foreground)] mb-2">
                   <span className="font-semibold">{existingWiki.owner}/{existingWiki.repo}</span>
-                  {' '}on branch <span className="font-mono">&ldquo;{existingWiki.branch}&rdquo;</span> is already onboarded.
-                  <span className="text-[var(--muted)]"> Branches are separate wikis.</span>
+                  {' '}on branch <span className="font-mono">&ldquo;{existingWiki.branch}&rdquo;</span>
+                  {existingWiki.subfolder
+                    ? <> · subfolder <span className="font-mono">&ldquo;{existingWiki.subfolder}&rdquo;</span></>
+                    : <> (whole repo)</>}
+                  {' '}is already onboarded.
+                  <span className="text-[var(--muted)]">
+                    {existingWiki.subfolder
+                      ? ' Each subfolder is a separate wiki.'
+                      : ' Branches and subfolders are separate wikis.'}
+                  </span>
                 </div>
                 {!pivotMode ? (
                   <div className="flex flex-col sm:flex-row gap-2">
@@ -698,6 +781,7 @@ export default function Home() {
             setSelectedPlatform={setSelectedPlatform}
             branch={branch}
             setBranch={setBranch}
+            subfolder={subfolder}
             accessToken={accessToken}
             setAccessToken={setAccessToken}
             excludedDirs={excludedDirs}

@@ -81,6 +81,12 @@ export default function SlidesPage() {
   const isCustomModelParam = searchParams.get('is_custom_model') === 'true';
   const customModelParam = searchParams.get('custom_model') || '';
   const language = searchParams.get('language') || 'en';
+  // Subfolder scope (subfolder-scoped wikis), read from the URL and
+  // .trim()'d so a whitespace-only `?subfolder=` is treated as whole-repo.
+  // Empty ⇒ whole repo ⇒ no `subfolder` added to any call below
+  // (byte-identical). The back-link is built from window.location, so
+  // `?subfolder=` is preserved there automatically.
+  const subfolder = (searchParams.get('subfolder') || '').trim();
 
   // Import language context for translations
   const { messages } = useLanguage();
@@ -97,6 +103,20 @@ export default function SlidesPage() {
 
   // State variables
   const [isLoading, setIsLoading] = useState(false);
+  // Mirror isLoading into a ref so async flows read the LATEST value (not a
+  // stale closure) — a stale `isLoading===true` from a previous scope must
+  // not block the new scope's generation.
+  const isLoadingRef = useRef(isLoading);
+  isLoadingRef.current = isLoading;
+  // Uniform stale-apply guard: `scopeEpochRef` increments whenever the
+  // (branch, subfolder) scope changes; every async flow (branch-canonical,
+  // cache fetch, generation) captures the epoch at start and drops its result
+  // if the epoch moved. The bump effect also clears the one-shot start ref.
+  const scopeEpochRef = useRef(0);
+  // The (branch, subfolder) scope generation has been STARTED for. Claimed
+  // synchronously to block re-entry; rolled back on empty/failed/superseded;
+  // cleared on any scope change by the bump effect.
+  const startedForScopeRef = useRef<string | null>(null);
   const [loadingMessage, setLoadingMessage] = useState<string | undefined>(
     messages.loading?.initializing || 'Initializing slides generation...'
   );
@@ -145,6 +165,19 @@ export default function SlidesPage() {
   // one-shot load effect would otherwise miss the cache on the first
   // (branchless) run and never retry.
   const branchParam = searchParams.get('branch') || '';
+  // Bump the scope epoch + clear the one-shot start ref whenever the
+  // (branch, subfolder) scope changes, so every in-flight async drops its
+  // stale result and the new scope re-generates from scratch. CRITICAL:
+  // also reset the loading state so a stale `isLoadingRef===true` left by the
+  // previous scope's generation can't make the new scope's generation return
+  // early (which would also leave its startedForScopeRef claim pinned →
+  // permanent stuck state where the new scope never generates).
+  useEffect(() => {
+    scopeEpochRef.current += 1;
+    startedForScopeRef.current = null;
+    isLoadingRef.current = false;
+    setIsLoading(false);
+  }, [branchParam, subfolder]);
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (branchParam) return;
@@ -160,6 +193,8 @@ export default function SlidesPage() {
             repo: repoInfo.repo,
             language,
             branch: null,
+            // Resolve the canonical branch for THIS scope. Empty ⇒ omitted.
+            ...(subfolder ? { subfolder } : {}),
             repo_url: repoInfo.type === 'local' ? null : repoUrl ?? null,
             local_path: repoInfo.type === 'local' ? (repoInfo.localPath ?? null) : null,
             token: null,
@@ -168,7 +203,12 @@ export default function SlidesPage() {
         if (cancelled) return;
         if (r.ok) {
           const j = await r.json();
+          // Re-check after the json() await — a scope change in that window
+          // would otherwise let a stale canonicalize write the OLD scope's
+          // branch into the URL after the user already switched.
+          if (cancelled) return;
           if (j?.branch) {
+            // `sp` cloned from searchParams → `?subfolder=` preserved.
             const sp = new URLSearchParams(searchParams?.toString() ?? '');
             sp.set('branch', j.branch);
             router.replace(`${window.location.pathname}?${sp.toString()}`);
@@ -200,12 +240,16 @@ export default function SlidesPage() {
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [branchParam, repoInfo, language, repoUrl]);
+  }, [branchParam, repoInfo, language, repoUrl, subfolder]);
 
   // Function to fetch cached wiki content. Gated on a resolved branch
   // — without `branch` the backend returns 400 under the hard cutover.
+  // Returns the fresh data AND mirrors it into state, but the state write is
+  // dropped if the (branch, subfolder) scope changed mid-flight so an
+  // old-scope response never overwrites the new scope's cache state.
   const fetchCachedWikiContent = useCallback(async () => {
     if (!branchParam) return null;
+    const myEpoch = scopeEpochRef.current;
     try {
       const params = new URLSearchParams({
         owner: repoInfo.owner,
@@ -214,6 +258,8 @@ export default function SlidesPage() {
         language: language,
         branch: branchParam,
       });
+      // Subfolder scope: empty ⇒ no param (whole-repo lookup, unchanged).
+      if (subfolder) params.set('subfolder', subfolder);
       const response = await fetch(`/api/wiki_cache?${params.toString()}`);
 
       if (response.ok) {
@@ -221,7 +267,7 @@ export default function SlidesPage() {
         if (cachedData && cachedData.wiki_structure && cachedData.generated_pages &&
             Object.keys(cachedData.generated_pages).length > 0) {
           console.log('Successfully fetched cached wiki data for slides generation');
-          setCachedWikiContent(cachedData);
+          if (scopeEpochRef.current === myEpoch) setCachedWikiContent(cachedData);
           return cachedData;
         } else {
           console.log('No valid wiki data in server cache or cache is empty.');
@@ -235,11 +281,21 @@ export default function SlidesPage() {
       console.error('Error loading from server cache:', error);
       return null;
     }
-  }, [repoInfo.owner, repoInfo.repo, repoInfo.type, language, branchParam]);
+  }, [repoInfo.owner, repoInfo.repo, repoInfo.type, language, branchParam, subfolder]);
 
-  // Generate slides content
-  const generateSlidesContent = useCallback(async () => {
-    if (isLoading) return;
+  // Generate slides content. `wikiDataOverride` lets the scope-load effect
+  // pass FRESHLY-fetched cache data so generation never reads a stale
+  // `cachedWikiContent` closure from a previous (branch, subfolder) scope.
+  // `epochAtStart` lets streaming / final-commit drop results once the user
+  // switches scope. Reads `isLoadingRef.current` (not the closure) so a stale
+  // isLoading from a previous scope can't block the new scope's run.
+  const generateSlidesContent = useCallback(async (
+    wikiDataOverride?: WikiCacheData | null,
+    epochAtStart?: number,
+  ) => {
+    if (isLoadingRef.current) return;
+    // True only while the scope that started this run is still current.
+    const scopeOk = () => epochAtStart === undefined || scopeEpochRef.current === epochAtStart;
 
     setIsLoading(true);
     setError(null);
@@ -252,8 +308,9 @@ export default function SlidesPage() {
       // Get repository URL
       const repoUrl = getRepoUrl(repoInfo);
 
-      // Fetch cached wiki content if not already available
-      let wikiData = cachedWikiContent;
+      // Use freshly-fetched data when provided (scope-load effect); otherwise
+      // fall back to cached state, fetching if absent.
+      let wikiData = wikiDataOverride ?? cachedWikiContent;
       if (!wikiData) {
         wikiData = await fetchCachedWikiContent();
       }
@@ -519,7 +576,9 @@ Give me the numbered list with brief descriptions for each slide. Be creative bu
         const slideTitle = slideMatch[1].split(':')[0].trim();
         const slideDescription = slideMatch[1].includes(':') ? slideMatch[1].split(':')[1].trim() : '';
 
-        setLoadingMessage(`Generating slide ${slideCounter} of ${slideMatches.length}: ${slideTitle}`);
+        // Progress message — only while this run's scope is still current
+        // (drop stale-scope streaming, same as the slide-content applies).
+        if (scopeOk()) setLoadingMessage(`Generating slide ${slideCounter} of ${slideMatches.length}: ${slideTitle}`);
 
         // Create a request for this specific slide
         const slideRequestBody: Record<string, unknown> = {
@@ -946,23 +1005,32 @@ Please return ONLY the HTML with no markdown formatting or code blocks. Just the
         // Add to our slides array
         generatedSlides.push(slide);
 
-        // Update the state with the slides we have so far
-        setSlides([...generatedSlides]);
+        // Update the state with the slides we have so far — only while this
+        // run's scope is still current (drop stale-scope streaming).
+        if (scopeOk()) setSlides([...generatedSlides]);
 
         slideCounter++;
       }
 
       // Set the final slides
-      setSlides(generatedSlides);
+      if (scopeOk()) setSlides(generatedSlides);
 
     } catch (err) {
       console.error('Error generating slides content:', err);
-      setError(err instanceof Error ? err.message : 'An unknown error occurred');
+      if (scopeOk()) setError(err instanceof Error ? err.message : 'An unknown error occurred');
     } finally {
-      setIsLoading(false);
-      setLoadingMessage(undefined);
+      // ALWAYS release this run's internal loading claim — gating it behind
+      // scopeOk() is exactly what would leave isLoadingRef stuck `true` after
+      // a scope switch and block the new scope's generation. The user-visible
+      // loading STATE is only reset when this run's scope is still current
+      // (otherwise the new scope's run owns the visible spinner/message).
+      isLoadingRef.current = false;
+      if (scopeOk()) {
+        setIsLoading(false);
+        setLoadingMessage(undefined);
+      }
     }
-  }, [owner, repo, repoInfo, token, providerParam, modelParam, isCustomModelParam, customModelParam, language, isLoading, messages.loading, cachedWikiContent, fetchCachedWikiContent]);
+  }, [owner, repo, repoInfo, token, providerParam, modelParam, isCustomModelParam, customModelParam, language, messages.loading, cachedWikiContent, fetchCachedWikiContent]);
 
   // Export slides content
   const exportSlides = useCallback(async () => {
@@ -1241,21 +1309,40 @@ Please return ONLY the HTML with no markdown formatting or code blocks. Just the
     };
   }, [goToNextSlide, goToPrevSlide, toggleFullscreen, isFullscreen]);
 
-  // Track if we've already generated content
-  const contentGeneratedRef = useRef(false);
-
-  // Generate slides content on page load, but only once
+  // Generate slides content on page load, and again when the scope changes.
+  // `startedForScopeRef` (declared up top) is claimed synchronously to block
+  // re-entry; rolled back on empty/superseded so a later run can retry. Keyed
+  // deps are ONLY the scope — the generate/fetch callbacks are intentionally
+  // excluded (their identity churns on state changes and would re-fire/loop
+  // this effect); the async passes the freshly-fetched data straight into
+  // generation so no stale closure is read.
   useEffect(() => {
-    if (!contentGeneratedRef.current) {
-      contentGeneratedRef.current = true;
+    const scopeKey = `${branchParam}\x00${subfolder}`;
+    if (startedForScopeRef.current === scopeKey) return;  // already started for this scope
+    startedForScopeRef.current = scopeKey;                // claim synchronously (no re-entry)
+    const myEpoch = scopeEpochRef.current;
+    let cancelled = false;
 
-      // First fetch the cached wiki content, then generate the slides
-      (async () => {
-        await fetchCachedWikiContent();
-        generateSlidesContent();
-      })();
-    }
-  }, [generateSlidesContent, fetchCachedWikiContent]);
+    (async () => {
+      // Re-fetch the cache for the CURRENT scope (fetchCachedWikiContent
+      // scopes its query by subfolder) and hand the fresh result directly to
+      // generation, so old-scope content can never be reused.
+      const fresh = await fetchCachedWikiContent();
+      // Drop (and un-claim) if the scope changed mid-load so the new scope
+      // can run and this stale run applies nothing.
+      if (cancelled || scopeEpochRef.current !== myEpoch) {
+        if (startedForScopeRef.current === scopeKey) startedForScopeRef.current = null;
+        return;
+      }
+      // If the scoped fetch yielded nothing, roll back the claim so a later
+      // re-run (e.g. once the wiki exists) can retry this scope.
+      if (!fresh) { startedForScopeRef.current = null; return; }
+      await generateSlidesContent(fresh, myEpoch);
+    })();
+
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [branchParam, subfolder]);
 
   return (
     <div className={`min-h-screen flex flex-col ${isFullscreen ? 'fixed inset-0 z-50 bg-[#0d1117]' : 'bg-[var(--background)]'}`}>
@@ -1277,7 +1364,7 @@ Please return ONLY the HTML with no markdown formatting or code blocks. Just the
             </div>
             <div className="flex items-center space-x-3">
               <button
-                onClick={generateSlidesContent}
+                onClick={() => generateSlidesContent(undefined, scopeEpochRef.current)}
                 disabled={isLoading}
                 className={`p-2 rounded-md ${isLoading ? 'bg-[var(--button-disabled-bg)] text-[var(--button-disabled-text)]' : 'bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20'} transition-colors`}
                 title={messages.slides?.regenerate || 'Regenerate Slides'}

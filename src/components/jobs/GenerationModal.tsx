@@ -85,6 +85,10 @@ interface GenerationModalProps {
   repositoryType?: 'github' | 'gitlab' | 'bitbucket';
   branch?: string;
   onBranchChange?: (v: string) => void;
+  /** Subfolder scope of this wiki (subfolder-scoped wikis). READ-ONLY —
+   *  part of identity, never editable here (like branch at regen, but
+   *  always fixed). Empty/undefined ⇒ whole repo ⇒ nothing is rendered. */
+  subfolder?: string;
   authRequired: boolean;
   authCode: string;        setAuthCode: (v: string) => void;
   isAuthLoading: boolean;
@@ -113,6 +117,7 @@ export function GenerationModal({
   showTokenInput, hasStoredToken = false, onClearStoredToken,
   repositoryType = 'github',
   branch = '', onBranchChange,
+  subfolder = '',
   authRequired, authCode, setAuthCode, isAuthLoading,
   focusOnOpen,
   onGenerate,
@@ -435,6 +440,24 @@ export function GenerationModal({
                   : "Leave empty for the repo’s default branch. Different branches = separate wikis."}
               </span>
             </div>
+
+            {/* Subfolder scope — READ-ONLY display (part of identity, never
+                editable here). Only shown for subfolder-scoped wikis; a
+                whole-repo wiki renders nothing (byte-identical UX). */}
+            {subfolder && subfolder.trim() && (
+              <div className="flex items-center gap-3 mt-3">
+                <label className="text-sm text-[var(--foreground)] whitespace-nowrap">Subfolder</label>
+                <span
+                  data-testid="gen-subfolder"
+                  className="px-3 py-1.5 text-sm rounded-md bg-[var(--background)] text-[var(--foreground)] border border-[var(--border-color)] font-mono"
+                >
+                  {subfolder.trim()}
+                </span>
+                <span className="text-xs text-[var(--muted)]">
+                  This wiki is scoped to a subfolder — fixed for its lifetime.
+                </span>
+              </div>
+            )}
           </div>
 
           {/* ── Token / Auth (non-local repos only) ── */}

@@ -19,17 +19,21 @@ interface ApiProcessedProject {
   submittedAt: number;
   language: string;
   branch?: string | null;  // Phase 4 E: branch identity round-trips here
+  subfolder?: string | null;  // P5: subfolder scope ('' / null ⇒ whole repo)
   auto_update?: AutoUpdateStatus | null;
 }
 // Payload for deleting a project cache. Phase 4 E (no backward compat):
 // `branch` is REQUIRED — the backend rejects DELETE /api/wiki_cache
 // without it (400). Callers must obtain the branch from the listing.
+// P5: `subfolder` is OPTIONAL — present ⇒ delete the scoped wiki; absent
+// ⇒ whole-repo delete (byte-identical to the pre-feature request).
 interface DeleteProjectCachePayload {
   owner: string;
   repo: string;
   repo_type: string;
   language: string;
   branch: string;
+  subfolder?: string;
 }
 
 /** Type guard to validate DeleteProjectCachePayload at runtime */
@@ -94,9 +98,15 @@ export async function DELETE(request: Request) {
         { status: 400 }
       );
     }
-    const { owner, repo, repo_type, language, branch } = body;
+    const { owner, repo, repo_type, language, branch, subfolder } = body;
     // Phase 4 E: branch is required by the backend; forward it.
     const params = new URLSearchParams({ owner, repo, repo_type, language, branch });
+    // P5: forward the subfolder scope when present so the backend deletes
+    // the scoped wiki (and ITS schedule), not a sibling. Absent ⇒ not
+    // appended → whole-repo delete (byte-identical to the prior request).
+    if (typeof subfolder === 'string' && subfolder.trim() !== '') {
+      params.set('subfolder', subfolder.trim());
+    }
     const response = await fetch(`${CACHE_API_ENDPOINT}?${params}`, {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },

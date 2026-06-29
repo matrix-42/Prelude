@@ -25,6 +25,10 @@ interface ProcessedProject {
   // Phase 4 E: branch identity carried through the listing so the
   // delete + navigate paths can address the right (repo, branch) wiki.
   branch?: string | null;
+  // P5: subfolder scope. null/"" ⇒ whole-repo wiki; a non-empty value is
+  // the subfolder this wiki is rooted at. Drives a distinct card, the
+  // `?subfolder=` open link, and scoped delete.
+  subfolder?: string | null;
   title?: string;
   description?: string;
   git?: GitInfo | null;
@@ -69,6 +73,18 @@ export default function ProcessedProjects({
       return messages.projects[key];
     }
     return defaultMessages[key as keyof typeof defaultMessages] || key;
+  };
+
+  // Build the "open this wiki" URL. Identity params (branch, subfolder) are
+  // appended only when present; an empty subfolder adds NOTHING (a
+  // whole-repo entry's URL is byte-identical to the pre-feature one).
+  const projectHref = (project: ProcessedProject): string => {
+    const sub = (project.subfolder ?? '').trim();
+    return `/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}`
+      + `${project.branch ? `&branch=${encodeURIComponent(project.branch)}` : ''}`
+      + `${sub ? `&subfolder=${encodeURIComponent(sub)}` : ''}`
+      + `${project.repo_url ? `&repo_url=${encodeURIComponent(project.repo_url)}` : ''}`
+      + `${project.local_path ? `&local_path=${encodeURIComponent(project.local_path)}` : ''}`;
   };
 
   useEffect(() => {
@@ -155,6 +171,10 @@ export default function ProcessedProjects({
       );
       return;
     }
+    // P5: scope the delete to the entry's subfolder so deleting a scoped
+    // wiki targets the right one and never a sibling (whole-repo or another
+    // subfolder). Empty ⇒ omitted (whole-repo delete, byte-identical).
+    const sub = (project.subfolder ?? '').trim();
     try {
       const response = await fetch('/api/wiki/projects', {
         method: 'DELETE',
@@ -165,6 +185,7 @@ export default function ProcessedProjects({
           repo_type: project.repo_type,
           language: project.language,
           branch,
+          ...(sub ? { subfolder: sub } : {}),
         }),
       });
       if (!response.ok) {
@@ -256,11 +277,14 @@ export default function ProcessedProjects({
                   <FaTimes className="h-4 w-4" />
                 </button>
                 <Link
-                  href={`/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}${project.branch ? `&branch=${encodeURIComponent(project.branch)}` : ''}${project.repo_url ? `&repo_url=${encodeURIComponent(project.repo_url)}` : ''}${project.local_path ? `&local_path=${encodeURIComponent(project.local_path)}` : ''}`}
+                  href={projectHref(project)}
                   className="block"
                 >
                   <h3 className="text-lg font-semibold text-[var(--link-color)] hover:underline mb-2 line-clamp-2">
                     {project.title || project.name}
+                    {project.subfolder && (
+                      <span className="text-[var(--muted)] font-normal"> &rsaquo; {project.subfolder}</span>
+                    )}
                   </h3>
                   <div className="flex flex-wrap gap-2 mb-3">
                     <span className="px-2 py-1 text-xs bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] rounded-full border border-[var(--accent-primary)]/20">
@@ -269,6 +293,19 @@ export default function ProcessedProjects({
                     <span className="px-2 py-1 text-xs bg-[var(--background)] text-[var(--muted)] rounded-full border border-[var(--border-color)]">
                       {project.language}
                     </span>
+                    {/* Subfolder scope chip — makes a subfolder-scoped wiki
+                        visually distinct from the whole-repo card (the
+                        headline FortiNAC vs fortincm case). Absent for
+                        whole-repo entries. */}
+                    {project.subfolder && (
+                      <span
+                        data-testid="project-subfolder-chip"
+                        className="px-2 py-1 text-xs bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] rounded-full border border-[var(--accent-primary)]/20 font-mono"
+                        title={`Scoped to subfolder: ${project.subfolder}`}
+                      >
+                        📁 {project.subfolder}
+                      </span>
+                    )}
                   </div>
                   {project.git && <GitBanner git={project.git} variant="compact" className="mb-2" />}
                   {/* Auto-update status chip */}
@@ -321,15 +358,19 @@ export default function ProcessedProjects({
                   <FaTimes className="h-4 w-4" />
                 </button>
                 <Link
-                  href={`/${project.owner}/${project.repo}?type=${project.repo_type}&language=${project.language}${project.branch ? `&branch=${encodeURIComponent(project.branch)}` : ''}${project.repo_url ? `&repo_url=${encodeURIComponent(project.repo_url)}` : ''}${project.local_path ? `&local_path=${encodeURIComponent(project.local_path)}` : ''}`}
+                  href={projectHref(project)}
                   className="flex items-center justify-between"
                 >
                   <div className="flex-1 min-w-0">
                     <h3 className="text-base font-medium text-[var(--link-color)] hover:underline truncate">
                       {project.title || project.name}
+                      {project.subfolder && (
+                        <span className="text-[var(--muted)] font-normal"> &rsaquo; {project.subfolder}</span>
+                      )}
                     </h3>
                     <p className="text-xs text-[var(--muted)] mt-1">
                       {t('processedOn')} {new Date(project.submittedAt).toLocaleDateString()} • {project.repo_type} • {project.language}
+                      {project.subfolder && <> • 📁 {project.subfolder}</>}
                     </p>
                   </div>
                   <div className="flex gap-2 ml-4">

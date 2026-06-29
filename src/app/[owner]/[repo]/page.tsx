@@ -232,6 +232,13 @@ export default function RepoWikiPage() {
   // below so it can call replaceState).
   const token = '';
   const branch = searchParams.get('branch') || undefined;
+  // Subfolder scope (subfolder-scoped wikis). Read from the URL and
+  // .trim()'d — unlike `branch`, it is NOT canonicalized here (the home
+  // page already normalized it at onboarding; the backend folds it into
+  // the identity hash). A whitespace-only `?subfolder=` is treated as
+  // whole-repo. Empty ⇒ whole repo ⇒ no `subfolder` is added to any
+  // request body/URL below (byte-identical to the pre-feature flow).
+  const subfolder = (searchParams.get('subfolder') || '').trim();
   const localPath = searchParams.get('local_path') ? decodeURIComponent(searchParams.get('local_path') || '') : undefined;
   const repoUrl = searchParams.get('repo_url') ? decodeURIComponent(searchParams.get('repo_url') || '') : undefined;
   const language = searchParams.get('language') || 'en';
@@ -297,6 +304,9 @@ export default function RepoWikiPage() {
             repo,
             language,
             branch: null,
+            // Resolve the canonical branch for THIS scope's identity. Empty
+            // ⇒ omitted (whole-repo identity, unchanged).
+            ...(subfolder ? { subfolder } : {}),
             repo_url: repoType === 'local' ? null : (repoUrl || null),
             local_path: repoType === 'local' ? (localPath || null) : null,
             token: null,
@@ -305,7 +315,13 @@ export default function RepoWikiPage() {
         if (cancelled) return;
         if (r.ok) {
           const j = await r.json();
+          // Re-check after the json() await — a scope change in that window
+          // would otherwise let a stale canonicalize write the OLD scope's
+          // branch into the URL after the user already switched.
+          if (cancelled) return;
           if (j?.branch) {
+            // `sp` is cloned from the current searchParams, so any existing
+            // `?subfolder=` is preserved automatically across the rewrite.
             const sp = new URLSearchParams(searchParams?.toString() ?? '');
             sp.set('branch', j.branch);
             router.replace(`${window.location.pathname}?${sp.toString()}`);
@@ -329,7 +345,7 @@ export default function RepoWikiPage() {
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [branch, owner, repo, repoType, language, repoUrl, localPath]);
+  }, [branch, owner, repo, repoType, language, repoUrl, localPath, subfolder]);
 
   // State variables
   const [isLoading, setIsLoading] = useState(true);
@@ -414,6 +430,11 @@ export default function RepoWikiPage() {
             repo: effectiveRepoInfo.repo,
             language,
             branch: reqB || null,
+            // Fold the subfolder scope into the resolved 5-part repo_key so
+            // every dependent lookup (secret store, active-job attach,
+            // AutoUpdateCard schedules, export/skill) addresses the scoped
+            // wiki. Empty ⇒ omitted (plain branch key, unchanged).
+            ...(subfolder ? { subfolder } : {}),
             repo_url: effectiveRepoInfo.type === 'local'
               ? null
               : getRepoUrl(effectiveRepoInfo),
@@ -427,12 +448,15 @@ export default function RepoWikiPage() {
         });
         if (!cancelled && r.ok) {
           const j = await r.json();
-          if (j?.repo_key) setEffectiveRepoKey(j.repo_key);
+          // Re-check after json() — a scope change in that window must not let
+          // a stale resolve set an OLD-scope repo_key (which feeds the secret
+          // store / job-attach / AutoUpdateCard lookups).
+          if (!cancelled && j?.repo_key) setEffectiveRepoKey(j.repo_key);
         }
       } catch { /* offline / boot — leave empty; gated by callers */ }
     })();
     return () => { cancelled = true; };
-  }, [effectiveRepoInfo, language, branch, branchOverride]);
+  }, [effectiveRepoInfo, language, branch, branchOverride, subfolder]);
   useEffect(() => {
     let cancelled = false;
     if (!effectiveRepoKey) return;
@@ -465,21 +489,52 @@ export default function RepoWikiPage() {
   // App Router commits ?branch= navigations for this flow (not discarded),
   // and the only "gap-free + no-render-write" alternative (useEffectEvent)
   // is an unstable experimental React API we will not ship to production.
-  // Every async op captures `startedBranch` at start and re-checks this ref
-  // before any state mutation, so no stale old-branch response can apply.
+  // NOTE: stale-apply protection now flows through `scopeEpochRef` (below);
+  // `branchIntentRef` survives only to render the branch-MISMATCH error
+  // (requested branch vs the cached wiki's built branch) and the job-attach
+  // branch predicate — NOT as the staleness guard.
   const branchIntentRef = useRef<string>((branch ?? '').trim());
   branchIntentRef.current = (branch ?? branchOverride ?? '').trim();
-  // The main loader is one-shot (effectRan). If the URL ?branch= changes
-  // after mount (App Router updates searchParams without remount), the
-  // already-rendered wiki is for the OLD branch. Reset + reload so we never
-  // show wiki(A) under ?branch=B. loadedForBranchRef records the branch the
-  // loader last ran for; null until the first load starts.
-  const loadedForBranchRef = useRef<string | null>(null);
+  // Single uniform stale-apply guard for EVERY async flow on this page
+  // (cache load, status poll, guidance load). `scopeEpochRef` increments
+  // whenever the (branch, subfolder) scope changes (bumped in the
+  // scope-reset effect below, which already fires on [branch, subfolder]).
+  // Each async flow captures `myEpoch = scopeEpochRef.current` at start and
+  // checks `myEpoch === scopeEpochRef.current` before any setState — if the
+  // user switched scope mid-flight, the stale result is dropped. This is
+  // more robust than per-site (branch, subfolder) string compares because
+  // it's a single source of truth that also clears the dedupe/one-shot refs
+  // in lockstep, so nothing can stay pinned across a scope change.
+  const scopeEpochRef = useRef(0);
+  // The main loader is one-shot (effectRan). If the URL ?branch= OR
+  // ?subfolder= changes after mount (App Router updates searchParams
+  // without remount), the already-rendered wiki is for the OLD scope.
+  // Reset + reload so we never show wiki(A) under a different identity —
+  // e.g. navigating whole-repo → subfolder (same owner/repo/branch) must
+  // reload the SCOPED content, not keep stale whole-repo pages.
+  // loadedForScopeRef records the composite "<branch>\x00<subfolder>" the
+  // loader last ran for (the NUL separator can't occur in either value);
+  // null until the first load starts.
+  const loadedForScopeRef = useRef<string | null>(null);
+  // Dedupe key for the guidance load: the identity the last successful (or
+  // in-flight) load was for. For a WHOLE-REPO wiki the branch component is
+  // '' (guidance is branch-agnostic/legacy) so branch edits are a no-op and
+  // never re-fetch; for a SCOPED wiki it includes the resolved branch so the
+  // load re-runs once branch is known. Prevents the per-keystroke refetch
+  // loop the effect deps would otherwise cause. Cleared on any scope change
+  // (below) so it can never stay pinned across scopes.
+  const guidanceLoadedKeyRef = useRef<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   useEffect(() => {
-    const reqB = (branch ?? '').trim();
-    if (loadedForBranchRef.current === null) return;   // first load not started
-    if (loadedForBranchRef.current === reqB) return;    // branch unchanged
+    const reqScope = `${(branch ?? '').trim()}\x00${subfolder}`;
+    if (loadedForScopeRef.current === null) return;     // first load not started
+    if (loadedForScopeRef.current === reqScope) return;  // branch+subfolder unchanged
+    // Scope changed → bump the epoch so EVERY in-flight async (cache load,
+    // status poll, guidance load) drops its now-stale result, and clear the
+    // dedupe/one-shot refs so the new scope re-loads from scratch (nothing
+    // stays pinned).
+    scopeEpochRef.current += 1;
+    guidanceLoadedKeyRef.current = null;
     if (pollingRef.current) clearInterval(pollingRef.current);
     setWikiStructure(undefined);
     setGeneratedPages({});
@@ -488,7 +543,7 @@ export default function RepoWikiPage() {
     setIsLoading(true);
     effectRan.current = false;             // allow the one-shot loader to re-run
     setReloadNonce(n => n + 1);
-  }, [branch]);
+  }, [branch, subfolder]);
   const [modelExcludedDirs, setModelExcludedDirs] = useState(searchParams.get('excluded_dirs') ?? '');
   const [modelExcludedFiles, setModelExcludedFiles] = useState(searchParams.get('excluded_files') ?? '');
   const [modelIncludedDirs, setModelIncludedDirs] = useState(searchParams.get('included_dirs') ?? '');
@@ -578,6 +633,9 @@ export default function RepoWikiPage() {
     ...((branch ?? branchOverride ?? '').trim()
       ? { branch: (branch ?? branchOverride ?? '').trim() }
       : {}),
+    // Subfolder scope for the completion-reload cache fetch. Empty ⇒ no
+    // key added (whole-repo cache lookup, byte-identical).
+    ...(subfolder ? { subfolder } : {}),
   };
 
   // Attach the polling loop to an already-known job ID (used both by
@@ -587,23 +645,29 @@ export default function RepoWikiPage() {
     setIsLoading(true);
     setLoadingMessage('Connecting to generation job...');
 
-    const startedBranch = branchIntentRef.current;  // requested branch at poll start
+    const myEpoch = scopeEpochRef.current;  // scope captured at poll start
     if (pollingRef.current) clearInterval(pollingRef.current);
-    pollingRef.current = setInterval(async () => {
+    // Capture THIS run's own interval id locally. A stale tick must stop only
+    // ITSELF (clearInterval(intervalId)) and MUST NOT touch pollingRef.current
+    // — by the time it fires, the shared ref may already point at a NEWER
+    // scope's interval, and clearing that would kill the new scope's polling.
+    // The scope-reset effect remains the owner that tears down the current
+    // interval via pollingRef.
+    const intervalId = setInterval(async () => {
       try {
         const statusRes = await fetch(`/api/wiki/status/${jobId}`);
         if (!statusRes.ok) return;
-        // Branch changed since this poll started → this job is for the old
-        // branch. Stop and apply nothing (the reload handles the new branch).
-        if (branchIntentRef.current !== startedBranch) {
-          if (pollingRef.current) clearInterval(pollingRef.current);
+        // Scope (branch OR subfolder) changed since this poll started → this
+        // job is for the old scope. Stop THIS interval and apply nothing.
+        if (scopeEpochRef.current !== myEpoch) {
+          clearInterval(intervalId);
           return;
         }
         const status = await statusRes.json();
-        // Re-check after the json() await — a branch change in that window
-        // would otherwise let this stale old-branch status mutate state.
-        if (branchIntentRef.current !== startedBranch) {
-          if (pollingRef.current) clearInterval(pollingRef.current);
+        // Re-check after the json() await — a scope change in that window
+        // would otherwise let this stale old-scope status mutate state.
+        if (scopeEpochRef.current !== myEpoch) {
+          clearInterval(intervalId);
           return;
         }
 
@@ -626,7 +690,10 @@ export default function RepoWikiPage() {
         }
 
         if (status.status === 'completed') {
-          if (pollingRef.current) clearInterval(pollingRef.current);
+          // This run owns the current scope (passed the epoch checks) → stop
+          // self and clear the shared ref if it still points here.
+          clearInterval(intervalId);
+          if (pollingRef.current === intervalId) pollingRef.current = null;
           // Always reload the full wiki from cache on completion. The status
           // endpoint only carries incremental progress; if the job finished
           // before the first poll the UI state is empty. The cache fetch
@@ -635,10 +702,10 @@ export default function RepoWikiPage() {
           try {
             const cacheParams = new URLSearchParams(cacheParamsRef.current);
             const cacheRes = await fetch(`/api/wiki_cache?${cacheParams}`);
-            if (branchIntentRef.current !== startedBranch) return; // branch changed mid-await
+            if (scopeEpochRef.current !== myEpoch) return; // scope changed mid-await
             if (cacheRes.ok) {
               const cachedData = await cacheRes.json();
-              if (branchIntentRef.current !== startedBranch) return; // branch changed mid-await
+              if (scopeEpochRef.current !== myEpoch) return; // scope changed mid-await
               if (cachedData) {
                 // Branch-mismatch guard (defense-in-depth): pre-Phase-3 all
                 // branches of a repo share ONE cache dir, so a concurrent
@@ -679,15 +746,23 @@ export default function RepoWikiPage() {
           } catch (e) {
             console.error('Failed to reload wiki cache after job completion:', e);
           }
+          // The cache-reload above has awaits; if the scope changed (or the
+          // reload threw after a switch) these visible resets must NOT clobber
+          // the new scope's loading state.
+          if (scopeEpochRef.current !== myEpoch) return;
           setIsLoading(false);
           setLoadingMessage(undefined);
         } else if (status.status === 'failed') {
-          if (pollingRef.current) clearInterval(pollingRef.current);
+          // This run owns the current scope (passed the epoch checks). Stop
+          // self; clear the shared ref only if it still points here.
+          clearInterval(intervalId);
+          if (pollingRef.current === intervalId) pollingRef.current = null;
           setIsLoading(false);
           setError(status.error || 'Context generation failed');
           setLoadingMessage(undefined);
         } else if (status.status === 'cancelled') {
-          if (pollingRef.current) clearInterval(pollingRef.current);
+          clearInterval(intervalId);
+          if (pollingRef.current === intervalId) pollingRef.current = null;
           setIsLoading(false);
           setLoadingMessage(undefined);
         }
@@ -695,11 +770,16 @@ export default function RepoWikiPage() {
         console.error('Polling error:', pollError);
       }
     }, 2000);
-    // branch / branchOverride are read by the completion branch-mismatch
-    // guard — must be deps or a URL ?branch= change leaves a stale closure
-    // that could render the wrong-branch wiki. applyCachedGenerationSettings
-    // is a stable useCallback (restores filters on completion).
-  }, [currentPageId, branch, branchOverride, applyCachedGenerationSettings]);
+    // Publish this run's interval as the current one so the scope-reset effect
+    // (and unmount cleanup) can tear it down. Stale ticks never touch this ref
+    // — they clear their own local intervalId only.
+    pollingRef.current = intervalId;
+    // Stale-apply protection now flows through `scopeEpochRef` (a ref), and
+    // the branch-mismatch error reads `branchIntentRef.current` (a ref), so
+    // neither `branch` nor `branchOverride` needs to be a dep — the poller
+    // captures its scope epoch at start and drops results once the epoch
+    // moves. applyCachedGenerationSettings is a stable useCallback.
+  }, [currentPageId, applyCachedGenerationSettings]);
 
   // Backend-driven context generation
   const startBackendGeneration = useCallback(async (
@@ -709,7 +789,7 @@ export default function RepoWikiPage() {
     setIsLoading(true);
     setError(null);
     setLoadingMessage('Starting context generation...');
-    const startedBranch = branchIntentRef.current;  // requested branch at op start
+    const myEpoch = scopeEpochRef.current;  // scope captured at op start
 
     // Use explicit overrides when provided (avoids stale-state race from modal)
     const effExcludedDirs  = filterOverrides ? filterOverrides.excludedDirs  : modelExcludedDirs;
@@ -733,6 +813,10 @@ export default function RepoWikiPage() {
         requestBody.repo_url = repoUrl;
       }
       if (branchOverride) requestBody.branch = branchOverride;
+      // Subfolder is read-only at regen — it comes from the URL (the wiki's
+      // stored identity), never from an editable field. Empty ⇒ omitted so
+      // the whole-repo generate body is byte-identical.
+      if (subfolder) requestBody.subfolder = subfolder;
       if (currentToken) requestBody.token = currentToken;
       if (effExcludedDirs)  requestBody.excluded_dirs  = effExcludedDirs;
       if (effExcludedFiles) requestBody.excluded_files = effExcludedFiles;
@@ -764,7 +848,7 @@ export default function RepoWikiPage() {
       // whether to view the existing job or cancel and start fresh.
       if (response.status === 409) {
         const body = await response.json().catch(() => ({}));
-        if (branchIntentRef.current !== startedBranch) return; // branch changed mid-await
+        if (scopeEpochRef.current !== myEpoch) return; // scope changed mid-await
         const detail = body?.detail ?? {};
         if (detail?.error === 'idempotency_conflict' && detail?.existing_job_id) {
           setIdempotencyConflict({
@@ -783,10 +867,10 @@ export default function RepoWikiPage() {
       }
 
       const { job_id } = await response.json();
-      // Branch flipped while this generate request was in flight → this job
-      // is for the old branch. Don't attach polling under the new branch URL;
-      // the reload starts/attaches the correct-branch job.
-      if (branchIntentRef.current !== startedBranch) {
+      // Scope flipped while this generate request was in flight → this job is
+      // for the old scope. Don't attach polling under the new scope's URL;
+      // the reload starts/attaches the correct-scope job.
+      if (scopeEpochRef.current !== myEpoch) {
         setIsLoading(false);
         setLoadingMessage(undefined);
         return;
@@ -799,7 +883,7 @@ export default function RepoWikiPage() {
       setError(err instanceof Error ? err.message : 'Failed to start generation');
       setIsLoading(false);
     }
-  }, [effectiveRepoInfo, language, currentToken, branchOverride,
+  }, [effectiveRepoInfo, language, currentToken, branchOverride, subfolder,
       modelExcludedDirs, modelExcludedFiles, modelIncludedDirs, modelIncludedFiles,
       guidanceText, guidanceFileText, startJobPolling]);
 
@@ -965,6 +1049,10 @@ export default function RepoWikiPage() {
           repo: effectiveRepoInfo.repo,
           language,
           branch: overrideB || null,
+          // Subfolder is fixed for this wiki (read-only at regen) — pass it
+          // so canonical resolution stays on the scoped identity. Empty ⇒
+          // omitted (whole-repo, unchanged).
+          ...(subfolder ? { subfolder } : {}),
           repo_url: effectiveRepoInfo.type === 'local'
             ? null
             : getRepoUrl(effectiveRepoInfo),
@@ -1006,7 +1094,7 @@ export default function RepoWikiPage() {
     setEmbeddingError(false);
 
     await startBackendGeneration(true, filterOverrides);
-  }, [effectiveRepoInfo, language, branch, branchOverride,
+  }, [effectiveRepoInfo, language, branch, branchOverride, subfolder,
       searchParams, router, startBackendGeneration]);
 
   // All preconditions required before auto-starting generation.
@@ -1040,10 +1128,12 @@ export default function RepoWikiPage() {
     }
     if (effectRan.current === false) {
       effectRan.current = true; // Set to true immediately to prevent re-entry due to StrictMode
-      loadedForBranchRef.current = (branch ?? '').trim(); // record loaded branch
+      // Record the composite (branch, subfolder) scope this load is for, so
+      // a later change to EITHER triggers a reset+reload.
+      loadedForScopeRef.current = `${(branch ?? '').trim()}\x00${subfolder}`;
 
       const loadData = async () => {
-        const startedBranch = branchIntentRef.current;  // requested branch at op start
+        const myEpoch = scopeEpochRef.current;  // scope captured at op start
         // Try loading from server-side cache first
         setLoadingMessage(messages.loading?.fetchingCache || 'Checking for cached context...');
         try {
@@ -1058,12 +1148,15 @@ export default function RepoWikiPage() {
           // one cache slot and silently overwrite each other.
           const reqB = (branch ?? '').trim();
           if (reqB) params.set('branch', reqB);
+          // Subfolder scope: empty ⇒ no param (whole-repo cache lookup,
+          // byte-identical). Non-empty resolves the scoped storage dir.
+          if (subfolder) params.set('subfolder', subfolder);
           const response = await fetch(`/api/wiki_cache?${params.toString()}`);
-          if (branchIntentRef.current !== startedBranch) return; // branch changed mid-await
+          if (scopeEpochRef.current !== myEpoch) return; // scope changed mid-await
 
           if (response.ok) {
             const cachedData = await response.json(); // Returns null if no cache
-            if (branchIntentRef.current !== startedBranch) return; // branch changed mid-await
+            if (scopeEpochRef.current !== myEpoch) return; // scope changed mid-await
             if (cachedData && cachedData.wiki_structure && cachedData.generated_pages && Object.keys(cachedData.generated_pages).length > 0) {
               // Branch-mismatch guard (UX invariant: a branch mismatch is a
               // blocking error, never a silent banner). If the user asked for
@@ -1232,6 +1325,7 @@ export default function RepoWikiPage() {
             } else if (cachedData) {
               // Wiki directory exists but has no completed pages (incomplete/corrupted generation).
               // Don't auto-trigger a new job — open the modal so the user can choose to regenerate.
+              if (scopeEpochRef.current !== myEpoch) return; // scope changed → don't apply
               console.log('Wiki exists on disk but has no completed pages. Opening regeneration modal.');
               // Restore filters if present
               applyCachedGenerationSettings(cachedData);
@@ -1270,20 +1364,25 @@ export default function RepoWikiPage() {
           if (activeRes.ok) {
             const jobs: Array<{
               job_id: string; status: string; job_type: string;
-              params?: { branch?: string | null };
+              params?: { branch?: string | null; subfolder?: string | null };
             }> = await activeRes.json();
-            if (branchIntentRef.current !== startedBranch) return; // branch changed mid-await
+            if (scopeEpochRef.current !== myEpoch) return; // scope changed mid-await
             const reqBranch = branchIntentRef.current;
             const active = jobs.find(
               j => j.job_type === 'GENERATE_WIKI' &&
                    ['PENDING', 'RUNNING', 'RATE_LIMITED'].includes(j.status) &&
-                   // Branch-aware attach: only latch onto a job whose branch
-                   // matches the request. Attaching to a different-branch job
-                   // would show the wrong codebase's wiki (silent
-                   // contradiction). If no specific branch was requested, any
-                   // active job for this repo is acceptable.
+                   // Scope-aware attach: only latch onto a job whose (branch,
+                   // subfolder) matches the CURRENT scope. Attaching to a
+                   // different-branch OR different-subfolder job would show the
+                   // wrong codebase's wiki (silent contradiction). The backend
+                   // omits subfolder from whole-repo job params, so compare
+                   // against '' there. effectiveRepoKey already folds the
+                   // subfolder into its hash, so jobs returned for THIS key are
+                   // normally same-scope; this is defense-in-depth against a
+                   // stale (old-scope) effectiveRepoKey during a transition.
                    (!reqBranch ||
-                    (j.params?.branch ?? '').trim() === reqBranch),
+                    (j.params?.branch ?? '').trim() === reqBranch) &&
+                   (j.params?.subfolder ?? '').trim() === subfolder,
             );
             if (active) {
               console.log('Attaching to active generation job:', active.job_id);
@@ -1302,9 +1401,9 @@ export default function RepoWikiPage() {
           return;
         }
 
-        // Final epoch gate: never start an old-branch generation after a
-        // branch flip (the reload will start the correct-branch one).
-        if (branchIntentRef.current !== startedBranch) return;
+        // Final epoch gate: never start an old-scope generation after a
+        // branch/subfolder flip (the reload will start the correct one).
+        if (scopeEpochRef.current !== myEpoch) return;
         console.log('Starting backend context generation');
         startBackendGeneration();
       };
@@ -1315,23 +1414,65 @@ export default function RepoWikiPage() {
       console.log('Skipping duplicate repository fetch/cache check');
     }
 
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   // reloadNonce is bumped by the branch-change effect to re-run this
-  // one-shot loader for the new branch.
+  // one-shot loader for the new branch. subfolder/branch are part of the
+  // URL identity and a change to either remounts or trips the branch-change
+  // reset (which bumps reloadNonce), so they are intentionally omitted here.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reloadNonce, effectiveRepoInfo, effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, language, messages.loading?.fetchingCache, startBackendGeneration, startJobPolling, applyCachedGenerationSettings]);
 
   // Load stored guidance for this repo identity (any repo type).
   useEffect(() => {
     if (!effectiveRepoInfo.owner || !effectiveRepoInfo.repo || !effectiveRepoInfo.type) return;
-    const qs = new URLSearchParams({
+    const sp = new URLSearchParams({
       owner: effectiveRepoInfo.owner,
       repo: effectiveRepoInfo.repo,
       repo_type: effectiveRepoInfo.type,
-    }).toString();
-    fetch(`/api/wiki/guidance?${qs}`)
-      .then(r => r.ok ? r.json() : null)
-      .then(d => {
-        if (!d) return;
+    });
+    // Guidance is per-wiki-identity. For a SUBFOLDER wiki we must scope by
+    // (branch, subfolder) — the backend requires `branch` when `subfolder`
+    // is set (400 otherwise), and an unscoped read would return the WRONG
+    // (legacy whole-repo) guidance. So for a scoped wiki we send branch +
+    // subfolder, and if the branch isn't resolved yet we SKIP the call
+    // entirely (never issue a legacy unscoped read for a scoped wiki). The
+    // branch deps below re-run this effect once the branch is known.
+    // For the whole repo we send NEITHER (the legacy repo-level path —
+    // byte-identical to today, no regression).
+    const reqB = (branchOverride ?? branch ?? '').trim();
+    if (subfolder) {
+      if (!reqB) return;   // scoped wiki, branch not resolved yet → wait
+      sp.set('branch', reqB);
+      sp.set('subfolder', subfolder);
+    }
+    // Dedupe: claim this exact identity synchronously so a re-render during
+    // the async window can't spawn a duplicate fetch. The branch component is
+    // only part of the key for a scoped wiki, so a branch edit on a
+    // WHOLE-REPO wiki (legacy/branch-agnostic guidance) does NOT re-fetch —
+    // no per-keystroke refetch loop. CRITICAL: the claim is rolled back to
+    // null on EVERY non-success path (non-2xx, no data, cancelled, error,
+    // cleanup) so the key stays pinned ONLY after a successful apply — a
+    // failed/cancelled/scope-changed load never permanently skips a retry.
+    const loadKey = `${effectiveRepoInfo.owner}\x00${effectiveRepoInfo.repo}\x00${effectiveRepoInfo.type}\x00${subfolder ? reqB : ''}\x00${subfolder}`;
+    if (guidanceLoadedKeyRef.current === loadKey) return;
+    guidanceLoadedKeyRef.current = loadKey;          // claim (in-flight)
+    const releaseClaim = () => {
+      if (guidanceLoadedKeyRef.current === loadKey) guidanceLoadedKeyRef.current = null;
+    };
+
+    let cancelled = false;
+    const myEpoch = scopeEpochRef.current;  // scope captured at op start
+    const qs = sp.toString();
+    (async () => {
+      try {
+        const r = await fetch(`/api/wiki/guidance?${qs}`);
+        // Drop (and un-pin) if scope changed mid-flight or the response is
+        // non-ok — so the next run re-fetches this identity.
+        if (cancelled || scopeEpochRef.current !== myEpoch) { releaseClaim(); return; }
+        if (!r.ok) { releaseClaim(); return; }
+        const d = await r.json();
+        if (cancelled || scopeEpochRef.current !== myEpoch) { releaseClaim(); return; }
+        if (!d) { releaseClaim(); return; }
+        // Success → the claim becomes the pinned key (left as-is).
         // Always track the on-disk baseline (drives dirty-state for the editor).
         setGuidanceFileText(d.text || '');
         setGuidancePath(d.path || '');
@@ -1348,29 +1489,55 @@ export default function RepoWikiPage() {
           // Empty file, no pending → clear (correct on repo switch).
           setGuidanceText('');
         }
-      })
-      .catch(e => console.warn('guidance load failed', e));
-  }, [effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type]);
+      } catch (e) {
+        releaseClaim();   // transient failure → allow a retry of this identity
+        if (cancelled) return;
+        console.warn('guidance load failed', e);
+      }
+    })();
+    // Cleanup: a scope/identity change re-runs this effect; release the claim
+    // so the new run isn't blocked, and flip cancelled so the in-flight apply
+    // is dropped.
+    return () => { cancelled = true; releaseClaim(); };
+  }, [effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, subfolder, branch, branchOverride]);
 
   const saveGuidance = useCallback(async () => {
     setGuidanceBusy(true);
     try {
+      const body: Record<string, unknown> = {
+        owner: effectiveRepoInfo.owner,
+        repo: effectiveRepoInfo.repo,
+        repo_type: effectiveRepoInfo.type,
+        text: guidanceText,
+      };
+      // Scope the SAVE to the subfolder wiki's identity (branch + subfolder)
+      // so it doesn't overwrite the whole-repo / legacy guidance file. A
+      // scoped wiki MUST carry a branch — if it isn't resolved yet, refuse
+      // rather than fall back to a legacy unscoped write (which would
+      // clobber the wrong file). Empty subfolder ⇒ neither field sent
+      // (legacy path, byte-identical).
+      if (subfolder) {
+        const reqB = (branchOverride ?? branch ?? '').trim();
+        if (!reqB) {
+          throw new Error(
+            'Cannot save subfolder-scoped guidance until the branch is ' +
+            'resolved. Retry in a moment.',
+          );
+        }
+        body.branch = reqB;
+        body.subfolder = subfolder;
+      }
       const res = await fetch('/api/wiki/guidance', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          owner: effectiveRepoInfo.owner,
-          repo: effectiveRepoInfo.repo,
-          repo_type: effectiveRepoInfo.type,
-          text: guidanceText,
-        }),
+        body: JSON.stringify(body),
       });
       if (!res.ok) throw new Error(`save failed: ${res.status}`);
       setGuidanceFileText(guidanceText);
     } finally {
       setGuidanceBusy(false);
     }
-  }, [effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, guidanceText]);
+  }, [effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, guidanceText, subfolder, branch, branchOverride]);
 
 
 
@@ -1684,6 +1851,10 @@ export default function RepoWikiPage() {
         repositoryType={effectiveRepoInfo.type as 'github' | 'gitlab' | 'bitbucket'}
         branch={branchOverride}
         onBranchChange={setBranchOverride}
+        // Subfolder is part of identity and READ-ONLY (you can't change a
+        // wiki's subfolder any more than its branch). Displayed only — never
+        // an editable input. Empty ⇒ nothing subfolder-related renders.
+        subfolder={subfolder}
         authRequired={authRequired}
         authCode={authCode}                 setAuthCode={setAuthCode}
         isAuthLoading={isAuthLoading}

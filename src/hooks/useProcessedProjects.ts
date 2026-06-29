@@ -16,6 +16,8 @@ export interface ProcessedProject {
   repo_type: string;
   submittedAt: number;
   language: string;
+  // P5: subfolder scope ('' / null ⇒ whole-repo wiki, else the scoped folder).
+  subfolder?: string | null;
   repo_url?: string;
   local_path?: string;
   auto_update?: AutoUpdateStatus | null;
