@@ -313,15 +313,24 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
         if not repo_path:
             raise ValueError("No repo_url or local_path provided")
 
-        # Resolve repo-specific guidance (UI override wins, else stored file).
+        # Resolve guidance for this wiki IDENTITY (UI override wins, else stored
+        # file). Guidance is keyed per (repo, branch, subfolder), not repo-level,
+        # so branch/subfolder MUST be threaded through (docs/SUBFOLDER_WIKI §8).
+        # For a whole-repo wiki (subfolder=="") with branch set, the identity
+        # path uses scope_id(branch,"")==branch_id(branch) — a new path vs the
+        # legacy file — but read_guidance_file's whole-repo legacy fallback keeps
+        # existing repo-level guidance resolving, so generation output is
+        # unaffected; custom_guidance_save now persists per-identity.
         from api.wiki_guidance import resolve_guidance, write_guidance_file
         guidance_text = resolve_guidance(
             request.custom_guidance, request.repo_type, request.owner, request.repo,
+            branch=request.branch, subfolder=request.subfolder,
         )
         if request.custom_guidance and request.custom_guidance_save:
             try:
                 saved = write_guidance_file(
                     request.repo_type, request.owner, request.repo, request.custom_guidance,
+                    branch=request.branch, subfolder=request.subfolder,
                 )
                 logger.info(f"[{job_id}] Guidance persisted to {saved}")
             except Exception as e:

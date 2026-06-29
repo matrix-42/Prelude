@@ -614,6 +614,21 @@ async def wiki_generate(request: WikiGenerateRequest, http_request: Request):
     store = _get_store()
     params = request.model_dump(exclude_none=False)
 
+    # Subfolder scope (docs/SUBFOLDER_WIKI_DESIGN.md). Validate FIRST → 400 on an
+    # unsafe value. "" = whole repo: pop it from params so the persisted job is
+    # BYTE-IDENTICAL to pre-feature jobs (subfolder is also excluded from
+    # params_hash; the repo_key carries the identity). Non-empty: persist the
+    # normalized value so the handler roots generation there.
+    from api.job_model import normalize_subfolder
+    try:
+        _sub = normalize_subfolder(request.subfolder)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if _sub:
+        params["subfolder"] = _sub
+    else:
+        params.pop("subfolder", None)
+
     # Phase 3: resolve the CANONICAL branch (D3 — repo's real default,
     # never assume 'main'). Persist into params.branch and into the
     # repo_key so two branches of the same repo coexist as DISTINCT
@@ -630,19 +645,21 @@ async def wiki_generate(request: WikiGenerateRequest, http_request: Request):
     except BranchResolutionError as e:
         raise HTTPException(status_code=400, detail=str(e))
     params["branch"] = canonical_branch
+    # repo_key folds (branch, subfolder) into the identity segment so the
+    # whole-repo wiki and a subfolder wiki of the same repo+branch are DISTINCT
+    # jobs/cache/secret scopes (no idempotency collision between them).
     repo_key = make_repo_key(
         request.repo_type, request.owner, request.repo, request.language,
-        canonical_branch,
+        canonical_branch, _sub,
     )
 
     # force_rebuild is a one-shot pre-job operation: purge artifacts now,
     # then drop the flag before storing params so resume/retry never re-purges.
     if params.pop("force_rebuild", False):
-        from api.jobs.generate_wiki import _purge_repo_artifacts
-        _purge_repo_artifacts(
-            request.repo_type, request.owner, request.repo, request.language,
-            canonical_branch,  # Phase 3: branch-aware purge
-        )
+        from api.jobs.generate_wiki import _purge_repo_artifacts_by_key
+        # Purge the dir resolved straight from repo_key (already folds in branch
+        # + subfolder) — scoped wikis purge their own dir, never a sibling's.
+        _purge_repo_artifacts_by_key(repo_key)
 
     # T1: never persist the raw token in jobs.db params. If a token was
     # supplied, encrypt it via the secret store and save under repo_key;
@@ -696,6 +713,7 @@ async def wiki_generate(request: WikiGenerateRequest, http_request: Request):
             "included_files": request.included_files or "",
         },
         canonical_branch,  # Phase 3: branch-aware filter dir
+        _sub,              # scoped: filters land in this identity's dir
     )
 
     await audit.record(store, action=audit.A.WIKI_GENERATE, request=http_request,
@@ -1145,6 +1163,20 @@ async def trigger_job(job_type: str, body: _TriggerBody, http_request: Request =
     merged_params = {
         **derived, **history_params, **saved_params, **(body.params or {}),
     }
+    # Subfolder scope (docs/SUBFOLDER_WIKI_DESIGN.md): fold the (already-validated
+    # at onboarding) subfolder into the effective repo_key so a scoped wiki's
+    # retry/trigger targets its OWN identity, not the whole-repo one. Normalize
+    # defensively (400 on a corrupt stored value); "" → pop so the persisted
+    # job stays byte-identical to a pre-feature one.
+    from api.job_model import normalize_subfolder as _norm_sub
+    try:
+        _sub = _norm_sub(merged_params.get("subfolder", ""))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if _sub:
+        merged_params["subfolder"] = _sub
+    else:
+        merged_params.pop("subfolder", None)
     # Phase 3: ensure the canonical branch is present and the effective
     # repo_key reflects it. If the caller passed body.repo_key as the
     # legacy 4-part shape and the params resolve a branch, normalize the
@@ -1168,7 +1200,12 @@ async def trigger_job(job_type: str, body: _TriggerBody, http_request: Request =
                     "Re-onboard the repo so its branch is recorded."
                 ),
             )
-        # If body.repo_key is already 5-part, trust it; otherwise rebuild.
+        # The perimeter `_require_5part_repo_key` already rejects 4-part keys, so
+        # this rebuild branch is defensive only. The 5-part key is trusted as-is
+        # — its subfolder is hashed into the identity segment. STALE_UPDATE
+        # subfolder SCOPING (params + storage) is handled in P6; here we neither
+        # rebuild nor re-derive it. The force_rebuild purge below resolves the
+        # dir straight from the (trusted) key, so it can never mis-scope.
         if _try_split_5part(body.repo_key) is None:
             try:
                 rt, ow, rp, lg = parse_repo_key(body.repo_key)
@@ -1196,12 +1233,15 @@ async def trigger_job(job_type: str, body: _TriggerBody, http_request: Request =
             raise HTTPException(status_code=400, detail=str(e))
         merged_params["branch"] = canonical
         # `_mk` was imported above (top of effective_repo_key block).
+        # Fold in the subfolder scope so a scoped GENERATE_WIKI retry rebuilds
+        # its OWN 5-part key, not the whole-repo one.
         effective_repo_key = _mk(
             merged_params.get("repo_type", ""),
             merged_params.get("owner", ""),
             merged_params.get("repo", ""),
             merged_params.get("language", "en"),
             canonical,
+            _sub,
         )
     # T1: never persist a token via this path. If one slipped in (body /
     # schedule / legacy history), encrypt+store under repo_key and strip
@@ -1251,11 +1291,12 @@ async def trigger_job(job_type: str, body: _TriggerBody, http_request: Request =
                                        completed_at=_now_aware())
             except Exception:
                 pass
-        from api.jobs.generate_wiki import _purge_repo_artifacts
+        from api.jobs.generate_wiki import _purge_repo_artifacts_by_key
         try:
-            rt, ow, rp, lg = parse_repo_key(effective_repo_key)
-            # Phase 3: purge branch-aware path; canonical resolved above.
-            _purge_repo_artifacts(rt, ow, rp, lg, merged_params.get("branch"))
+            # Purge the dir resolved straight from the effective 5-part key, so
+            # a scoped wiki purges its OWN dir and can never mis-scope (the
+            # subfolder is hashed into the key — no re-derivation needed).
+            _purge_repo_artifacts_by_key(effective_repo_key)
         except Exception:
             pass  # malformed repo_key — let the handler surface the error
 
@@ -1582,7 +1623,8 @@ def _job_to_dict(job) -> dict:
 
 from pydantic import BaseModel as _GBaseModel
 from api.wiki_guidance import (
-    read_guidance_file, write_guidance_file, guidance_file_path, MAX_GUIDANCE_BYTES,
+    read_guidance_file, write_guidance_file, guidance_file_path, guidance_exists,
+    MAX_GUIDANCE_BYTES,
 )
 
 
@@ -1591,34 +1633,70 @@ class GuidanceSaveRequest(_GBaseModel):
     repo: str
     repo_type: str
     text: str
+    # Wiki-identity dimensions (docs/SUBFOLDER_WIKI_DESIGN.md §8). Omitted →
+    # legacy repo-level path (current behavior, byte-identical).
+    branch: Optional[str] = None
+    subfolder: str = ""
 
 
 @app.get("/api/wiki/guidance")
-async def wiki_guidance_get(owner: str, repo: str, repo_type: str):
-    """Read stored guidance for the given repo identity."""
+async def wiki_guidance_get(owner: str, repo: str, repo_type: str,
+                            branch: Optional[str] = None, subfolder: str = ""):
+    """Read stored guidance for a wiki identity.
+
+    `branch`/`subfolder` are optional: omitted → legacy repo-level path (current
+    behavior); given → the identity path (whole-repo falls back to legacy).
+    """
     if not (owner and repo and repo_type):
         raise HTTPException(status_code=400, detail="owner, repo, and repo_type required")
-    text = read_guidance_file(repo_type, owner, repo)
-    path = str(guidance_file_path(repo_type, owner, repo))
-    return {"text": text, "path": path, "exists": bool(text)}
+    from api.job_model import normalize_subfolder
+    try:
+        _sub_norm = normalize_subfolder(subfolder)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if _sub_norm and not branch:
+        raise HTTPException(
+            status_code=400,
+            detail="subfolder requires branch (identity = branch + subfolder)")
+    text = read_guidance_file(repo_type, owner, repo, branch, subfolder)
+    path = str(guidance_file_path(repo_type, owner, repo, branch, subfolder))
+    # `exists` reflects actual file presence (identity, or whole-repo legacy
+    # fallback) — NOT bool(text), so a present-but-empty (cleared) file reports
+    # exists=True and a legacy-fallback read isn't reported against an absent
+    # identity path.
+    exists = guidance_exists(repo_type, owner, repo, branch, subfolder)
+    return {"text": text, "path": path, "exists": exists}
 
 
 @app.post("/api/wiki/guidance")
 async def wiki_guidance_save(body: GuidanceSaveRequest, request: Request = None):
-    """Save stored guidance for the given repo identity."""
+    """Save stored guidance for a wiki identity.
+
+    `branch`/`subfolder` omitted → legacy repo-level path (current behavior).
+    """
     if not (body.owner and body.repo and body.repo_type):
         raise HTTPException(status_code=400, detail="owner, repo, and repo_type required")
     if len(body.text.encode("utf-8")) > MAX_GUIDANCE_BYTES:
         raise HTTPException(status_code=400, detail=f"Guidance exceeds {MAX_GUIDANCE_BYTES} bytes")
+    from api.job_model import normalize_subfolder
     try:
-        path = write_guidance_file(body.repo_type, body.owner, body.repo, body.text)
+        _sub_norm = normalize_subfolder(body.subfolder)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if _sub_norm and not body.branch:
+        raise HTTPException(
+            status_code=400,
+            detail="subfolder requires branch (identity = branch + subfolder)")
+    try:
+        path = write_guidance_file(body.repo_type, body.owner, body.repo, body.text,
+                                   branch=body.branch, subfolder=body.subfolder)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save: {e}")
-    # Guidance is repo-level (no branch) → no 5-part repo_key; identify by path.
     await audit.record(store=_get_store(), action=audit.A.GUIDANCE_SAVE,
                        request=request, target=f"{body.owner}/{body.repo}",
                        detail={"owner": body.owner, "repo": body.repo,
                                "repo_type": body.repo_type,
+                               "branch": body.branch, "subfolder": body.subfolder,
                                "bytes": len(body.text.encode("utf-8"))})
     return {"status": "saved", "path": str(path), "bytes": len(body.text.encode("utf-8"))}
 

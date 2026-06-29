@@ -311,6 +311,263 @@ async def test_two_branches_same_repo_get_distinct_job_ids(
         proceed.set()
 
 
+# ---------------------------------------------------------------------------
+# Subfolder scope (docs/SUBFOLDER_WIKI_DESIGN.md): the generate endpoint folds
+# subfolder into repo_key so whole-repo and subfolder wikis of the SAME
+# repo+branch are distinct jobs (no idempotency collision), while a whole-repo
+# job stays byte-identical to a pre-feature job.
+# ---------------------------------------------------------------------------
+
+async def test_root_and_subfolder_same_branch_are_distinct_jobs(
+    lifespan_client, monkeypatch,
+):
+    """POST whole-repo then a subfolder of the SAME repo+branch → two distinct
+    jobs (NOT a 409), and the subfolder is hashed into the repo_key segment."""
+    client = lifespan_client["client"]
+    app = lifespan_client["app"]
+    store = app.state.store
+    _stub_branch_validation_ok(monkeypatch)
+
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def stub(job: PreludeJob, _store):
+        started.set()
+        await proceed.wait()
+    _install(app, stub)
+
+    a = await client.post(
+        "/api/wiki/generate", json={**BASE_REQUEST, "branch": "main"},
+    )
+    assert a.status_code == 200, a.text
+    # Let the first job start running so the second can be created concurrently
+    # (the executor runs one LLM job at a time; we only need both ROWS created).
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    b = await client.post(
+        "/api/wiki/generate",
+        json={**BASE_REQUEST, "branch": "main", "subfolder": "fortincm"},
+    )
+    try:
+        assert b.status_code == 200, b.text          # distinct identity → no 409
+        a_id, b_id = a.json()["job_id"], b.json()["job_id"]
+        assert a_id != b_id
+
+        root_rk = make_repo_key("github", "alice", "myrepo", "en", "main")
+        sub_rk = make_repo_key("github", "alice", "myrepo", "en", "main", "fortincm")
+        assert root_rk != sub_rk                     # subfolder changes the key
+        # Each job row was created under its own scoped repo_key.
+        ja, jb = await store.get_job(a_id), await store.get_job(b_id)
+        assert ja.repo_key == root_rk
+        assert jb.repo_key == sub_rk
+    finally:
+        proceed.set()
+
+
+async def test_whole_repo_job_params_omit_subfolder_key(
+    lifespan_client, monkeypatch,
+):
+    """A whole-repo (subfolder defaulted) job is BYTE-IDENTICAL to a pre-feature
+    job: its persisted params carry NO 'subfolder' key, and its repo_key equals
+    the plain branch-keyed key."""
+    client = lifespan_client["client"]
+    app = lifespan_client["app"]
+    _stub_branch_validation_ok(monkeypatch)
+
+    captured: dict = {}
+    proceed = asyncio.Event()
+
+    async def stub(job: PreludeJob, _store):
+        captured["job"] = job
+        await proceed.wait()
+    _install(app, stub)
+
+    resp = await client.post("/api/wiki/generate", json={**BASE_REQUEST, "branch": "main"})
+    try:
+        assert resp.status_code == 200, resp.text
+        await _wait_for(lambda: "job" in captured, timeout=3.0)
+        job = captured["job"]
+        assert job.repo_key == make_repo_key("github", "alice", "myrepo", "en", "main")
+        # No 'subfolder' key persisted for the whole-repo job.
+        assert "subfolder" not in json.loads(job.params)
+    finally:
+        proceed.set()
+
+
+async def test_subfolder_job_persists_normalized_subfolder(
+    lifespan_client, monkeypatch,
+):
+    """A subfolder job persists the NORMALIZED subfolder in params so the handler
+    roots generation there; an alias like 'sub/' normalizes to 'sub'."""
+    client = lifespan_client["client"]
+    app = lifespan_client["app"]
+    _stub_branch_validation_ok(monkeypatch)
+
+    captured: dict = {}
+    proceed = asyncio.Event()
+
+    async def stub(job: PreludeJob, _store):
+        captured["job"] = job
+        await proceed.wait()
+    _install(app, stub)
+
+    resp = await client.post(
+        "/api/wiki/generate",
+        json={**BASE_REQUEST, "branch": "main", "subfolder": "fortincm/"},
+    )
+    try:
+        assert resp.status_code == 200, resp.text
+        await _wait_for(lambda: "job" in captured, timeout=3.0)
+        job = captured["job"]
+        assert json.loads(job.params)["subfolder"] == "fortincm"  # normalized
+        assert job.repo_key == make_repo_key(
+            "github", "alice", "myrepo", "en", "main", "fortincm")
+    finally:
+        proceed.set()
+
+
+async def test_unsafe_subfolder_rejected_400(lifespan_client, monkeypatch):
+    """An unsafe subfolder (path traversal) is rejected with 400 BEFORE any job
+    is created or any side effect occurs."""
+    client = lifespan_client["client"]
+    app = lifespan_client["app"]
+    _stub_branch_validation_ok(monkeypatch)
+
+    async def stub(_job, _store):  # must never run
+        raise AssertionError("handler ran for an unsafe subfolder")
+    _install(app, stub)
+
+    resp = await client.post(
+        "/api/wiki/generate",
+        json={**BASE_REQUEST, "branch": "main", "subfolder": "../../etc"},
+    )
+    assert resp.status_code == 400, resp.text
+    assert ".." in resp.text or "subfolder" in resp.text.lower()
+
+
+async def test_trigger_generate_scoped_key_includes_subfolder(
+    lifespan_client, monkeypatch,
+):
+    """The /api/jobs/trigger/GENERATE_WIKI retry path rebuilds the 5-part key
+    from params — it MUST fold the subfolder back in so a scoped wiki's retry
+    targets its own identity, not the whole-repo one."""
+    client = lifespan_client["client"]
+    app = lifespan_client["app"]
+    _stub_branch_validation_ok(monkeypatch)
+
+    captured: dict = {}
+    proceed = asyncio.Event()
+
+    async def stub(job: PreludeJob, _store):
+        captured["repo_key"] = job.repo_key
+        captured["params"] = json.loads(job.params or "{}")
+        await proceed.wait()
+    _install(app, stub)
+
+    sub_key = make_repo_key("github", "alice", "myrepo", "en", "main", "fortincm")
+    resp = await client.post(
+        "/api/jobs/trigger/GENERATE_WIKI",
+        json={"repo_key": sub_key, "params": {
+            "repo_type": "github", "owner": "alice", "repo": "myrepo",
+            "language": "en", "branch": "main", "subfolder": "fortincm",
+            "repo_url": "https://github.com/alice/myrepo.git",
+        }},
+    )
+    try:
+        assert resp.status_code == 200, resp.text
+        await _wait_for(lambda: "repo_key" in captured, timeout=3.0)
+        # The job runs under the SCOPED key (subfolder folded in), not whole-repo.
+        assert captured["repo_key"] == sub_key
+        assert captured["repo_key"] != make_repo_key(
+            "github", "alice", "myrepo", "en", "main")
+        assert captured["params"]["subfolder"] == "fortincm"
+    finally:
+        proceed.set()
+
+
+async def test_trigger_stale_update_force_rebuild_purges_only_scoped_dir(
+    lifespan_client, monkeypatch, tmp_path,
+):
+    """force_rebuild on a STALE_UPDATE trigger with a SCOPED 5-part key purges
+    ONLY that key's dir (resolved straight from the key), never the whole-repo
+    sibling — closes the key/scope divergence (Codex D). The subfolder is hashed
+    into the key, so the purge derives the dir from the key, not from params."""
+    from pathlib import Path
+    from api import wiki_storage
+    from api import jobs as jobs_pkg
+
+    client = lifespan_client["client"]
+
+    captured: dict = {}
+
+    async def stub(job, _store):
+        captured["repo_key"] = job.repo_key  # records the key the job runs under
+    jobs_pkg.JOB_HANDLERS[JobType.STALE_UPDATE] = stub
+
+    # Seed BOTH the whole-repo and the scoped wiki dirs, each with a marker.
+    root_dir = Path(wiki_storage.get_storage_dir(
+        "alice", "myrepo", "github", "en", "main"))
+    sub_dir = Path(wiki_storage.get_storage_dir(
+        "alice", "myrepo", "github", "en", "main", "fortincm"))
+    root_dir.mkdir(parents=True, exist_ok=True)
+    (root_dir / "marker.txt").write_text("root", encoding="utf-8")
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    (sub_dir / "marker.txt").write_text("sub", encoding="utf-8")
+    sub_key = make_repo_key("github", "alice", "myrepo", "en", "main", "fortincm")
+
+    resp = await client.post("/api/jobs/trigger/STALE_UPDATE", json={
+        "repo_key": sub_key, "force_rebuild": True,
+        "params": {"repo_type": "github", "owner": "alice", "repo": "myrepo",
+                   "language": "en", "branch": "main"}})
+    assert resp.status_code == 200, resp.text
+
+    # The purge runs synchronously in the endpoint (before create_job): the
+    # SCOPED dir's marker is gone; the whole-repo dir is untouched.
+    assert not (sub_dir / "marker.txt").exists(), "scoped dir was not purged"
+    assert (root_dir / "marker.txt").read_text(encoding="utf-8") == "root", \
+        "whole-repo dir was wrongly purged"
+
+    # And the job runs under the scoped key.
+    await _wait_for(lambda: "repo_key" in captured, timeout=3.0)
+    assert captured["repo_key"] == sub_key
+
+
+async def test_trigger_generate_whole_repo_key_omits_subfolder(
+    lifespan_client, monkeypatch,
+):
+    """A whole-repo trigger (no subfolder in params) rebuilds the plain branch
+    key and persists NO 'subfolder' key — byte-identical to pre-feature."""
+    client = lifespan_client["client"]
+    app = lifespan_client["app"]
+    _stub_branch_validation_ok(monkeypatch)
+
+    captured: dict = {}
+    proceed = asyncio.Event()
+
+    async def stub(job: PreludeJob, _store):
+        captured["repo_key"] = job.repo_key
+        captured["params"] = json.loads(job.params or "{}")
+        await proceed.wait()
+    _install(app, stub)
+
+    root_key = make_repo_key("github", "alice", "myrepo", "en", "main")
+    resp = await client.post(
+        "/api/jobs/trigger/GENERATE_WIKI",
+        json={"repo_key": root_key, "params": {
+            "repo_type": "github", "owner": "alice", "repo": "myrepo",
+            "language": "en", "branch": "main",
+            "repo_url": "https://github.com/alice/myrepo.git",
+        }},
+    )
+    try:
+        assert resp.status_code == 200, resp.text
+        await _wait_for(lambda: "repo_key" in captured, timeout=3.0)
+        assert captured["repo_key"] == root_key
+        assert "subfolder" not in captured["params"]
+    finally:
+        proceed.set()
+
+
 async def test_same_branch_same_params_returns_existing_job(
     lifespan_client, monkeypatch,
 ):

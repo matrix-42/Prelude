@@ -219,19 +219,41 @@ def _new_legacy_id() -> str:
 
 def _purge_repo_artifacts(
     repo_type: str, owner: str, repo: str, language: str,
-    branch: Optional[str] = None,
+    branch: Optional[str] = None, subfolder: str = "",
 ) -> None:
     """Delete and recreate the wiki output directory for a repo.
 
     Idempotent — a missing directory is not an error. Called by
     handle_generate_wiki when force_rebuild=True is in job params.
     Phase 3: branch-aware — only purges the (repo, branch) wiki, never
-    a sibling branch.
+    a sibling branch. `subfolder` (default '') scopes the identity dir so a
+    whole-repo regen never purges a subfolder wiki (or vice versa).
     """
     import os
     import shutil
     from api import wiki_storage
-    storage_dir = wiki_storage.get_storage_dir(owner, repo, repo_type, language, branch)
+    storage_dir = wiki_storage.get_storage_dir(
+        owner, repo, repo_type, language, branch, subfolder)
+    if os.path.isdir(storage_dir):
+        shutil.rmtree(storage_dir, ignore_errors=False)
+        logger.info(f"force_rebuild: purged {storage_dir}")
+    os.makedirs(storage_dir, exist_ok=True)
+
+
+def _purge_repo_artifacts_by_key(repo_key: str) -> None:
+    """Delete and recreate the wiki output dir resolved DIRECTLY from a 5-part
+    wiki key (`get_storage_dir_by_key`).
+
+    Preferred over `_purge_repo_artifacts` wherever the caller holds the exact
+    `repo_key`: the subfolder is hashed into the key's identity segment and
+    cannot be reversed, so deriving the dir from the key (rather than re-deriving
+    it from a possibly-divergent (branch, subfolder) pair) guarantees the purge
+    targets exactly the wiki the key names — never a sibling scope. Idempotent.
+    """
+    import os
+    import shutil
+    from api import wiki_storage
+    storage_dir = wiki_storage.get_storage_dir_by_key(repo_key)
     if os.path.isdir(storage_dir):
         shutil.rmtree(storage_dir, ignore_errors=False)
         logger.info(f"force_rebuild: purged {storage_dir}")
