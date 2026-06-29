@@ -300,10 +300,10 @@ export function GenerationModal({
               File Filters
             </h4>
             <div className="space-y-3">
-              {filterField('gen-excl-dirs', 'Excluded directories', localExcludedDirs, setLocalExcludedDirs, 'One path per line, e.g. node_modules')}
-              {filterField('gen-excl-files', 'Excluded files', localExcludedFiles, setLocalExcludedFiles, 'One path per line')}
-              {filterField('gen-incl-dirs', 'Included directories', localIncludedDirs, setLocalIncludedDirs, 'Leave empty to include all')}
-              {filterField('gen-incl-files', 'Included files', localIncludedFiles, setLocalIncludedFiles, 'Leave empty to include all')}
+              {filterField('gen-excl-dirs', 'Excluded directories', localExcludedDirs, setLocalExcludedDirs, 'One folder NAME per line (not a path), e.g. node_modules, tests')}
+              {filterField('gen-excl-files', 'Excluded files', localExcludedFiles, setLocalExcludedFiles, 'One filename or glob per line, e.g. *.test.py, *_secret.py')}
+              {filterField('gen-incl-dirs', 'Included directories', localIncludedDirs, setLocalIncludedDirs, 'Folder NAMES, one per line; leave empty to include all')}
+              {filterField('gen-incl-files', 'Included files', localIncludedFiles, setLocalIncludedFiles, 'Filenames or globs, one per line; leave empty to include all')}
             </div>
           </div>
 
