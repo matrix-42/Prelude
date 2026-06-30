@@ -581,6 +581,10 @@ export default function RepoWikiPage() {
     setWikiStructure(undefined);
     setGeneratedPages({});
     setCurrentPageId(undefined);
+    // Reset the existing-wiki flag too: a NEW scope must not inherit a stale
+    // "wiki exists on disk" from the scope we navigated away from, or the next
+    // Generate would mis-classify a fresh onboard as a regenerate and purge.
+    setWikiExistsOnDisk(false);
     setError(null);
     setIsLoading(true);
     effectRan.current = false;             // allow the one-shot loader to re-run
@@ -832,6 +836,7 @@ export default function RepoWikiPage() {
   const startBackendGeneration = useCallback(async (
     forceRebuild?: boolean,
     filterOverrides?: { excludedDirs: string; excludedFiles: string; includedDirs: string; includedFiles: string },
+    tokenOverride?: string,
   ) => {
     setIsLoading(true);
     setError(null);
@@ -867,7 +872,12 @@ export default function RepoWikiPage() {
       // generate body stays byte-identical to the pre-feature flow.
       const genSubfolder = (subfolderOverride ?? subfolder).trim();
       if (genSubfolder) requestBody.subfolder = genSubfolder;
-      if (currentToken) requestBody.token = currentToken;
+      // Prefer the explicit token passed by the caller. On the regenerate-
+      // in-place path confirmRefresh does setCurrentToken(token) then calls
+      // this synchronously, so `currentToken` state is still the OLD value —
+      // using it would POST a stale/absent token. The override fixes that.
+      const effToken = tokenOverride ?? currentToken;
+      if (effToken) requestBody.token = effToken;
       if (effExcludedDirs)  requestBody.excluded_dirs  = effExcludedDirs;
       if (effExcludedFiles) requestBody.excluded_files = effExcludedFiles;
       if (effIncludedDirs)  requestBody.included_dirs  = effIncludedDirs;
@@ -1062,6 +1072,12 @@ export default function RepoWikiPage() {
   const confirmRefresh = useCallback(async (
     token?: string,
     filterOverrides?: { excludedDirs: string; excludedFiles: string; includedDirs: string; includedFiles: string },
+    // Whether this Generate is a REGENERATE of an existing wiki (purge + redo).
+    // Snapshotted by the caller at click time from the modal's isRegen — NOT
+    // inferred from scope equality. A fresh onboard passes false and must never
+    // purge, even when the chosen scope already matches the URL (2nd click /
+    // pivot-branch onboard). Only an explicit regenerate force-rebuilds.
+    forceRebuild: boolean = false,
   ) => {
     if (token) {
       // T3: keep token out of the URL (browser history / Referer / logs).
@@ -1167,7 +1183,7 @@ export default function RepoWikiPage() {
     setError(null);
     setEmbeddingError(false);
 
-    await startBackendGeneration(true, filterOverrides);
+    await startBackendGeneration(forceRebuild, filterOverrides, token);
   }, [effectiveRepoInfo, language, branch, branchOverride, subfolder, subfolderOverride,
       searchParams, router, startBackendGeneration]);
 
@@ -1986,7 +2002,12 @@ export default function RepoWikiPage() {
         isAuthLoading={isAuthLoading}
         onGenerate={(token, filters) => {
           setIsGenerationModalOpen(false);
-          confirmRefresh(token, filters);
+          // Snapshot the action mode AT CLICK TIME: force_rebuild (purge) only
+          // for a genuine Regenerate of an existing wiki — same signal the modal
+          // renders as isRegen. A fresh onboard (no pages, not on disk) passes
+          // false → never purges.
+          const isRegen = Object.keys(generatedPages).length > 0 || wikiExistsOnDisk;
+          confirmRefresh(token, filters, isRegen);
         }}
       />
 
