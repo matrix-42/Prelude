@@ -97,3 +97,13 @@ tmp/
 # Playwright artifacts
 test-results/
 tests/playwright-report/
+
+# deploy/certs/ holds the env-specific TLS-inspection CA injected at deploy time.
+# The broad `certs/` rule above would exclude the whole dir (so a clean clone
+# wouldn't contain it and the Dockerfile's `COPY deploy/certs/` would fail), and
+# git can't re-include a file inside an excluded dir — so re-include the dir,
+# ignore its contents, then keep only the .gitkeep. Actual *.crt/*.pem certs are
+# caught by `deploy/certs/*` and never committed.
+!deploy/certs/
+deploy/certs/*
+!deploy/certs/.gitkeep

@@ -1,0 +1,10 @@
+# This directory ships EMPTY on purpose.
+#
+# The Dockerfile does `COPY deploy/certs/ /usr/local/share/ca-certificates/`
+# then `update-ca-certificates`. Drop a corporate / self-hosted TLS-inspection
+# root CA here (named *.crt) at DEPLOY time so the container trusts the re-signed
+# HTTPS certs your firewall presents; otherwise `git clone` over HTTPS fails with
+# "server certificate verification failed" (public GitHub included).
+#
+# *.crt files are gitignored so an env-specific CA never lands in the shared repo
+# (the deploy pipeline copies it into this dir in its build context).

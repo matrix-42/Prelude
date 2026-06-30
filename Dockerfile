@@ -1,4 +1,10 @@
-# syntax=docker/dockerfile:1
+# NOTE: no `# syntax=docker/dockerfile:1` directive on purpose. That directive
+# makes BuildKit pull the Dockerfile *frontend* image from Docker Hub over HTTPS
+# at the start of every build — which behind a TLS-inspecting firewall (the same
+# FortiGate that re-signs github/npm certs) hangs on a cert the Docker daemon
+# doesn't trust. This Dockerfile uses only standard instructions (multi-stage,
+# COPY --from, ARG/ENV, HEALTHCHECK) supported by BuildKit's built-in frontend,
+# so dropping the directive removes that external dependency with no feature loss.
 #
 # Prelude — single-image deployment (FastAPI backend + Next.js frontend).
 # Both processes run in ONE container (under supervisord, tini as PID 1) because
@@ -14,7 +20,16 @@ WORKDIR /app
 # container always runs the backend on 8001 (loopback), so it's constant.
 ARG NEXT_PUBLIC_BACKEND_PORT=8001
 ENV NEXT_PUBLIC_BACKEND_PORT=${NEXT_PUBLIC_BACKEND_PORT} \
-    NEXT_TELEMETRY_DISABLED=1
+    NEXT_TELEMETRY_DISABLED=1 \
+    NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+# Trust corporate TLS-inspection CA before npm fetches over HTTPS — the build
+# network is behind the same firewall (see the runtime stage for the full
+# rationale). deploy/certs/ is empty on a clean public checkout, so this is a
+# no-op there; the env-specific deploy injects the site CA into the build context.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY deploy/certs/ /usr/local/share/ca-certificates/
+RUN update-ca-certificates
 COPY package.json package-lock.json ./
 RUN npm ci --legacy-peer-deps
 COPY . .
@@ -30,6 +45,15 @@ FROM python:3.11-slim-bookworm AS api-deps
 # Pinned uv (copied from its official image — reproducible, no pip bootstrap).
 COPY --from=ghcr.io/astral-sh/uv:0.5.14 /uv /bin/uv
 WORKDIR /app/api
+# Trust corporate TLS-inspection CA before uv fetches deps over HTTPS, and point
+# uv at the system trust store (UV_NATIVE_TLS) instead of its bundled webpki
+# roots — otherwise uv ignores the installed CA and fails on the re-signed PyPI
+# cert. deploy/certs/ is empty on a clean public checkout (no-op there).
+ENV UV_NATIVE_TLS=true
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY deploy/certs/ /usr/local/share/ca-certificates/
+RUN update-ca-certificates
 COPY api/pyproject.toml api/uv.lock ./
 # Deps only (no project install); the app runs as a module from /app.
 RUN uv sync --frozen --no-dev --no-install-project
@@ -40,13 +64,32 @@ ENV PYTHONUNBUFFERED=1 \
     NODE_ENV=production \
     HOME=/home/prelude \
     NEXT_TELEMETRY_DISABLED=1 \
-    NPM_CONFIG_UPDATE_NOTIFIER=false
+    NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
 
-# System deps: node 20 (frontend standalone server + the claude CLI), git
-# (clone/pull), tini (PID 1), supervisor (2-process manager), curl (healthcheck).
+# Base tools first. Debian apt uses http://deb.debian.org (no TLS), so this
+# layer needs no trust anchors — it just makes ca-certificates + curl available.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git tini supervisor gnupg \
- && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+      ca-certificates curl git tini supervisor gnupg
+
+# Extra trust anchors for corporate / self-hosted TLS interception (e.g. a
+# FortiGate doing SSL deep-inspection re-signs HTTPS with a private root CA that
+# public bundles don't carry). This MUST come before any HTTPS fetch below — the
+# *build* network is behind the same firewall, so the nodesource setup script
+# and `npm install` (and at runtime, `git clone`) all hit the re-signed certs;
+# without trusting the CA they fail with "server certificate verification
+# failed", which breaks onboarding of every remote repo, public GitHub included.
+# Any *.crt dropped into deploy/certs/ is installed into the system trust store
+# here, as root, serving both this build and the runtime container. deploy/certs/
+# ships empty (just .gitkeep) so a clean public checkout builds unchanged; the
+# env-specific deploy injects the site CA into the build context. git/curl use
+# the rebuilt bundle natively; NODE_EXTRA_CA_CERTS (set above) extends
+# node/npm/`claude` to the same anchors.
+COPY deploy/certs/ /usr/local/share/ca-certificates/
+RUN update-ca-certificates
+
+# Node 20 (frontend standalone server + the claude CLI) over HTTPS — now trusted.
+RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
  && apt-get install -y --no-install-recommends nodejs \
  && npm install -g @anthropic-ai/claude-code@2.1.193 \
  && apt-get purge -y gnupg && apt-get autoremove -y \
