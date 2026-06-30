@@ -242,6 +242,12 @@ export default function RepoWikiPage() {
   const localPath = searchParams.get('local_path') ? decodeURIComponent(searchParams.get('local_path') || '') : undefined;
   const repoUrl = searchParams.get('repo_url') ? decodeURIComponent(searchParams.get('repo_url') || '') : undefined;
   const language = searchParams.get('language') || 'en';
+  // Fresh-onboard intent from the landing page. When set, we do NOT resolve
+  // the branch unauthenticated on load (a private repo would hard-fail before
+  // the user can enter a token); instead we open the Generate Context modal so
+  // the user supplies Branch/Subfolder/Token, and the modal's Generate resolves
+  // the branch WITH the token. See the canonicalize effect + loader guard below.
+  const isFreshOnboard = searchParams.get('onboard') === '1';
   const repoHost = (() => {
     if (!repoUrl) return '';
     try {
@@ -292,6 +298,11 @@ export default function RepoWikiPage() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (branch) return;  // already canonical
+    // Fresh onboard (?onboard=1): skip the unauthenticated branch resolve. It
+    // would hard-fail for a private repo (token: null below) and block the page
+    // before the Generate Context modal can open. The modal's Generate resolves
+    // the branch WITH the entered token instead.
+    if (isFreshOnboard) return;
     let cancelled = false;
     (async () => {
       try {
@@ -1183,6 +1194,18 @@ export default function RepoWikiPage() {
     //
     // If the canonical resolve failed, surface the captured error.
     if (!(branch ?? '').trim()) {
+      // Fresh onboard with no branch yet (?onboard=1): open the Generate
+      // Context modal so the user sets Branch/Subfolder/Token. The modal's
+      // Generate resolves the canonical branch WITH the token and starts
+      // generation. Without this, a private repo (whose branch can't be
+      // resolved unauthenticated) would dead-end on an error here, never
+      // reaching the modal where the token is entered.
+      if (isFreshOnboard) {
+        setIsLoading(false);
+        setLoadingMessage(undefined);
+        setIsGenerationModalOpen(true);
+        return;
+      }
       if (earlyError.current) {
         setError(earlyError.current);
         setIsLoading(false);

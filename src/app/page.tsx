@@ -412,113 +412,23 @@ export default function Home() {
     // stored and renders a masked sentinel. The browser never holds the
     // raw value beyond this submit.
     //
-    // Phase 4 E (no backward compat): both the canonical branch resolution
-    // AND the 5-part `repo_key` come from the SERVER via
-    // `POST /api/branch/canonical`. The browser never constructs a 4-part
-    // legacy `repo_key`. If branch resolution fails (e.g. private remote
-    // without a token), surface the error and stop — no silent default.
+    // Modal-first onboarding: do NOT resolve the branch or store a token on
+    // the landing page. Branch resolution here runs unauthenticated, so a
+    // private repo would dead-end ("could not resolve default branch") before
+    // the user can ever supply a token — and the token field lives in the repo
+    // page's Generate Context modal. Navigate straight there with `onboard=1`;
+    // that page opens the modal (Branch/Subfolder/Token), and the modal's
+    // Generate (confirmRefresh) resolves the canonical branch WITH the entered
+    // token and starts generation. Collision with an existing wiki is surfaced
+    // by the debounced typing-time probe above and re-checked on the repo page.
     const params = new URLSearchParams();
     const apiType = (type === 'local' ? type : selectedPlatform) || 'github';
-    let canonicalBranch = '';
-    let canonicalRepoKey = '';
-    try {
-      const r = await fetch('/api/branch/canonical', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          repo_type: apiType,
-          owner,
-          repo,
-          language: selectedLanguage,
-          branch: explicitBranch || null,
-          repo_url: localPath ? null : repositoryInput,
-          local_path: localPath || null,
-          token: accessToken || null,
-        }),
-      });
-      if (!r.ok) {
-        const j = await r.json().catch(() => ({}));
-        setError(
-          j?.detail ||
-          `Could not resolve the branch for this repository (status ${r.status}).`,
-        );
-        setIsSubmitting(false);
-        return;
-      }
-      const j = await r.json();
-      canonicalBranch = (j?.branch || '').trim();
-      canonicalRepoKey = (j?.repo_key || '').trim();
-      if (!canonicalBranch || !canonicalRepoKey) {
-        setError('Branch resolution returned an incomplete response.');
-        setIsSubmitting(false);
-        return;
-      }
-    } catch {
-      setError('Could not reach the server to resolve the branch.');
-      setIsSubmitting(false);
-      return;
-    }
+    params.append('onboard', '1');
+    // Pivot-branch onboards (collision fork → "Onboard another branch") pass
+    // the typed branch so the modal pre-fills it; a plain fresh onboard carries
+    // no branch and the modal resolves the default (with the token).
+    if (explicitBranch) params.append('branch', explicitBranch);
 
-    // Hard guard: after canonical resolve, ALWAYS check if a wiki for
-    // (repo, canonicalBranch) is already on disk. The debounced
-    // typing-time detection effect can silently bail when the
-    // canonical probe fails (private repo, no token), so the user
-    // might click Generate without seeing the notice. Re-checking
-    // here means clicking Generate NEVER navigates to an existing
-    // wiki — instead, surface the notice and stop. The user can
-    // open the existing wiki via the Projects list and use the regen
-    // modal's Branch field to onboard a different branch.
-    try {
-      const sp = new URLSearchParams({
-        owner, repo, repo_type: apiType,
-        language: selectedLanguage, branch: canonicalBranch,
-      });
-      const cache = await fetch(`/api/wiki_cache?${sp.toString()}`);
-      if (cache.ok) {
-        const body = await cache.json();
-        if (body && body.wiki_structure) {
-          // Hydrate the collision-fork affordance with the resolved
-          // canonical so the user has the two-action notice
-          // regardless of whether the debounced typing-time probe
-          // had fired (it bails on private/unreachable remotes).
-          setExistingWiki({
-            owner, repo, repoType: apiType,
-            branch: canonicalBranch,
-            repoUrl: localPath ? null : repositoryInput,
-            localPath: localPath || null,
-          });
-          setIsSubmitting(false);
-          return;  // STOP — surface the fork, no auto-navigation
-        }
-      }
-    } catch { /* network — let the navigation proceed */ }
-
-    // Carry the canonical branch in the URL so the repo page's branch
-    // identity matches the server-side wiki identity from the start.
-    params.append('branch', canonicalBranch);
-    if (accessToken) {
-      try {
-        const r = await fetch('/api/secrets/token', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ repo_key: canonicalRepoKey, token: accessToken }),
-        });
-        if (!r.ok) {
-          // Most likely 503: server has no PRELUDE_SECRET_KEY configured.
-          const j = await r.json().catch(() => ({}));
-          setError(
-            j?.detail ||
-            'Token storage is disabled on the server. Ask the operator to set PRELUDE_SECRET_KEY at deploy time.',
-          );
-          setIsSubmitting(false);
-          return;
-        }
-      } catch {
-        setError('Could not reach the server to store the access token.');
-        setIsSubmitting(false);
-        return;
-      }
-    }
     // Always include the type parameter
     params.append('type', apiType);
     // Add local path if it exists
