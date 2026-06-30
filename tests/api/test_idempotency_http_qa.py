@@ -146,3 +146,48 @@ async def test_post_generate_after_completion_creates_fresh_job(client, app):
     assert job_id_2 != job_id_1, (
         "second POST after the first job completed should create a new job"
     )
+
+
+# ---------------------------------------------------------------------------
+# force_rebuild while a job is ACTIVE → 409 scope_busy (never purge an
+# in-flight run's dir). Regression for the live-reproduced bug: the endpoint
+# rmtree'd a running job's wikicache dir *before* the idempotency check, then
+# collapsed the request onto that same job (200) — silently destroying its
+# in-flight output (generation.yaml, completed pages).
+# ---------------------------------------------------------------------------
+
+async def test_force_rebuild_while_active_returns_scope_busy_409(client):
+    r1 = await client.post("/api/wiki/generate", json=BASE_PARAMS)
+    assert r1.status_code == 200, r1.text
+    job_id_1 = r1.json()["job_id"]
+
+    # A force_rebuild for the SAME scope while that job is active must be
+    # rejected BEFORE any purge runs — not 200-collapsed onto the running job.
+    r2 = await client.post(
+        "/api/wiki/generate", json={**BASE_PARAMS, "force_rebuild": True}
+    )
+    assert r2.status_code == 409, r2.text
+    detail = r2.json()["detail"]
+    assert detail.get("error") == "scope_busy", detail
+    assert detail.get("existing_job_id") == job_id_1, detail
+
+
+async def test_force_rebuild_after_completion_is_allowed(client, app):
+    """The guard only blocks while a job is ACTIVE. Once the prior job is
+    COMPLETED, a force_rebuild is a legitimate fresh rebuild → 200 + new job.
+    """
+    r1 = await client.post("/api/wiki/generate", json=BASE_PARAMS)
+    assert r1.status_code == 200, r1.text
+    job_id_1 = r1.json()["job_id"]
+
+    store = app.state.store
+    await store.transition(job_id_1, JobStatus.RUNNING)
+    from api.job_model import now_aware
+    await store.transition(job_id_1, JobStatus.COMPLETED,
+                           completed_at=now_aware())
+
+    r2 = await client.post(
+        "/api/wiki/generate", json={**BASE_PARAMS, "force_rebuild": True}
+    )
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["job_id"] != job_id_1

@@ -662,6 +662,28 @@ async def wiki_generate(request: WikiGenerateRequest, http_request: Request):
 
     # force_rebuild is a one-shot pre-job operation: purge artifacts now,
     # then drop the flag before storing params so resume/retry never re-purges.
+    #
+    # GUARD (codex-reviewed): never purge while an active job owns this scope.
+    # The purge is an rmtree of the wiki dir; if a GENERATE_WIKI/STALE_UPDATE job
+    # is mid-run on this exact repo_key, the rmtree destroys its in-flight output
+    # (generation.yaml, completed pages) and the request is then idempotency-
+    # collapsed onto that very job (200, no new job) — silently corrupting it.
+    # Reject with 409 scope_busy instead so the caller cancels the run first.
+    if params.get("force_rebuild", False):
+        busy = (await store.get_active_jobs(JobType.GENERATE_WIKI, repo_key)
+                or await store.get_active_jobs(JobType.STALE_UPDATE, repo_key))
+        if busy:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "scope_busy",
+                    "existing_job_id": busy[0].job_id,
+                    "message": (
+                        "A generation or update job is already running for this "
+                        "wiki. Cancel it before requesting a force rebuild."
+                    ),
+                },
+            )
     if params.pop("force_rebuild", False):
         from api.jobs.generate_wiki import _purge_repo_artifacts_by_key
         # Purge the dir resolved straight from repo_key (already folds in branch
