@@ -2019,7 +2019,12 @@ async def wiki_lookup_list(key: str):
     The 5-part variant resolves to the (repo, branch)-specific storage dir.
     """
     repo_type, owner, repo, language, branch = _parse_wiki_key_branch(key)
-    manifest = _ws.read_manifest(owner, repo, repo_type, language, branch)
+    # The subfolder is folded into the key's identity hash and is NOT recoverable
+    # from the branch alone; recover it from generation.yaml so a subfolder-scoped
+    # wiki resolves to its OWN dir. Without this, read_manifest defaults
+    # subfolder='' → the whole-repo dir → 404, and the skill can't pull the wiki.
+    subfolder = _ws.subfolder_for_key(key)
+    manifest = _ws.read_manifest(owner, repo, repo_type, language, branch, subfolder)
     if not manifest:
         raise HTTPException(status_code=404, detail=f"Wiki not found: {key}")
     return manifest
@@ -2034,7 +2039,8 @@ async def wiki_lookup_page(key: str, page_id: str):
     Phase 3/4: branch-aware when the key is the 5-part form.
     """
     repo_type, owner, repo, language, branch = _parse_wiki_key_branch(key)
-    content = _ws.read_page(owner, repo, repo_type, language, page_id, branch)
+    subfolder = _ws.subfolder_for_key(key)  # subfolder wikis: resolve the scoped dir (else 404)
+    content = _ws.read_page(owner, repo, repo_type, language, page_id, branch, subfolder)
     if content is None:
         raise HTTPException(status_code=404, detail=f"Page not found: {page_id}")
     return PlainTextResponse(content=content, media_type="text/markdown")
@@ -2053,9 +2059,10 @@ async def wiki_lookup_search(
     Phase 3/4: branch-aware when the key is the 5-part form.
     """
     repo_type, owner, repo, language, branch = _parse_wiki_key_branch(key)
+    subfolder = _ws.subfolder_for_key(key)  # subfolder wikis: resolve the scoped dir (else empty)
     results = _ws.search_pages(
         owner, repo, repo_type, language, q,
-        max_results=limit, branch=branch,
+        max_results=limit, branch=branch, subfolder=subfolder,
     )
     return {"query": q, "results": results, "total": len(results)}
 
