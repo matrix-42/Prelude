@@ -2243,6 +2243,14 @@ async def report_wiki_conflict(body: _ConflictReport, request: Request):
             status_code=429,
             detail=f"Conflict queue full ({e.scope} cap {e.limit}); try later.",
         )
+    # Server-observed conflict.reported is the AUTHORITATIVE headline count
+    # (the skill's client event is a correlated hint, not evidence).
+    from api import analytics as _an
+    await _an.record(event_type=_an.E.CONFLICT_REPORTED, request=request,
+                     repo_key=resolved_key, page_id=body.page_id,
+                     conflict_id=conflict.id,
+                     detail={"was_new": bool(was_new)})
+
     # Audit only NEW conflicts — duplicate reports are deduped/capped at intake
     # and would otherwise dominate the ledger (external skill clients).
     if was_new:
@@ -2796,12 +2804,13 @@ async def wiki_pages_zip(key: str):
 @app.get("/api/wiki/skill-package/{key}")
 async def wiki_skill_package(
     key: str,
+    request: Request,
     server_url: str = Query(..., description="Base URL agents will use to reach this server"),
 ):
     """Return a pre-configured skill ZIP for the given wiki key.
 
     The ZIP contains SKILL.md, config.env (pre-filled), and
-    scripts/{sync.sh, report-conflict.sh} (both executable).
+    scripts/prelude.sh (executable) — the skill v2 unified script.
     server_url should be the origin confirmed by the user in the download modal
     (pre-filled from window.location.origin on the frontend).
     """
@@ -2865,6 +2874,14 @@ async def wiki_skill_package(
         info.external_attr = 0o755 << 16  # executable bit
         zf.writestr(info, prelude_sh_content)
     buf.seek(0)
+
+    # Server-observed download fact. NO actor attribution — the server cannot
+    # know which installation the ZIP will become (spec: never claim an actor
+    # unless one was actually supplied).
+    from api import analytics as _an
+    await _an.record(event_type=_an.E.PACKAGE_DOWNLOADED, request=request,
+                     repo_key=key, outcome="ok",
+                     bytes_value=buf.getbuffer().nbytes)
 
     return StreamingResponse(
         buf,

@@ -672,6 +672,22 @@ async def _emit_baseline_advanced(store, job, since_sha, head, pages_updated):
 
 
 async def handle_stale_update(job: PreludeJob, store) -> None:
+    """Executor entrypoint — wraps the implementation with the terminal
+    stale_update.failed analytics fact (rate-limit/retryable = pauses, not
+    failures; telemetry never changes the job outcome)."""
+    from api import analytics
+    try:
+        await _handle_stale_update_impl(job, store)
+    except Exception as e:
+        if not isinstance(e, (RateLimitError, RetryableError)):
+            await analytics.record(
+                event_type=analytics.E.STALE_FAILED, source="worker",
+                job_id=job.job_id, repo_key=job.repo_key, outcome="failed",
+                detail={"error": str(e)[:500]})
+        raise
+
+
+async def _handle_stale_update_impl(job: PreludeJob, store) -> None:
     """STALE_UPDATE entry point. Single async function; all I/O routes
     through wiki_storage / git_log / wiki_llm / wiki_markdown.
 
@@ -837,6 +853,10 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
     # Resume context: progress baseline.
     resume = _read_resume(job)
     pages_completed: list[str] = list(resume.get("pages_completed") or [])
+    # Explicit per-page outcome accounting (codex cp1 #4 / spec §4):
+    # "processed" (pages_completed, resume marker) no longer masquerades as
+    # "updated" — analytics carries updated/unchanged/rejected/failed counts.
+    _n_updated = _n_unchanged = _n_rejected = _n_failed = 0
     cross_completed: list[str] = list(resume.get("cross_completed") or [])
     selected_cached: list[dict] | None = resume.get("selected") or None
     cross_selected_cached: list[dict] | None = resume.get("cross_selected") or None
@@ -864,6 +884,14 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
     except GitError as e:
         raise RuntimeError(f"failed to resolve HEAD: {e}") from e
 
+    from api import analytics
+    await analytics.record(
+        event_type=analytics.E.STALE_STARTED, source="worker",
+        job_id=job.job_id, repo_key=job.repo_key, branch=expected_branch,
+        subfolder=subfolder, commit_sha=head,
+        detail={"since": since_sha, "pull": pull_status.value
+                if hasattr(pull_status, "value") else str(pull_status)})
+
     if since_sha == head:
         if pull_status == PullStatus.FAILED:
             # The remote was never contacted, so HEAD == baseline does NOT prove
@@ -880,6 +908,10 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
             logger.warning(f"[{job.job_id}] {msg}")
             raise RetryableError(msg)
         logger.info(f"[{job.job_id}] up to date (HEAD == baseline {since_sha[:8]})")
+        await analytics.record(
+            event_type=analytics.E.STALE_COMPLETED, source="worker",
+            job_id=job.job_id, repo_key=job.repo_key, outcome="no_change",
+            detail={"reason": "head_at_baseline"})
         await store.update_progress(job.job_id, JobProgress(
             steps_total=1, steps_done=1,
             current_step="up to date — no commits since last run",
@@ -896,11 +928,44 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
     except GitError as e:
         raise RuntimeError(f"git diff failed: {e}") from e
 
+    # Commit window (moved above the no-change branch so commits.observed
+    # fires whenever new commits exist, even with zero in-scope file changes).
+    # `git log A..HEAD` (no pathspec) is cwd-independent; first_parent keeps
+    # the list meaningful on merge-based repos.
+    commits = commits_since(
+        clone_root, since=since_sha, first_parent=True,
+    )
+    # observation_key dedups RETRIED runs over the same range: aggregates
+    # count each (repo, from, to) window once (docs/STATISTICS_SPEC.md §5.8).
+    _obs_key = f"{job.repo_key}:{since_sha}:{head}"
+    await analytics.record(
+        event_type=analytics.E.COMMITS_OBSERVED, source="worker",
+        job_id=job.job_id, repo_key=job.repo_key, commit_sha=head,
+        count_value=len(commits),
+        detail={"from_sha": since_sha, "to_sha": head,
+                "observation_key": _obs_key})
+    await analytics.record(
+        event_type=analytics.E.SOURCE_CHANGES_OBSERVED, source="worker",
+        job_id=job.job_id, repo_key=job.repo_key,
+        count_value=len(changed))
+
     if not changed:
         logger.info(f"[{job.job_id}] no file diff between {since_sha[:8]}..{head[:8]}")
         _record_stale_run(repo_type, owner, repo, language, head, expected_branch,
                           subfolder, repo_path=clone_root)
         await _emit_baseline_advanced(store, job, since_sha, head, 0)
+        # The baseline ADVANCED — these commits are incorporated (they simply
+        # required no page work in this scope).
+        await analytics.record(
+            event_type=analytics.E.COMMITS_INCORPORATED, source="worker",
+            job_id=job.job_id, repo_key=job.repo_key, commit_sha=head,
+            count_value=len(commits),
+            detail={"from_sha": since_sha, "to_sha": head,
+                    "observation_key": _obs_key})
+        await analytics.record(
+            event_type=analytics.E.STALE_COMPLETED, source="worker",
+            job_id=job.job_id, repo_key=job.repo_key, outcome="no_change",
+            detail={"reason": "no_in_scope_changes"})
         return
 
     page_sources_index = wiki_storage.read_page_sources(
@@ -921,17 +986,6 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         pid: srcs for pid, srcs in page_sources_index.items()
         if any(s in changed for s in srcs)
     }
-
-    # No count cap: the selector sees the whole window. first_parent keeps
-    # the list meaningful on merge-based repos (mainline merges + direct
-    # pushes; not the thousands of commits inside merged feature branches).
-    # _format_commit_log applies a char backstop for pathological windows.
-    # `git log A..HEAD` (no pathspec) is cwd-independent, so clone_root here is
-    # byte-identical to scope_root for the whole-repo case; we use clone_root as
-    # the whole-repo commit window the selector reasons over.
-    commits = commits_since(
-        clone_root, since=since_sha, first_parent=True,
-    )
 
     # ----- Selector phase (LLM) -----
     if selected_cached is None:
@@ -958,11 +1012,26 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         selected = list(selected_cached)
         logger.info(f"[{job.job_id}] resumed with cached selector output ({len(selected)} pages)")
 
+    await analytics.record(
+        event_type=analytics.E.STALE_PAGES_SELECTED, source="worker",
+        job_id=job.job_id, repo_key=job.repo_key, count_value=len(selected),
+        detail={"candidates": len(candidate_pages)})
+
     if not selected:
         logger.info(f"[{job.job_id}] selector returned 0 pages; nothing to update")
         _record_stale_run(repo_type, owner, repo, language, head, expected_branch,
                           subfolder, repo_path=clone_root)
         await _emit_baseline_advanced(store, job, since_sha, head, 0)
+        await analytics.record(
+            event_type=analytics.E.COMMITS_INCORPORATED, source="worker",
+            job_id=job.job_id, repo_key=job.repo_key, commit_sha=head,
+            count_value=len(commits),
+            detail={"from_sha": since_sha, "to_sha": head,
+                    "observation_key": _obs_key})
+        await analytics.record(
+            event_type=analytics.E.STALE_COMPLETED, source="worker",
+            job_id=job.job_id, repo_key=job.repo_key, outcome="no_change",
+            detail={"reason": "selector_selected_zero"})
         await store.update_progress(job.job_id, JobProgress(
             steps_total=4, steps_done=4,
             current_step="no pages required updating",
@@ -999,7 +1068,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         ))
 
         try:
-            new_md = await _update_page_in_place(
+            raw_md = await _update_page_in_place(
                 job=job, page_id=page_id, page_path=str(page_path),
                 existing_md=existing_md, page_sources=page_sources,
                 page_diff=page_diff, commits=commits, repo_path=scope_root,
@@ -1007,11 +1076,23 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
                 selection_reason=str(entry.get("reason") or ""),
                 diff_scope=diff_scope,
             )
-            new_md = _shrink_guard(job.job_id, page_id, existing_md, new_md)
+            new_md = _shrink_guard(job.job_id, page_id, existing_md, raw_md)
             # Write directly to the resolved path so read_page/save_page stay in sync.
             os.makedirs(os.path.dirname(str(page_path)), exist_ok=True)
             with open(str(page_path), "w", encoding="utf-8") as _f:
                 _f.write(new_md)
+            if raw_md == existing_md:
+                _n_unchanged += 1
+                _ev = analytics.E.STALE_PAGE_UNCHANGED
+            elif new_md == existing_md:
+                _n_rejected += 1      # shrink-guard kept the original
+                _ev = analytics.E.STALE_PAGE_REJECTED
+            else:
+                _n_updated += 1
+                _ev = analytics.E.STALE_PAGE_UPDATED
+            await analytics.record(event_type=_ev, source="worker",
+                                   job_id=job.job_id, repo_key=job.repo_key,
+                                   page_id=page_id)
         except (RateLimitError, RetryableError):
             raise  # job-level: pause/back off the whole run
         except Exception as e:
@@ -1023,6 +1104,11 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
                 f"[{job.job_id}] page {page_id} update failed; leaving "
                 f"unchanged and continuing: {e}"
             )
+            _n_failed += 1
+            await analytics.record(event_type=analytics.E.STALE_PAGE_FAILED,
+                                   source="worker", job_id=job.job_id,
+                                   repo_key=job.repo_key, page_id=page_id,
+                                   detail={"error": str(e)[:300]})
         pages_completed.append(page_id)
         await store.update_resume_context(job.job_id, {
             "phase": "updating",
@@ -1090,7 +1176,7 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
         ))
 
         try:
-            new_md = await _update_page_in_place(
+            raw_md = await _update_page_in_place(
                 job=job, page_id=page_id, page_path=str(page_path),
                 existing_md=existing_md, page_sources=page_sources,
                 page_diff=page_diff, commits=commits, repo_path=scope_root,
@@ -1098,10 +1184,22 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
                 selection_reason=str(entry.get("reason") or ""),
                 diff_scope=diff_scope,
             )
-            new_md = _shrink_guard(job.job_id, page_id, existing_md, new_md)
+            new_md = _shrink_guard(job.job_id, page_id, existing_md, raw_md)
             os.makedirs(os.path.dirname(str(page_path)), exist_ok=True)
             with open(str(page_path), "w", encoding="utf-8") as _f:
                 _f.write(new_md)
+            if raw_md == existing_md:
+                _n_unchanged += 1
+                _ev = analytics.E.STALE_PAGE_UNCHANGED
+            elif new_md == existing_md:
+                _n_rejected += 1
+                _ev = analytics.E.STALE_PAGE_REJECTED
+            else:
+                _n_updated += 1
+                _ev = analytics.E.STALE_PAGE_UPDATED
+            await analytics.record(event_type=_ev, source="worker",
+                                   job_id=job.job_id, repo_key=job.repo_key,
+                                   page_id=page_id)
         except (RateLimitError, RetryableError):
             raise  # job-level: pause/back off the whole run
         except Exception as e:
@@ -1110,6 +1208,11 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
                 f"[{job.job_id}] cross-module page {page_id} update failed; "
                 f"leaving unchanged and continuing: {e}"
             )
+            _n_failed += 1
+            await analytics.record(event_type=analytics.E.STALE_PAGE_FAILED,
+                                   source="worker", job_id=job.job_id,
+                                   repo_key=job.repo_key, page_id=page_id,
+                                   detail={"error": str(e)[:300]})
         cross_completed.append(page_id)
         await store.update_resume_context(job.job_id, {
             "phase": "cross_module",
@@ -1126,6 +1229,20 @@ async def handle_stale_update(job: PreludeJob, store) -> None:
     _record_stale_run(repo_type, owner, repo, language, head, expected_branch,
                       subfolder, repo_path=clone_root)
     await _emit_baseline_advanced(store, job, since_sha, head, all_completed)
+    # Incorporated ONLY here — after the baseline durably advanced.
+    await analytics.record(
+        event_type=analytics.E.COMMITS_INCORPORATED, source="worker",
+        job_id=job.job_id, repo_key=job.repo_key, commit_sha=head,
+        count_value=len(commits),
+        detail={"from_sha": since_sha, "to_sha": head,
+                "observation_key": _obs_key})
+    await analytics.record(
+        event_type=analytics.E.STALE_COMPLETED, source="worker",
+        job_id=job.job_id, repo_key=job.repo_key,
+        outcome=("updated" if _n_updated > 0 else "no_change"),
+        count_value=_n_updated,
+        detail={"updated": _n_updated, "unchanged": _n_unchanged,
+                "rejected": _n_rejected, "failed": _n_failed})
     await store.update_progress(job.job_id, JobProgress(
         steps_total=5, steps_done=5,
         current_step=f"updated {all_completed} pages",

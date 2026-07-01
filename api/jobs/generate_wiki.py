@@ -309,11 +309,42 @@ async def handle_generate_wiki(job: PreludeJob, store) -> None:
         name=f"mirror:{job.job_id}",
     )
 
+    # Operational telemetry (docs/STATISTICS_SPEC.md §4) — best-effort,
+    # never influences the job outcome (analytics.record swallows failures).
+    from api import analytics
+    import time as _time
+    _t0 = _time.monotonic()
+    await analytics.record(
+        event_type=analytics.E.GENERATION_STARTED, source="worker",
+        job_id=job.job_id, repo_key=job.repo_key,
+        branch=params.get("branch"), subfolder=params.get("subfolder"),
+        detail={"tier": params.get("tier") or "", "trigger": job.trigger.value})
+
     try:
         await _generate_single_repo(
             params=params,
             progress_cb=None,  # the mirror task handles progress
         )
+    except Exception as e:
+        from api.job_model import RateLimitError, RetryableError
+        # Rate-limit/retryable are PAUSES, not terminal failures — only a
+        # genuinely terminal error is a generation.failed fact.
+        if not isinstance(e, (RateLimitError, RetryableError)):
+            await analytics.record(
+                event_type=analytics.E.GENERATION_FAILED, source="worker",
+                job_id=job.job_id, repo_key=job.repo_key, outcome="failed",
+                duration_ms=int((_time.monotonic() - _t0) * 1000),
+                detail={"error": str(e)[:500]})
+        raise
+    else:
+        wj_done = wg._jobs.get(job.job_id)
+        pages_done = len(getattr(wj_done, "pages_done", []) or []) \
+            if wj_done is not None else 0
+        await analytics.record(
+            event_type=analytics.E.GENERATION_COMPLETED, source="worker",
+            job_id=job.job_id, repo_key=job.repo_key, outcome="ok",
+            count_value=pages_done,
+            duration_ms=int((_time.monotonic() - _t0) * 1000))
     finally:
         mirror.cancel()
         try:

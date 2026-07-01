@@ -43,19 +43,47 @@ _MAX_PER_RUN = int(os.environ.get("PRELUDE_CONFLICT_MAX_PER_RUN", "25"))
 
 
 async def handle_conflict_reconcile(job, store) -> None:
+    """Executor entrypoint — wraps the implementation with the terminal
+    conflict_reconcile.failed analytics fact (pauses are not failures)."""
+    from api import analytics
+    from api.job_model import RateLimitError as _RLE, RetryableError as _RE
+    try:
+        await _handle_conflict_reconcile_impl(job, store)
+    except Exception as e:
+        if not isinstance(e, (_RLE, _RE)):
+            await analytics.record(
+                event_type=analytics.E.RECONCILE_FAILED, source="worker",
+                job_id=job.job_id, outcome="failed",
+                detail={"error": str(e)[:500]})
+        raise
+
+
+async def _handle_conflict_reconcile_impl(job, store) -> None:
+    from api import analytics
     # Reclaim leases from a crashed/timed-out prior run, then seed resume.
     await store.recover_stale_leases()
     await store.update_resume_context(
         job.job_id, {"phase": "starting", "processed": []})
 
+    await analytics.record(event_type=analytics.E.RECONCILE_STARTED,
+                           source="worker", job_id=job.job_id)
     pending = await store.list_conflicts(
         status=ConflictStatus.PENDING.value, limit=2000)
     total = len(pending)
+    await analytics.record(event_type=analytics.E.RECONCILE_QUEUE,
+                           source="worker", job_id=job.job_id,
+                           count_value=total)
     logger.info(f"[{job.job_id}] conflict reconcile: {total} pending")
     await store.update_progress(job.job_id, JobProgress(
         steps_total=1, steps_done=0,
         current_step=f"reconciling {total} conflict(s)",
         pages_total=total, pages_completed=0, pages_done=[]))
+
+    async def _note_resolved(cid, status, action=""):
+        await analytics.record(
+            event_type=analytics.E.CONFLICT_RESOLVED, source="worker",
+            job_id=job.job_id, conflict_id=cid, outcome=status.value,
+            detail={"action": action})
 
     ctx_cache: dict = {}
 
@@ -74,6 +102,8 @@ async def handle_conflict_reconcile(job, store) -> None:
                 resolution={"action": "dismissed_invalid",
                             "reason": "unsafe page_id",
                             "phase": "deterministic"})
+            await _note_resolved(c.id, ConflictStatus.DISMISSED_INVALID,
+                                 "unsafe_page_id")
             resolved += 1
             continue
         ctx = ctx_for(c.repo_key)
@@ -83,6 +113,8 @@ async def handle_conflict_reconcile(job, store) -> None:
                 resolution={"action": "dismissed_invalid",
                             "reason": "wiki not found / unparseable repo_key",
                             "phase": "deterministic"})
+            await _note_resolved(c.id, ConflictStatus.DISMISSED_INVALID,
+                                 "wiki_not_found")
             resolved += 1
             continue
         current = _read_current_page(ctx, c.page_id)
@@ -92,6 +124,8 @@ async def handle_conflict_reconcile(job, store) -> None:
                 resolution={"action": "dismissed_invalid",
                             "reason": "page no longer exists",
                             "phase": "deterministic"})
+            await _note_resolved(c.id, ConflictStatus.DISMISSED_INVALID,
+                                 "page_missing")
             resolved += 1
             continue
         survivors.append((c, ctx, current))
@@ -117,6 +151,8 @@ async def handle_conflict_reconcile(job, store) -> None:
                 c.id, status=ConflictStatus.DISMISSED_INVALID, job_id=job.job_id,
                 resolution={"action": "dismissed_invalid",
                             "reason": "page disappeared before processing"})
+            await _note_resolved(c.id, ConflictStatus.DISMISSED_INVALID,
+                                 "page_disappeared")
             resolved += 1
             continue
         try:
@@ -133,15 +169,25 @@ async def handle_conflict_reconcile(job, store) -> None:
             await store.resolve_conflict(
                 c.id, status=status, resolution=resolution,
                 last_checked_page_hash=page_hash, job_id=job.job_id)
+            await _note_resolved(c.id, status,
+                                 str(resolution.get("verdict") or ""))
             resolved += 1
         except (RateLimitError, RetryableError):
             await store.release_conflict_lease(c.id)  # back to pending
+            await analytics.record(
+                event_type=analytics.E.CONFLICT_DEFERRED, source="worker",
+                job_id=job.job_id, conflict_id=c.id,
+                detail={"reason": "rate_limited"})
             raise  # job-level: executor pauses/retries the whole run
         except Exception as e:  # per-conflict containment
             logger.warning(
                 f"[{job.job_id}] conflict {c.id} verify/fix failed; leaving "
                 f"pending: {e}")
             await store.release_conflict_lease(c.id)
+            await analytics.record(
+                event_type=analytics.E.CONFLICT_DEFERRED, source="worker",
+                job_id=job.job_id, conflict_id=c.id,
+                detail={"reason": "verify_failed"})
         await store.update_progress(job.job_id, JobProgress(
             steps_total=1, steps_done=0,
             current_step=f"verified {llm_done} (resolved {resolved})",
@@ -150,6 +196,11 @@ async def handle_conflict_reconcile(job, store) -> None:
     logger.info(
         f"[{job.job_id}] conflict reconcile done: {total} examined, "
         f"{resolved} resolved, {llm_done} LLM-checked")
+    await analytics.record(
+        event_type=analytics.E.RECONCILE_COMPLETED, source="worker",
+        job_id=job.job_id, outcome="ok", count_value=resolved,
+        detail={"examined": total, "resolved": resolved,
+                "llm_checked": llm_done})
     await store.update_progress(job.job_id, JobProgress(
         steps_total=1, steps_done=1,
         current_step=f"done — {resolved} resolved of {total}",
