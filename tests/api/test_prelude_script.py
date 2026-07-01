@@ -1,0 +1,245 @@
+"""Shell tests for the unified skill script prelude.sh (skill v2, step 4).
+
+Drives the REAL bash script as a subprocess against an in-test stub HTTP
+server. Covers the telemetry contract: stdout discipline, identity/state
+files, session reuse, outbox spool + flush retry, fail-open exit codes,
+answer capping, and the analytics kill switch.
+
+The conftest `_block_network` monkeypatch only affects THIS process —
+the bash/curl subprocess is unaffected; the stub server restores the real
+socket class (socket.SocketType keeps the original reference).
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.integration
+
+SCRIPT_SRC = (Path(__file__).resolve().parents[2]
+              / "api" / "skill_template" / "scripts" / "prelude.sh")
+
+
+class _Recorder(BaseHTTPRequestHandler):
+    records: list  # (path, body_dict) — assigned per server instance
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length)
+        try:
+            body = json.loads(raw)
+        except Exception:
+            body = {"_raw": raw.decode("utf-8", "replace")}
+        self.server.records.append((self.path, body))  # type: ignore[attr-defined]
+        code = 201 if self.path.endswith("/start") else 202
+        payload = json.dumps({"accepted": True, "duplicate": False}).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *a):  # silence
+        pass
+
+
+def _real_socket_class():
+    """Recover the REAL socket.socket wrapper class from under the conftest
+    `_block_network` guard. The guard function closes over the original class;
+    `socket.SocketType` is NOT usable (it's the raw `_socket.socket` C class,
+    which lacks makefile() and crashes http.server handler threads)."""
+    guard = socket.socket
+    if isinstance(guard, type):
+        return guard          # guard not installed (running standalone)
+    for cell in guard.__closure__ or ():
+        v = cell.cell_contents
+        if isinstance(v, type) and issubclass(v, socket.SocketType):
+            return v
+    raise RuntimeError("could not recover the real socket class")
+
+
+@pytest.fixture
+def stub_server(monkeypatch):
+    """Record-everything intake stub on an ephemeral port (real socket)."""
+    monkeypatch.setattr(socket, "socket", _real_socket_class())  # undo net-block
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
+    srv.records = []  # type: ignore[attr-defined]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield srv
+    srv.shutdown()
+
+
+@pytest.fixture
+def skill(tmp_path):
+    """A skill install inside a git repo with a configured identity."""
+    repo = tmp_path / "repo"
+    sk = repo / ".claude" / "skills" / "prelude"
+    (sk / "scripts").mkdir(parents=True)
+    shutil.copy(SCRIPT_SRC, sk / "scripts" / "prelude.sh")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Jane"],
+                   check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email",
+                    "jane@x.com"], check=True)
+    home = tmp_path / "home"
+    home.mkdir()
+    return {"dir": sk, "home": home, "tmp": tmp_path}
+
+
+def _config(skill, port):
+    (skill["dir"] / "config.env").write_text(
+        f"PRELUDE_SOURCE=http://127.0.0.1:{port}\n"
+        "PRELUDE_DEFAULT_KEY=github__o__r__b-deadbeef__en\n"
+        "PRELUDE_REPO=r\nPRELUDE_OWNER=o\nPRELUDE_REPO_TYPE=github\n"
+        "PRELUDE_BRANCH=main\nPRELUDE_SUBFOLDER=\nPRELUDE_LANGUAGE=en\n"
+        "export PRELUDE_SOURCE PRELUDE_DEFAULT_KEY PRELUDE_REPO PRELUDE_OWNER "
+        "PRELUDE_REPO_TYPE PRELUDE_BRANCH PRELUDE_SUBFOLDER PRELUDE_LANGUAGE\n")
+
+
+def _run(skill, *args, env_extra=None):
+    env = {**os.environ, "HOME": str(skill["home"])}
+    env.update(env_extra or {})
+    return subprocess.run(
+        ["bash", str(skill["dir"] / "scripts" / "prelude.sh"), *args],
+        capture_output=True, text=True, timeout=30, env=env)
+
+
+def test_start_prints_only_uuid_and_reports_identity(skill, stub_server):
+    _config(skill, stub_server.server_address[1])
+    r = _run(skill, "start", "--question", "How does auth work?")
+    assert r.returncode == 0, r.stderr
+    iid = r.stdout.strip()
+    assert len(iid.splitlines()) == 1 and len(iid) == 36   # bare uuid only
+    assert len(stub_server.records) == 1
+    path, body = stub_server.records[0]
+    assert path == "/api/analytics/interactions/start"
+    assert body["interaction_id"] == iid
+    assert body["question"] == "How does auth work?"
+    ident = body["identity"]
+    assert ident["git_name"] == "Jane"
+    assert ident["git_email"] == "jane@x.com"
+    assert len(ident["actor_id"]) == 64                    # sha256 hex
+    assert ident["repo_key"] == "github__o__r__b-deadbeef__en"
+    assert ident["skill_version"]
+    assert ident["session_provenance"] == "best_effort_local"
+
+
+def test_installation_id_stable_and_fresh_in_copied_dir(skill, stub_server):
+    _config(skill, stub_server.server_address[1])
+    _run(skill, "start", "--question", "q1")
+    _run(skill, "start", "--question", "q2")
+    ids = {r[1]["identity"]["installation_id"] for r in stub_server.records}
+    assert len(ids) == 1                                   # stable across runs
+    # A COPY of the skill without its state dir = a new installation.
+    sk2 = skill["dir"].parent / "prelude-copy"
+    shutil.copytree(skill["dir"], sk2)
+    shutil.rmtree(sk2 / ".prelude-state")
+    r = subprocess.run(
+        ["bash", str(sk2 / "scripts" / "prelude.sh"), "start",
+         "--question", "q3"],
+        capture_output=True, text=True, timeout=30,
+        env={**os.environ, "HOME": str(skill["home"])})
+    assert r.returncode == 0
+    new_id = stub_server.records[-1][1]["identity"]["installation_id"]
+    assert new_id not in ids                               # fresh install id
+    # machine_id is HOME-scoped → shared across both installs.
+    machines = {r[1]["identity"]["machine_id"] for r in stub_server.records}
+    assert len(machines) == 1
+
+
+def test_use_search_finish_events(skill, stub_server):
+    _config(skill, stub_server.server_address[1])
+    iid = _run(skill, "start", "--question", "q").stdout.strip()
+    assert _run(skill, "use", "--interaction-id", iid,
+                "--page", "p1", "--page", "p2",
+                "--source", "a.py", "--agreement", "agreed").returncode == 0
+    assert _run(skill, "search", "--interaction-id", iid,
+                "--query", "auth", "--result-count", "3",
+                "--selected-page", "p1").returncode == 0
+    assert _run(skill, "finish", "--interaction-id", iid,
+                "--outcome", "completed", "--context-assisted", "yes",
+                "--answer", "It uses OAuth.").returncode == 0
+    by_path: dict = {}
+    for path, body in stub_server.records:
+        by_path.setdefault(path.rsplit("/", 1)[-1], []).append(body)
+    events = [e for _, b in stub_server.records
+              for e in ([b] if "event_type" in b else b.get("events", []))]
+    types = [e.get("event_type") for e in events if e.get("event_type")]
+    assert "context.used" in types and "source.checked" in types
+    assert "search.performed" in types
+    used = next(e for e in events if e.get("event_type") == "context.used")
+    assert used["detail"]["page_ids"] == ["p1", "p2"]
+    fin = by_path["finish"][0]
+    assert fin["outcome"] == "completed"
+    assert fin["final_answer"] == "It uses OAuth."
+    assert fin["summary"]["context_assisted"] is True
+
+
+def test_finish_answer_capped_client_side(skill, stub_server):
+    _config(skill, stub_server.server_address[1])
+    iid = _run(skill, "start", "--question", "q").stdout.strip()
+    long_answer = "x" * 3000
+    r = _run(skill, "finish", "--interaction-id", iid, "--outcome",
+             "completed", "--answer", long_answer,
+             env_extra={"PRELUDE_MAX_ANSWER_CHARS": "2000"})
+    assert r.returncode == 0
+    fin = [b for p, b in stub_server.records if p.endswith("/finish")][0]
+    assert len(fin["final_answer"]) == 2000
+
+
+def test_fail_open_offline_then_flush_delivers(skill, stub_server):
+    # Point at a DEAD port: everything spools, exit 0, uuid printed.
+    _config(skill, 1)   # port 1 — nothing listens
+    r = _run(skill, "start", "--question", "offline q")
+    assert r.returncode == 0 and len(r.stdout.strip()) == 36
+    iid = r.stdout.strip()
+    assert _run(skill, "use", "--interaction-id", iid,
+                "--page", "p1").returncode == 0
+    outbox = skill["dir"] / ".prelude-state" / "outbox"
+    assert len(list(outbox.glob("*.json"))) == 2           # start + use spooled
+    # Server comes back: flush drains the spool in order.
+    _config(skill, stub_server.server_address[1])
+    assert _run(skill, "flush").returncode == 0
+    assert len(list(outbox.glob("*.json"))) == 0
+    paths = [p for p, _ in stub_server.records]
+    assert paths[0].endswith("/start")
+    assert paths[1].endswith(f"/{iid}/events")
+
+
+def test_session_reused_within_idle_window(skill, stub_server):
+    _config(skill, stub_server.server_address[1])
+    _run(skill, "start", "--question", "q1")
+    _run(skill, "start", "--question", "q2")
+    sessions = {r[1]["identity"]["session_id"] for r in stub_server.records}
+    assert len(sessions) == 1                              # same session
+    iids = {r[1]["interaction_id"] for r in stub_server.records}
+    assert len(iids) == 2                                  # fresh interactions
+
+
+def test_arg_errors_exit_2(skill, stub_server):
+    _config(skill, stub_server.server_address[1])
+    assert _run(skill, "use", "--interaction-id", "x").returncode == 2
+    assert _run(skill, "finish", "--interaction-id", "x",
+                "--outcome", "nope").returncode == 2
+    assert _run(skill, "bogus").returncode == 2
+    assert len(stub_server.records) == 0                   # nothing sent
+
+
+def test_kill_switch_disables_telemetry(skill, stub_server):
+    _config(skill, stub_server.server_address[1])
+    r = _run(skill, "start", "--question", "q",
+             env_extra={"PRELUDE_ANALYTICS_ENABLED": "0"})
+    assert r.returncode == 0
+    assert len(r.stdout.strip()) == 36                     # id still printed
+    assert len(stub_server.records) == 0                   # nothing sent
+    outbox = skill["dir"] / ".prelude-state" / "outbox"
+    assert not list(outbox.glob("*.json")) if outbox.exists() else True

@@ -1,0 +1,531 @@
+#!/usr/bin/env bash
+#
+# prelude.sh — the unified Prelude skill command (skill v2).
+#
+# One stable executable, subcommand-selected (docs/STATISTICS_SPEC.md §3):
+#
+#   prelude.sh start  --question "..."            → prints INTERACTION_ID
+#   prelude.sh use    --interaction-id ID --page P [--source F] [--agreement A]
+#   prelude.sh search --interaction-id ID --query Q --result-count N
+#   prelude.sh finish --interaction-id ID --outcome completed [--answer "..."]
+#   prelude.sh flush                               → retry spooled telemetry
+#   (sync / conflict subcommands are added by the sync/conflict port steps.)
+#
+# Telemetry contract:
+#   - FAIL-OPEN: reporting never blocks or fails the agent's real task.
+#     Transport/server failures exit 0 (events spool to the outbox and are
+#     retried on the next invocation). Argument errors exit 2.
+#   - The CLIENT generates interaction_id and event_id (uuid4) — the server
+#     honors them; offline operation needs no ID reconciliation.
+#   - stdout discipline: `start` prints ONLY the interaction id; all logs go
+#     to stderr, so `iid="$(prelude.sh start ...)"` is stable for agents.
+#   - PRELUDE_ANALYTICS_ENABLED=0 disables all telemetry (subcommands no-op
+#     with exit 0). Sync/conflict behaviour is unaffected by that switch.
+#
+# State (never baked into the skill ZIP):
+#   .prelude-state/installation-id   uuid, created atomically on FIRST RUN
+#   .prelude-state/session.json      best-effort session (idle-reset)
+#   .prelude-state/outbox/           spooled unsent events (bounded)
+#   ~/.prelude/skill-machine-id      machine-scoped id SHARED across installs
+#
+# Requires: bash 3.2+, curl, python3 (JSON/uuid/hashing). Missing python3 or
+# curl degrades to no-telemetry (fail-open), never to a broken skill.
+
+set -u
+
+SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+STATE_DIR="$SKILL_DIR/.prelude-state"
+OUTBOX_DIR="$STATE_DIR/outbox"
+
+CONFIG_FILE="$SKILL_DIR/config.env"
+if [ -f "$CONFIG_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$CONFIG_FILE"
+fi
+
+PRELUDE_SOURCE="${PRELUDE_SOURCE:-http://localhost:8001}"
+PRELUDE_SKILL_VERSION="${PRELUDE_SKILL_VERSION:-2.0.0}"
+PRELUDE_ANALYTICS_ENABLED="${PRELUDE_ANALYTICS_ENABLED:-1}"
+PRELUDE_ANALYTICS_CONNECT_TIMEOUT_SECONDS="${PRELUDE_ANALYTICS_CONNECT_TIMEOUT_SECONDS:-1}"
+PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS="${PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS:-2}"
+PRELUDE_SESSION_IDLE_MINUTES="${PRELUDE_SESSION_IDLE_MINUTES:-120}"
+PRELUDE_MAX_ANSWER_CHARS="${PRELUDE_MAX_ANSWER_CHARS:-2000}"
+PRELUDE_MAX_QUESTION_CHARS="${PRELUDE_MAX_QUESTION_CHARS:-4000}"
+
+# The envelope builder runs in a python3 SUBPROCESS — identity dimensions from
+# config.env must be exported to reach it (config.env exports the core set,
+# but don't depend on that).
+export PRELUDE_SOURCE PRELUDE_SKILL_VERSION PRELUDE_DEFAULT_KEY PRELUDE_REPO \
+    PRELUDE_OWNER PRELUDE_REPO_TYPE PRELUDE_BRANCH PRELUDE_SUBFOLDER \
+    PRELUDE_LANGUAGE PRELUDE_CLIENT_NAME PRELUDE_CLIENT_VERSION \
+    PRELUDE_MODEL_NAME 2>/dev/null || true
+
+log()  { printf '[prelude] %s\n' "$*" >&2; }
+warn() { printf '[prelude] WARN: %s\n' "$*" >&2; }
+err()  { printf '[prelude] ERROR: %s\n' "$*" >&2; }
+
+have_python() { command -v python3 >/dev/null 2>&1; }
+have_curl()   { command -v curl >/dev/null 2>&1; }
+
+telemetry_enabled() {
+    [ "$PRELUDE_ANALYTICS_ENABLED" != "0" ] && have_python && have_curl
+}
+
+now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+new_uuid() {
+    python3 -c 'import uuid; print(uuid.uuid4())' 2>/dev/null \
+        || printf '%s-%s-%s' "$(date +%s)" "$$" "$RANDOM"
+}
+
+# ---------------------------------------------------------------------------
+# Identity — installation / machine / session / actor
+# ---------------------------------------------------------------------------
+
+ensure_state_dir() {
+    mkdir -p "$OUTBOX_DIR" 2>/dev/null || true
+    chmod 700 "$STATE_DIR" 2>/dev/null || true
+}
+
+# Atomic first-run creation (noclobber = O_EXCL): concurrent first runs race
+# safely — exactly one writer wins, everyone reads the same value.
+_atomic_create() {
+    local path="$1" value="$2"
+    if [ ! -f "$path" ]; then
+        ( set -C; printf '%s\n' "$value" > "$path" ) 2>/dev/null || true
+        chmod 600 "$path" 2>/dev/null || true
+    fi
+    cat "$path" 2>/dev/null || printf '%s' "$value"
+}
+
+installation_id() {
+    ensure_state_dir
+    _atomic_create "$STATE_DIR/installation-id" "$(new_uuid)" | head -1
+}
+
+machine_id() {
+    # Machine-scoped: lives in the USER HOME (shared across skill installs on
+    # this machine) — inside .prelude-state it would be coextensive with
+    # installation_id. Random-uuid-derived, never hostname-derived.
+    local dir="$HOME/.prelude"
+    mkdir -p "$dir" 2>/dev/null || true
+    local seed
+    seed="$(python3 -c 'import uuid,hashlib;print(hashlib.sha256(uuid.uuid4().bytes).hexdigest())' 2>/dev/null || new_uuid)"
+    _atomic_create "$dir/skill-machine-id" "$seed" | head -1
+}
+
+# Best-effort local session: reuse until idle-expiry; a platform-provided
+# PRELUDE_SESSION_ID always wins (with its declared provenance).
+session_read() {
+    # → "session_id provenance"  (space-separated, echoed)
+    if [ -n "${PRELUDE_SESSION_ID:-}" ]; then
+        printf '%s %s\n' "$PRELUDE_SESSION_ID" \
+            "${PRELUDE_SESSION_PROVENANCE:-client}"
+        return 0
+    fi
+    ensure_state_dir
+    python3 - "$STATE_DIR/session.json" "$PRELUDE_SESSION_IDLE_MINUTES" <<'PY' 2>/dev/null || printf '%s best_effort_local\n' "$(new_uuid)"
+import json, sys, time, uuid, os
+path, idle_min = sys.argv[1], int(sys.argv[2])
+now = int(time.time())
+sid = None
+try:
+    with open(path) as f:
+        d = json.load(f)
+    if now - int(d.get("last_used", 0)) <= idle_min * 60:
+        sid = d.get("session_id")
+except Exception:
+    pass
+if not sid:
+    sid = str(uuid.uuid4())
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump({"session_id": sid, "provenance": "best_effort_local",
+               "last_used": now}, f)
+os.replace(tmp, path)
+print(sid, "best_effort_local")
+PY
+}
+
+git_identity() {
+    # → exports _PI_GIT_NAME/_PI_GIT_EMAIL/_PI_ACTOR_ID (actor = sha256 of
+    #   normalized name+email; git identity is self-asserted metadata).
+    _PI_GIT_NAME=""
+    _PI_GIT_EMAIL=""
+    if command -v git >/dev/null 2>&1; then
+        _PI_GIT_NAME="$(git -C "$SKILL_DIR" config user.name 2>/dev/null || echo '')"
+        _PI_GIT_EMAIL="$(git -C "$SKILL_DIR" config user.email 2>/dev/null || echo '')"
+    fi
+    if [ -n "$_PI_GIT_NAME$_PI_GIT_EMAIL" ]; then
+        _PI_ACTOR_ID="$(python3 -c '
+import hashlib, sys
+name, email = sys.argv[1], sys.argv[2].lower()
+print(hashlib.sha256((name + "\0" + email).encode()).hexdigest())
+' "$_PI_GIT_NAME" "$_PI_GIT_EMAIL" 2>/dev/null || echo '')"
+        _PI_ACTOR_SOURCE="git"
+    else
+        _PI_ACTOR_ID="$(python3 -c '
+import hashlib, sys
+print(hashlib.sha256((sys.argv[1] + "\0" + sys.argv[2]).encode()).hexdigest())
+' "${USER:-unknown}" "$(machine_id)" 2>/dev/null || echo '')"
+        _PI_ACTOR_SOURCE="os_user_fallback"
+    fi
+    export _PI_GIT_NAME _PI_GIT_EMAIL _PI_ACTOR_ID _PI_ACTOR_SOURCE
+}
+
+# ---------------------------------------------------------------------------
+# Event envelope + outbox
+# ---------------------------------------------------------------------------
+
+# build_envelope <event_type> <interaction_id> <detail_json> <extra_json>
+#   Writes the full envelope JSON to stdout. Identity is assembled from
+#   exported _PI_* vars + PRELUDE_* config. extra_json merges into the top
+#   level (question / outcome / final_answer / ...).
+build_envelope() {
+    local event_type="$1" iid="$2" detail_json="$3" extra_json="$4"
+    _PI_EVENT_ID="$(new_uuid)" \
+    _PI_EVENT_TYPE="$event_type" _PI_IID="$iid" \
+    _PI_OCCURRED="$(now_iso)" \
+    _PI_DETAIL="$detail_json" _PI_EXTRA="$extra_json" \
+    _PI_INSTALLATION="$(installation_id)" _PI_MACHINE="$(machine_id)" \
+    _PI_SESSION="$(session_read)" \
+    _PI_HOSTNAME="$(hostname 2>/dev/null || echo '')" \
+    _PI_OS_USER="${USER:-}" \
+    python3 <<'PY'
+import json, os
+e = os.environ
+sess = (e.get("_PI_SESSION") or "").split()
+identity = {
+    "repo_key": e.get("PRELUDE_DEFAULT_KEY") or None,
+    "repo_name": e.get("PRELUDE_REPO") or None,
+    "repo_owner": e.get("PRELUDE_OWNER") or None,
+    "repo_type": e.get("PRELUDE_REPO_TYPE") or None,
+    "branch": e.get("PRELUDE_BRANCH") or None,
+    "subfolder": e.get("PRELUDE_SUBFOLDER") or "",
+    "language": e.get("PRELUDE_LANGUAGE") or None,
+    "installation_id": e.get("_PI_INSTALLATION") or None,
+    "machine_id": e.get("_PI_MACHINE") or None,
+    "actor_id": e.get("_PI_ACTOR_ID") or None,
+    "git_name": e.get("_PI_GIT_NAME") or None,
+    "git_email": e.get("_PI_GIT_EMAIL") or None,
+    "hostname": e.get("_PI_HOSTNAME") or None,
+    "os_user": e.get("_PI_OS_USER") or None,
+    "session_id": sess[0] if sess else None,
+    "session_provenance": sess[1] if len(sess) > 1 else None,
+    "skill_version": e.get("PRELUDE_SKILL_VERSION") or None,
+    "client_name": e.get("PRELUDE_CLIENT_NAME") or None,
+    "client_version": e.get("PRELUDE_CLIENT_VERSION") or None,
+    "model_name": e.get("PRELUDE_MODEL_NAME") or None,
+}
+identity = {k: v for k, v in identity.items() if v is not None}
+env = {
+    "event_id": e["_PI_EVENT_ID"],
+    "event_type": e["_PI_EVENT_TYPE"],
+    "occurred_at": e["_PI_OCCURRED"],
+    "schema_version": 1,
+    "identity": identity,
+}
+if e.get("_PI_IID"):
+    env["interaction_id"] = e["_PI_IID"]
+try:
+    env["detail"] = json.loads(e.get("_PI_DETAIL") or "{}")
+except Exception:
+    env["detail"] = {}
+try:
+    env.update(json.loads(e.get("_PI_EXTRA") or "{}"))
+except Exception:
+    pass
+print(json.dumps(env, ensure_ascii=False))
+PY
+}
+
+# post_file <url> <json_file> → echoes the HTTP code ('000' on transport fail)
+post_file() {
+    curl -s -o /dev/null -w '%{http_code}' -X POST \
+        -H 'Content-Type: application/json' \
+        --connect-timeout "$PRELUDE_ANALYTICS_CONNECT_TIMEOUT_SECONDS" \
+        --max-time "$PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS" \
+        --data-binary @"$2" "$1" 2>/dev/null || echo 000
+}
+
+# outbox filenames: <epoch_ns>.<kind>.<interaction_id>.<uuid>.json
+#   kind ∈ start | events | finish  (selects the intake endpoint).
+#   NANOSECOND stamp: flush drains oldest-first by filename sort, and two
+#   events spooled within the same second must keep their enqueue order
+#   (with second granularity, 'events' would sort before 'start').
+outbox_put() {
+    local kind="$1" iid="$2" json="$3"
+    ensure_state_dir
+    local stamp
+    stamp="$(python3 -c 'import time; print(time.time_ns())' 2>/dev/null \
+             || date +%s)"
+    local f="$OUTBOX_DIR/$stamp.$kind.$iid.$(new_uuid).json"
+    printf '%s\n' "$json" > "$f" 2>/dev/null || return 1
+    outbox_evict
+}
+
+outbox_evict() {
+    # Bounded spool: keep ≤100 files; evict oldest non-start/non-finish first.
+    local count
+    count="$(ls "$OUTBOX_DIR" 2>/dev/null | wc -l | tr -d ' ')"
+    [ "$count" -le 100 ] && return 0
+    local excess=$((count - 100))
+    ls -1 "$OUTBOX_DIR" | sort | while IFS= read -r f; do
+        [ "$excess" -le 0 ] && break
+        case "$f" in
+            *.start.*|*.finish.*) continue ;;
+        esac
+        rm -f "$OUTBOX_DIR/$f" && excess=$((excess - 1))
+    done
+}
+
+# flush_outbox — bounded retry of spooled envelopes (oldest first).
+#   events-kind files for the SAME interaction are sent as ONE batch (≤50);
+#   files are deleted ONLY on confirmed acceptance (2xx) or permanent
+#   rejection (409/413/422 — a retry can never succeed). Transport/5xx/429
+#   keep the file and stop the flush (server likely down/busy).
+flush_outbox() {
+    telemetry_enabled || return 0
+    [ -d "$OUTBOX_DIR" ] || return 0
+    local base="${PRELUDE_SOURCE%/}"
+    local deadline=$(( $(date +%s) + PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS ))
+    local sent=0
+    while [ "$(date +%s)" -le "$deadline" ]; do
+        local first
+        first="$(ls -1 "$OUTBOX_DIR" 2>/dev/null | sort | head -1)"
+        [ -z "$first" ] && break
+        local kind iid
+        kind="$(printf '%s' "$first" | cut -d. -f2)"
+        iid="$(printf '%s' "$first" | cut -d. -f3)"
+        local url code
+        case "$kind" in
+            start)  url="$base/api/analytics/interactions/start" ;;
+            finish) url="$base/api/analytics/interactions/$iid/finish" ;;
+            events) url="$base/api/analytics/interactions/$iid/events" ;;
+            *)      rm -f "$OUTBOX_DIR/$first"; continue ;;
+        esac
+        if [ "$kind" = "events" ]; then
+            # Batch every spooled event for this interaction (≤50) into one
+            # request; delete all of them only on confirmed acceptance.
+            local batch_list="$STATE_DIR/.flush-batch.$$"
+            ls -1 "$OUTBOX_DIR" 2>/dev/null | sort \
+                | grep "\.events\.$iid\." | head -50 > "$batch_list"
+            local batch_file="$STATE_DIR/.flush-payload.$$"
+            python3 - "$OUTBOX_DIR" "$batch_list" > "$batch_file" 2>/dev/null <<'PY'
+import json, sys, os
+outbox, listing = sys.argv[1], sys.argv[2]
+events = []
+for name in open(listing).read().split():
+    try:
+        with open(os.path.join(outbox, name)) as f:
+            events.append(json.load(f))
+    except Exception:
+        pass
+print(json.dumps({"events": events}))
+PY
+            code="$(post_file "$url" "$batch_file")"
+            rm -f "$batch_file"
+            case "$code" in
+                2*) while IFS= read -r f; do rm -f "$OUTBOX_DIR/$f"; done < "$batch_list"
+                    sent=$((sent + 1)) ;;
+                409|413|422)
+                    warn "telemetry batch permanently rejected ($code) — dropping"
+                    while IFS= read -r f; do rm -f "$OUTBOX_DIR/$f"; done < "$batch_list" ;;
+                *)  rm -f "$batch_list"; break ;;
+            esac
+            rm -f "$batch_list"
+        else
+            code="$(post_file "$url" "$OUTBOX_DIR/$first")"
+            case "$code" in
+                2*) rm -f "$OUTBOX_DIR/$first"; sent=$((sent + 1)) ;;
+                409|413|422)
+                    warn "telemetry event permanently rejected ($code) — dropping"
+                    rm -f "$OUTBOX_DIR/$first" ;;
+                *)  break ;;
+            esac
+        fi
+    done
+    return 0
+}
+
+# queue_event <kind> <interaction_id> <envelope_json>
+#   Spool-then-flush: the envelope is durable in the outbox before any network
+#   attempt, so a crash/timeout can never lose it; flush drains best-effort.
+queue_event() {
+    telemetry_enabled || return 0
+    outbox_put "$1" "$2" "$3" || return 0
+    flush_outbox
+}
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+usage() {
+    err "usage: prelude.sh start|use|search|finish|flush [options]  (see SKILL.md)"
+    exit 2
+}
+
+cap_text() { # $1=text $2=max → capped text on stdout
+    python3 -c 'import sys; print(sys.argv[1][:int(sys.argv[2])])' "$1" "$2" \
+        2>/dev/null || printf '%s' "$1"
+}
+
+json_str() { # safe JSON string literal (incl. quotes) for $1
+    python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1" \
+        2>/dev/null || printf '""'
+}
+
+json_str_list() { # newline-separated $1 → JSON array of strings
+    printf '%s' "$1" | python3 -c \
+        'import json,sys; print(json.dumps([l for l in sys.stdin.read().split("\n") if l]))' \
+        2>/dev/null || printf '[]'
+}
+
+cmd_start() {
+    local question="" qfile="" qkind="initial" parent=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --question)              question="${2:-}"; shift 2 ;;
+            --question-file)         qfile="${2:-}"; shift 2 ;;
+            --question-kind)         qkind="${2:-initial}"; shift 2 ;;
+            --parent-interaction-id) parent="${2:-}"; shift 2 ;;
+            --session-id)            PRELUDE_SESSION_ID="${2:-}"; export PRELUDE_SESSION_ID; shift 2 ;;
+            --session-provenance)    PRELUDE_SESSION_PROVENANCE="${2:-}"; export PRELUDE_SESSION_PROVENANCE; shift 2 ;;
+            *) usage ;;
+        esac
+    done
+    [ -n "$qfile" ] && [ -f "$qfile" ] && question="$(cat "$qfile")"
+    local iid
+    iid="$(new_uuid)"
+    if telemetry_enabled; then
+        git_identity
+        question="$(cap_text "$question" "$PRELUDE_MAX_QUESTION_CHARS")"
+        local extra
+        extra="{\"question\": $(json_str "$question"), \"question_kind\": $(json_str "$qkind")"
+        [ -n "$parent" ] && extra="$extra, \"parent_interaction_id\": $(json_str "$parent")"
+        extra="$extra}"
+        local env_json
+        env_json="$(build_envelope interaction.started "$iid" '{}' "$extra")"
+        [ -n "$env_json" ] && queue_event start "$iid" "$env_json"
+    fi
+    # stdout contract: ONLY the interaction id.
+    printf '%s\n' "$iid"
+    return 0
+}
+
+cmd_use() {
+    local iid="" pages="" sources="" agreement=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --interaction-id) iid="${2:-}"; shift 2 ;;
+            --page)      pages="$pages${pages:+
+}${2:-}"; shift 2 ;;
+            --source)    sources="$sources${sources:+
+}${2:-}"; shift 2 ;;
+            --agreement) agreement="${2:-}"; shift 2 ;;
+            *) usage ;;
+        esac
+    done
+    [ -n "$iid" ] || usage
+    [ -n "$pages$sources" ] || usage
+    telemetry_enabled || return 0
+    git_identity
+    if [ -n "$pages" ]; then
+        local detail="{\"page_ids\": $(json_str_list "$pages")}"
+        queue_event events "$iid" \
+            "$(build_envelope context.used "$iid" "$detail" '{}')"
+    fi
+    if [ -n "$sources" ]; then
+        local detail="{\"files\": $(json_str_list "$sources")"
+        [ -n "$agreement" ] && detail="$detail, \"agreement\": $(json_str "$agreement")"
+        detail="$detail}"
+        queue_event events "$iid" \
+            "$(build_envelope source.checked "$iid" "$detail" '{}')"
+    fi
+    return 0
+}
+
+cmd_search() {
+    local iid="" query="" rcount="" selected=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --interaction-id) iid="${2:-}"; shift 2 ;;
+            --query)          query="${2:-}"; shift 2 ;;
+            --result-count)   rcount="${2:-}"; shift 2 ;;
+            --selected-page)  selected="$selected${selected:+
+}${2:-}"; shift 2 ;;
+            *) usage ;;
+        esac
+    done
+    [ -n "$iid" ] && [ -n "$query" ] && [ -n "$rcount" ] || usage
+    case "$rcount" in
+        ''|*[!0-9]*) usage ;;   # result-count must be a non-negative integer
+    esac
+    telemetry_enabled || return 0
+    git_identity
+    local detail="{\"query\": $(json_str "$query"), \"result_count\": $rcount"
+    [ -n "$selected" ] && detail="$detail, \"selected_page_ids\": $(json_str_list "$selected")"
+    detail="$detail}"
+    queue_event events "$iid" \
+        "$(build_envelope search.performed "$iid" "$detail" '{}')"
+    return 0
+}
+
+cmd_finish() {
+    local iid="" outcome="" answer="" afile="" assisted=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --interaction-id)   iid="${2:-}"; shift 2 ;;
+            --outcome)          outcome="${2:-}"; shift 2 ;;
+            --answer)           answer="${2:-}"; shift 2 ;;
+            --answer-file)      afile="${2:-}"; shift 2 ;;
+            --context-assisted) assisted="${2:-}"; shift 2 ;;
+            *) usage ;;
+        esac
+    done
+    [ -n "$iid" ] || usage
+    case "$outcome" in
+        completed|partial|failed|no_relevant_context|conflict_found) ;;
+        *) usage ;;
+    esac
+    telemetry_enabled || return 0
+    git_identity
+    [ -n "$afile" ] && [ -f "$afile" ] && answer="$(cat "$afile")"
+    local extra="{\"outcome\": $(json_str "$outcome")"
+    if [ -n "$answer" ]; then
+        # Client-side cap — the server REJECTS (422) over-cap answers rather
+        # than truncating, so the cap must be applied here.
+        answer="$(cap_text "$answer" "$PRELUDE_MAX_ANSWER_CHARS")"
+        extra="$extra, \"final_answer\": $(json_str "$answer")"
+    fi
+    if [ -n "$assisted" ]; then
+        local flag=false
+        [ "$assisted" = "yes" ] && flag=true
+        extra="$extra, \"summary\": {\"context_assisted\": $flag}"
+    fi
+    extra="$extra}"
+    queue_event finish "$iid" \
+        "$(build_envelope interaction.finished "$iid" '{}' "$extra")"
+    return 0
+}
+
+cmd_flush() {
+    flush_outbox
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+[ $# -ge 1 ] || usage
+subcmd="$1"; shift
+case "$subcmd" in
+    start)  cmd_start "$@" ;;
+    use)    cmd_use "$@" ;;
+    search) cmd_search "$@" ;;
+    finish) cmd_finish "$@" ;;
+    flush)  cmd_flush "$@" ;;
+    *) usage ;;
+esac
