@@ -2285,6 +2285,180 @@ async def get_audit_log(
             "next_before_id": next_before}
 
 
+# --- Analytics intake (skill usage telemetry) --------------------------------
+# Open-with-caps like conflict intake (every skill user must be able to report;
+# no token). Contract: docs/STATISTICS_SPEC.md §2. All heavy validation +
+# idempotency lives in analytics_store; these endpoints are thin adapters.
+# Telemetry must NEVER break an agent: contract violations return 4xx (client
+# bugs should surface in tests), but unexpected storage failures return 200
+# with accepted=false — the skill treats intake as fire-and-forget.
+
+from api.analytics_store import (  # noqa: E402
+    AnalyticsStore as _AnalyticsStore,
+    DuplicateEventConflict as _DupEventConflict,
+    EventValidationError as _EventValidationError,
+    InteractionConflict as _InteractionConflict,
+)
+
+
+def _get_analytics_store():
+    """Singleton AnalyticsStore on app.state (same pattern as _get_store)."""
+    store = getattr(app.state, "analytics_store", None)
+    if store is None:
+        store = _AnalyticsStore()
+        app.state.analytics_store = store
+    return store
+
+
+# Fixed-window per-IP intake rate limit (in-memory; internal scale).
+_analytics_rate: Dict[str, tuple] = {}
+
+
+def _analytics_intake_gate(request: Request) -> None:
+    """503 when disabled; 429 (+Retry-After) over the per-IP event budget."""
+    if os.environ.get("PRELUDE_ANALYTICS_INTAKE_DISABLED", "").lower() in (
+        "1", "true", "yes",
+    ):
+        raise HTTPException(status_code=503,
+                            detail="Analytics intake is disabled on this server.")
+    try:
+        limit = int(os.environ.get("PRELUDE_ANALYTICS_MAX_EVENTS_PER_MINUTE",
+                                   "600"))
+    except ValueError:
+        limit = 600
+    ip = request.client.host if request.client else "unknown"
+    import time as _time
+    window = int(_time.time() // 60)
+    prev_window, count = _analytics_rate.get(ip, (window, 0))
+    if prev_window != window:
+        count = 0
+    if count >= limit:
+        raise HTTPException(status_code=429,
+                            detail="Analytics intake rate limit exceeded.",
+                            headers={"Retry-After": "60"})
+    _analytics_rate[ip] = (window, count + 1)
+
+
+async def _analytics_body(request: Request) -> dict:
+    """Read + parse the JSON body with the 64KiB request cap (413/422)."""
+    try:
+        max_bytes = int(os.environ.get("PRELUDE_ANALYTICS_MAX_REQUEST_BYTES",
+                                       "65536"))
+    except ValueError:
+        max_bytes = 65536
+    raw = await request.body()
+    if len(raw) > max_bytes:
+        raise HTTPException(status_code=413,
+                            detail=f"Request exceeds {max_bytes} bytes.")
+    try:
+        body = json.loads(raw)
+    except Exception:
+        raise HTTPException(status_code=422, detail="Body must be JSON.")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="Body must be a JSON object.")
+    return body
+
+
+def _analytics_storage_unavailable(exc: Exception):
+    logger.warning(f"analytics intake storage failure (fire-and-forget): {exc}")
+    from fastapi.responses import JSONResponse
+    return JSONResponse(status_code=200,
+                        content={"accepted": False,
+                                 "error": "storage_unavailable"})
+
+
+@app.post("/api/analytics/interactions/start")
+async def analytics_interaction_start(request: Request):
+    """Open an interaction. The CLIENT generates interaction_id (uuid) — the
+    server honors it (offline-resilient by construction), never allocates."""
+    _analytics_intake_gate(request)
+    body = await _analytics_body(request)
+    store = _get_analytics_store()
+    # Backpressure: cap concurrently-active interactions per installation.
+    inst = (body.get("identity") or {}).get("installation_id")
+    if inst:
+        try:
+            cap = int(os.environ.get(
+                "PRELUDE_ANALYTICS_MAX_ACTIVE_INTERACTIONS_PER_INSTALLATION",
+                "100"))
+        except ValueError:
+            cap = 100
+        try:
+            if await store.count_active_interactions(inst) >= cap:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many active interactions for this installation.",
+                    headers={"Retry-After": "3600"})
+        except HTTPException:
+            raise
+        except Exception:
+            pass  # cap check is best-effort
+    try:
+        result = await store.record_start(body)
+    except _EventValidationError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except (_InteractionConflict, _DupEventConflict) as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except Exception as e:
+        return _analytics_storage_unavailable(e)
+    from fastapi.responses import JSONResponse
+    from api.analytics_store import now_utc as _now_utc
+    try:
+        answer_cap = int(os.environ.get("PRELUDE_ANALYTICS_MAX_ANSWER_CHARS",
+                                        "2000"))
+    except ValueError:
+        answer_cap = 2000
+    return JSONResponse(
+        status_code=200 if result["duplicate"] else 201,
+        content={**result, "server_time": _now_utc(),
+                 "limits": {"event_bytes": 65536, "answer_chars": answer_cap}})
+
+
+@app.post("/api/analytics/interactions/{interaction_id}/events")
+async def analytics_interaction_events(interaction_id: str, request: Request):
+    """Append event(s). Accepts one event object or {events: [1..50]};
+    batches are transactional (a malformed batch ingests nothing)."""
+    _analytics_intake_gate(request)
+    body = await _analytics_body(request)
+    events = body.get("events") if "events" in body else [body]
+    if not isinstance(events, list):
+        raise HTTPException(status_code=422, detail="events must be a list.")
+    store = _get_analytics_store()
+    try:
+        result = await store.record_events(interaction_id, events)
+    except _EventValidationError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except _DupEventConflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except Exception as e:
+        return _analytics_storage_unavailable(e)
+    from fastapi.responses import JSONResponse
+    all_dup = all(r["duplicate"] for r in result["results"])
+    return JSONResponse(status_code=200 if all_dup else 202, content=result)
+
+
+@app.post("/api/analytics/interactions/{interaction_id}/finish")
+async def analytics_interaction_finish(interaction_id: str, request: Request):
+    """Close an interaction. Conflicting finish → 409 (closed never reopens);
+    semantic duplicate (same outcome + answer) → 200. Oversized final_answer
+    is REJECTED (422) — the client caps before sending."""
+    _analytics_intake_gate(request)
+    body = await _analytics_body(request)
+    body["interaction_id"] = interaction_id
+    store = _get_analytics_store()
+    try:
+        result = await store.record_finish(body)
+    except _EventValidationError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except (_InteractionConflict, _DupEventConflict) as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except Exception as e:
+        return _analytics_storage_unavailable(e)
+    from fastapi.responses import JSONResponse
+    return JSONResponse(status_code=200 if result["duplicate"] else 202,
+                        content=result)
+
+
 # --- Auto Correction toggle (the global CONFLICT_RECONCILE schedule) --------
 # The toggle IS the sentinel schedule's `enabled` flag (single source of truth).
 # Exposed via dedicated endpoints because the generic schedule API is 5-part

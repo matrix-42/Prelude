@@ -827,3 +827,13 @@ class AnalyticsStore:
     def _count_events_sync(self) -> int:
         with self._conn() as conn:
             return conn.execute("SELECT COUNT(*) FROM analytics_events").fetchone()[0]
+
+    async def count_active_interactions(self, installation_id: str) -> int:
+        return await self._run(self._count_active_sync, installation_id)
+
+    def _count_active_sync(self, installation_id: str) -> int:
+        with self._conn() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM analytics_interactions "
+                "WHERE installation_id = ? AND status = 'active'",
+                (installation_id,)).fetchone()[0]
