@@ -1974,6 +1974,7 @@ def _parse_wiki_key_branch(key: str) -> tuple:
 
 @app.get("/api/wiki/lookup/resolve")
 async def wiki_lookup_resolve(
+    request: Request,
     repo: str = Query(..., description="Repository name (e.g. 'fortincm')"),
     branch: str = Query(..., description="Branch name (the wiki's branch identity)"),
     subfolder: str = Query(
@@ -1991,33 +1992,49 @@ async def wiki_lookup_resolve(
     409 if multiple keys match (ambiguous).
     """
     matches = _ws.find_key_by_repo_branch(repo, branch, subfolder)
+    from api import analytics as _an
     if not matches:
+        await _an.record(event_type=_an.E.WIKI_RESOLVE, request=request,
+                         branch=branch, subfolder=subfolder,
+                         outcome="not_found", count_value=0,
+                         detail={"repo": repo})
         raise HTTPException(
             status_code=404,
             detail=f"No wiki found for repo={repo!r} branch={branch!r} "
                    f"subfolder={subfolder!r}",
         )
     if len(matches) > 1:
+        await _an.record(event_type=_an.E.WIKI_RESOLVE, request=request,
+                         branch=branch, subfolder=subfolder,
+                         outcome="ambiguous", count_value=len(matches),
+                         detail={"repo": repo})
         raise HTTPException(
             status_code=409,
             detail={"message": "Ambiguous: multiple keys match", "keys": matches},
         )
+    await _an.record(event_type=_an.E.WIKI_RESOLVE, request=request,
+                     repo_key=matches[0], branch=branch, subfolder=subfolder,
+                     outcome="ok", count_value=1)
     return {"key": matches[0]}
 
 
 @app.get("/api/wiki/lookup/list")
-async def wiki_lookup_list_all():
+async def wiki_lookup_list_all(request: Request):
     """List all wikis available on this server.
 
     Phase 3/4: each branch of a repo is a distinct entry. Entries from
     branch-aware (5-part) storage dirs carry `branch_id` and `branch`
     fields; legacy 4-part entries carry `branch_id=null, branch=null`.
     """
-    return {"wikis": _ws.list_all_wikis()}
+    from api import analytics as _an
+    wikis = _ws.list_all_wikis()
+    await _an.record(event_type=_an.E.CATALOG_LISTED, request=request,
+                     outcome="ok", count_value=len(wikis))
+    return {"wikis": wikis}
 
 
 @app.get("/api/wiki/lookup/list/{key}")
-async def wiki_lookup_list(key: str):
+async def wiki_lookup_list(key: str, request: Request):
     """
     Get the wiki index for a specific wiki key.
     Returns the structure (titles, descriptions, page ids, packages) without page content.
@@ -2026,6 +2043,7 @@ async def wiki_lookup_list(key: str):
     OR the 5-part branch-aware `repo_type__owner__repo__b-<hex>__language`.
     The 5-part variant resolves to the (repo, branch)-specific storage dir.
     """
+    from api import analytics as _an
     repo_type, owner, repo, language, branch = _parse_wiki_key_branch(key)
     # The subfolder is folded into the key's identity hash and is NOT recoverable
     # from the branch alone; recover it from generation.yaml so a subfolder-scoped
@@ -2034,29 +2052,49 @@ async def wiki_lookup_list(key: str):
     subfolder = _ws.subfolder_for_key(key)
     manifest = _ws.read_manifest(owner, repo, repo_type, language, branch, subfolder)
     if not manifest:
+        await _an.record(event_type=_an.E.MANIFEST_DELIVERED, request=request,
+                         repo_key=key, branch=branch, subfolder=subfolder,
+                         outcome="not_found", count_value=0)
         raise HTTPException(status_code=404, detail=f"Wiki not found: {key}")
+    pages = (manifest.get("wiki_structure") or {}).get("pages") or []
+    await _an.record(event_type=_an.E.MANIFEST_DELIVERED, request=request,
+                     repo_key=key, branch=branch, subfolder=subfolder,
+                     outcome="ok", count_value=len(pages))
     return manifest
 
 
 @app.get("/api/wiki/lookup/page/{key}/{page_id}", response_class=PlainTextResponse)
-async def wiki_lookup_page(key: str, page_id: str):
+async def wiki_lookup_page(key: str, page_id: str, request: Request):
     """
     Get a single page's markdown content by wiki key and page id.
     Returns raw markdown (text/markdown content type).
 
     Phase 3/4: branch-aware when the key is the 5-part form.
+
+    NOTE: a page DELIVERY is not a page READ — the skill reports actual use
+    via context.used events; this server-observed event only measures
+    delivery (docs/STATISTICS_SPEC.md evidence classes).
     """
+    from api import analytics as _an
     repo_type, owner, repo, language, branch = _parse_wiki_key_branch(key)
     subfolder = _ws.subfolder_for_key(key)  # subfolder wikis: resolve the scoped dir (else 404)
     content = _ws.read_page(owner, repo, repo_type, language, page_id, branch, subfolder)
     if content is None:
+        await _an.record(event_type=_an.E.PAGE_DELIVERED, request=request,
+                         repo_key=key, page_id=page_id, branch=branch,
+                         subfolder=subfolder, outcome="not_found")
         raise HTTPException(status_code=404, detail=f"Page not found: {page_id}")
+    await _an.record(event_type=_an.E.PAGE_DELIVERED, request=request,
+                     repo_key=key, page_id=page_id, branch=branch,
+                     subfolder=subfolder, outcome="ok",
+                     bytes_value=len(content.encode("utf-8")))
     return PlainTextResponse(content=content, media_type="text/markdown")
 
 
 @app.get("/api/wiki/lookup/search/{key}")
 async def wiki_lookup_search(
     key: str,
+    request: Request,
     q: str = Query(..., description="Search query"),
     limit: int = Query(20, description="Max results"),
 ):
@@ -2066,12 +2104,18 @@ async def wiki_lookup_search(
 
     Phase 3/4: branch-aware when the key is the 5-part form.
     """
+    from api import analytics as _an
     repo_type, owner, repo, language, branch = _parse_wiki_key_branch(key)
     subfolder = _ws.subfolder_for_key(key)  # subfolder wikis: resolve the scoped dir (else empty)
     results = _ws.search_pages(
         owner, repo, repo_type, language, q,
         max_results=limit, branch=branch, subfolder=subfolder,
     )
+    # Server-observed search demand (zero-result searches = coverage gaps).
+    await _an.record(event_type=_an.E.SEARCH_SERVED, request=request,
+                     repo_key=key, branch=branch, subfolder=subfolder,
+                     outcome="ok", count_value=len(results),
+                     detail={"query": q[:1024]})
     return {"query": q, "results": results, "total": len(results)}
 
 
