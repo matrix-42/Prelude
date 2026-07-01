@@ -49,7 +49,7 @@ async def test_intake_rejects_unsafe_page_id(client, monkeypatch):
     key = "github__o__r__b-deadbeef__en"
     # Resolution would otherwise succeed — the page_id guard fires first.
     monkeypatch.setattr(apimod._ws, "find_key_by_repo_branch",
-                        lambda repo, branch: [key])
+                        lambda repo, branch, subfolder=None: [key])
     monkeypatch.setattr(apimod._ws, "branch_for_key", lambda k: "main")
     monkeypatch.setattr(apimod._ws, "read_page", lambda *a, **kw: "# page")
     r = await client.post("/api/wiki/conflicts", json={

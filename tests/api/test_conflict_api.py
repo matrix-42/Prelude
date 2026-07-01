@@ -42,7 +42,7 @@ def _ws_ok(monkeypatch):
 
     monkeypatch.setattr(
         api_mod._ws, "find_key_by_repo_branch",
-        lambda repo, branch: [KEY] if (repo, branch) == ("r", "main") else [],
+        lambda repo, branch, subfolder=None: [KEY] if (repo, branch) == ("r", "main") else [],
     )
     monkeypatch.setattr(api_mod._ws, "branch_for_key", lambda key: "main")
     monkeypatch.setattr(
@@ -105,12 +105,57 @@ async def test_post_repo_branch_resolves_key(client, _ws_ok):
 async def test_post_repo_branch_ambiguous_is_409(client, _ws_ok, monkeypatch):
     monkeypatch.setattr(
         _ws_ok._ws, "find_key_by_repo_branch",
-        lambda repo, branch: [KEY, KEY2],
+        lambda repo, branch, subfolder=None: [KEY, KEY2],
     )
     body = {"repo": "r", "branch": "main",
             "page_id": PAGE_ID, "wiki_claim": "x"}
     r = await client.post("/api/wiki/conflicts", json=body)
     assert r.status_code == 409, r.text
+
+
+async def test_post_repo_branch_forwards_subfolder(client, _ws_ok, monkeypatch):
+    """The endpoint threads `subfolder` to find_key_by_repo_branch so a
+    whole-repo and a subfolder wiki of the same repo+branch stay disjoint.
+
+    Absent → None (match any, legacy); "" → whole-repo strict; "<x>" → that
+    subfolder. Here two wikis share (r, main); only the subfolder value picks
+    the subfolder key, and an unscoped report still 409s on the twin pair."""
+    seen = {}
+
+    def fake(repo, branch, subfolder=None):
+        seen["subfolder"] = subfolder
+        if subfolder == "svc":
+            return [KEY2]            # the subfolder wiki ONLY
+        if subfolder == "":
+            return [KEY]             # the whole-repo wiki ONLY
+        return [KEY, KEY2]           # None → both match → ambiguous
+
+    monkeypatch.setattr(_ws_ok._ws, "find_key_by_repo_branch", fake)
+    monkeypatch.setattr(_ws_ok._ws, "branch_for_key", lambda key: "main")
+    monkeypatch.setattr(
+        _ws_ok._ws, "read_page",
+        lambda owner, repo, repo_type, language, page_id, branch: (
+            PAGE_BODY if page_id == PAGE_ID else None
+        ),
+    )
+    base = {"repo": "r", "branch": "main", "page_id": PAGE_ID, "wiki_claim": "x"}
+
+    # subfolder="svc" → resolves the subfolder key, not 409.
+    r = await client.post("/api/wiki/conflicts", json={**base, "subfolder": "svc"})
+    assert r.status_code == 200, r.text
+    assert r.json()["key"] == KEY2
+    assert seen["subfolder"] == "svc"
+
+    # subfolder="" → whole-repo key strictly.
+    r = await client.post("/api/wiki/conflicts", json={**base, "subfolder": ""})
+    assert r.status_code == 200, r.text
+    assert r.json()["key"] == KEY
+    assert seen["subfolder"] == ""
+
+    # absent → None → both match → 409 (legacy/backward-compatible behaviour).
+    r = await client.post("/api/wiki/conflicts", json=base)
+    assert r.status_code == 409, r.text
+    assert seen["subfolder"] is None
 
 
 async def test_post_repo_branch_no_match_is_404(client, _ws_ok):

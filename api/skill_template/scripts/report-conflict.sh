@@ -48,15 +48,20 @@ if ! command -v curl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; th
   echo "report-conflict: curl/python3 unavailable; skipping" >&2; exit 0
 fi
 
-BODY="$(python3 - "$KEY" "${PRELUDE_REPO:-}" "${PRELUDE_BRANCH:-}" "$PAGE" "$CLAIM" "$SOURCE_TRUTH" "$SOURCE_REF" "$NOTE" <<'PY'
+BODY="$(python3 - "$KEY" "${PRELUDE_REPO:-}" "${PRELUDE_BRANCH:-}" "${PRELUDE_SUBFOLDER:-}" "$PAGE" "$CLAIM" "$SOURCE_TRUTH" "$SOURCE_REF" "$NOTE" <<'PY'
 import json, sys
-key, repo, branch, page, claim, truth, ref, note = sys.argv[1:9]
+key, repo, branch, subfolder, page, claim, truth, ref, note = sys.argv[1:10]
 cap = lambda s, n=4000: (s or "")[:n]
 body = {"page_id": cap(page, 512), "wiki_claim": cap(claim)}
 if key:
     body["key"] = key
 elif repo and branch:
     body["repo"], body["branch"] = repo, branch
+    # Scope the repo+branch fallback to this subfolder so a whole-repo and a
+    # subfolder wiki of the same repo+branch never both match (409). Empty
+    # string = whole-repo strict; a value = that subfolder. Always sent
+    # (mirrors config.env PRELUDE_SUBFOLDER) so whole-repo skills disambiguate.
+    body["subfolder"] = subfolder
 if truth: body["source_truth"] = cap(truth)
 if ref:   body["source_ref"] = cap(ref, 512)
 if note:  body["note"] = cap(note)

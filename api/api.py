@@ -2092,6 +2092,11 @@ class _ConflictReport(BaseModel):
     key: Optional[str] = None
     repo: Optional[str] = None
     branch: Optional[str] = None
+    # Subfolder scope, used ONLY with repo+branch (the key already encodes it).
+    # None (absent) → match any scope (legacy callers, unchanged). "" → whole-repo
+    # ONLY. "<x>" → that subfolder ONLY. Disambiguates a whole-repo wiki from a
+    # subfolder wiki of the same repo+branch (otherwise both match → 409).
+    subfolder: Optional[str] = None
     page_id: str = Field(..., max_length=512)
     wiki_claim: str = Field(..., max_length=_CONFLICT_MAX_FIELD_LEN)
     source_truth: Optional[str] = Field(None, max_length=_CONFLICT_MAX_FIELD_LEN)
@@ -2148,11 +2153,12 @@ async def report_wiki_conflict(body: _ConflictReport, request: Request):
 
     # 1. Resolve the canonical 5-part key (repo+branch is authoritative).
     if body.repo and body.branch:
-        matches = _ws.find_key_by_repo_branch(body.repo, body.branch)
+        matches = _ws.find_key_by_repo_branch(body.repo, body.branch, body.subfolder)
         if not matches:
             raise HTTPException(
                 status_code=404,
-                detail=f"No wiki found for repo={body.repo!r} branch={body.branch!r}",
+                detail=f"No wiki found for repo={body.repo!r} branch={body.branch!r} "
+                       f"subfolder={body.subfolder!r}",
             )
         if len(matches) > 1:
             raise HTTPException(
