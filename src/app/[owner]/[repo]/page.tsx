@@ -1501,26 +1501,37 @@ export default function RepoWikiPage() {
           console.warn('Active-job check failed, will start new generation', e);
         }
 
-        if (!canAutoGenerate(effectiveRepoInfo, currentToken)) {
-          setIsLoading(false);
-          setLoadingMessage(undefined);
-          setIsGenerationModalOpen(true);
-          return;
-        }
-
         // Final epoch gate: never act on an old-scope load after a
         // branch/subfolder flip (the reload will handle the new scope).
         if (scopeEpochRef.current !== myEpoch) return;
 
         // The user already clicked Generate and confirmRefresh navigated to
-        // this (new-scope) URL — honor that explicit intent and start
-        // generation now, under the resolved scope, rather than re-opening
-        // the modal. Consume the one-shot flag so a later plain reload of
-        // this same URL opens the modal instead of silently regenerating.
+        // this (new-scope) URL — honor that EXPLICIT intent and start
+        // generation now, under the resolved scope, rather than re-opening the
+        // modal. Checked BEFORE the canAutoGenerate token gate on purpose: a
+        // fresh onboard always changes the branch (empty URL → resolved
+        // branch), which routes the click through here; gating on a token
+        // first would SILENTLY drop the click for a public repo (no token
+        // needed) or a Chrome-autofilled token React never captured — the
+        // "click Generate → flash → nothing happens" bug. Honor the click and
+        // let the backend decide: a public repo succeeds; a private repo with
+        // no usable token fails at clone with a clear error, which is far
+        // better than an identical modal silently reopening. Consume the
+        // one-shot flag so a later plain reload of this URL opens the modal.
         if (pendingGenerateRef.current) {
           pendingGenerateRef.current = false;
           console.log('Pending generate intent — starting backend context generation.');
           startBackendGeneration();
+          return;
+        }
+
+        // No explicit click: a non-local repo with neither a typed nor a
+        // stored token can't usefully auto-anything — open the modal so the
+        // user can supply one (rather than auto-starting a doomed clone).
+        if (!canAutoGenerate(effectiveRepoInfo, currentToken)) {
+          setIsLoading(false);
+          setLoadingMessage(undefined);
+          setIsGenerationModalOpen(true);
           return;
         }
 

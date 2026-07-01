@@ -147,6 +147,9 @@ export function GenerationModal({
   const [localIncludedDirs, setLocalIncludedDirs] = useState(includedDirs);
   const [localIncludedFiles, setLocalIncludedFiles] = useState(includedFiles);
   const [localToken, setLocalToken] = useState('');
+  // Raw <input> ref: read the DOM value at submit to capture a Chrome
+  // password-manager autofill that never fired onChange (localToken stays '').
+  const tokenInputRef = useRef<HTMLInputElement>(null);
   const [localPlatform, setLocalPlatform] = useState<'github'|'gitlab'|'bitbucket'>(repositoryType);
   const [showTokenSection, setShowTokenSection] = useState(showTokenInput);
 
@@ -216,8 +219,14 @@ export function GenerationModal({
       setExcludedFiles(localExcludedFiles);
       setIncludedDirs(localIncludedDirs);
       setIncludedFiles(localIncludedFiles);
+      // Effective token: prefer the controlled state, but fall back to the raw
+      // input's DOM value so a Chrome-autofilled token (which may never fire
+      // onChange, leaving localToken empty) is still submitted. `.trim()` so a
+      // stray autofill of whitespace doesn't count as a token.
+      const domToken = tokenInputRef.current?.value?.trim() || '';
+      const effectiveToken = localToken.trim() || domToken;
       // Pass filter values explicitly — parent cannot read updated state synchronously
-      onGenerate(localToken || undefined, {
+      onGenerate(effectiveToken || undefined, {
         excludedDirs: localExcludedDirs,
         excludedFiles: localExcludedFiles,
         includedDirs: localIncludedDirs,
@@ -489,6 +498,7 @@ export function GenerationModal({
                   allowPlatformChange={false}
                   hasStoredToken={hasStoredToken}
                   onClearStoredToken={onClearStoredToken}
+                  inputRef={tokenInputRef}
                 />
               )}
               {isAuthLoading && (

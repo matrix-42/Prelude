@@ -18,18 +18,27 @@ interface TokenInputProps {
   hasStoredToken?: boolean;
   /** Called when the user requests to clear the server-stored token. */
   onClearStoredToken?: () => void;
+  /** Ref to the raw <input> so the caller can read the DOM value at submit
+   *  time. Chrome's password-manager can PASSIVELY autofill this field (the
+   *  token is visible / revealable) without dispatching an `input` event, so
+   *  the controlled `accessToken` state stays empty and the token would be
+   *  dropped. Reading `inputRef.current.value` at submit captures the
+   *  autofilled value regardless of whether onChange ever fired. */
+  inputRef?: React.Ref<HTMLInputElement>;
 }
 
 export default function TokenInput({
   selectedPlatform,
   setSelectedPlatform,
-  accessToken,
+  // `accessToken` is intentionally not consumed: the input is uncontrolled
+  // (see the <input> below) so its value lives in the DOM, not this prop.
   setAccessToken,
   showTokenSection = true,
   onToggleTokenSection,
   allowPlatformChange = true,
   hasStoredToken = false,
   onClearStoredToken,
+  inputRef,
 }: TokenInputProps) {
   const [revealToken, setRevealToken] = React.useState(false);
   const { messages: t } = useLanguage();
@@ -97,8 +106,17 @@ export default function TokenInput({
             <div className="flex gap-2 items-stretch">
               <input
                 id="access-token"
+                ref={inputRef}
                 type={revealToken ? 'text' : 'password'}
-                value={accessToken}
+                // UNCONTROLLED (defaultValue, not value): a controlled input
+                // reconciles its DOM value back to `accessToken` on every
+                // re-render, which WIPES a Chrome password-manager autofill the
+                // moment any other field changes (localToken stays '' because
+                // passive autofill fires no onChange). Uncontrolled + ref lets
+                // the autofilled value persist; the modal reads it at submit.
+                // The modal unmounts this subtree when closed (returns null), so
+                // each open starts from an empty field — no stale prefill.
+                defaultValue=""
                 onChange={(e) => setAccessToken(e.target.value)}
                 placeholder={
                   hasStoredToken
