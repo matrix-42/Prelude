@@ -2459,6 +2459,159 @@ async def analytics_interaction_finish(interaction_id: str, request: Request):
                         content=result)
 
 
+# --- Stats read API (docs/STATISTICS_SPEC.md §5/§6) ---------------------------
+# All reads are diag-gated (single access level per the locked decision).
+# On-demand SQL over analytics.db; ranges are [from, to) UTC, default 28d,
+# max 366d. NO client_type filtering anywhere (assume all usage is human).
+
+def _stats_range(from_: Optional[str], to: Optional[str]) -> tuple:
+    """Parse/normalize ?from=&to= → (from_iso, to_iso). 422 on invalid."""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    from api.analytics_store import _parse_ts as _pts
+    now = _dt.now(_tz.utc)
+    to_dt = _pts(to) if to else now
+    if to is not None and to_dt is None:
+        raise HTTPException(status_code=422, detail="Invalid `to` timestamp.")
+    frm_dt = _pts(from_) if from_ else (to_dt - _td(days=28))
+    if from_ is not None and frm_dt is None:
+        raise HTTPException(status_code=422, detail="Invalid `from` timestamp.")
+    if frm_dt >= to_dt:
+        raise HTTPException(status_code=422, detail="`from` must be before `to`.")
+    if (to_dt - frm_dt) > _td(days=366):
+        raise HTTPException(status_code=422, detail="Range exceeds 366 days.")
+    return frm_dt.isoformat(), to_dt.isoformat()
+
+
+def _auto_bucket(frm: str, to: str) -> str:
+    from datetime import datetime as _dt, timedelta as _td
+    span = _dt.fromisoformat(to) - _dt.fromisoformat(frm)
+    if span <= _td(hours=48):
+        return "hour"
+    if span <= _td(days=120):
+        return "day"
+    return "week"
+
+
+@app.get("/api/stats/headline")
+async def stats_headline(request: Request,
+                         from_: Optional[str] = Query(None, alias="from"),
+                         to: Optional[str] = Query(None)):
+    """The 10 headline metrics (semantics: docs/STATISTICS_SPEC.md §5).
+    `available_wikis` is a current-state metric from wiki storage enumeration
+    (ignores the range) — the other nine come from analytics events."""
+    _diag_gate(request)
+    frm, t = _stats_range(from_, to)
+    metrics = await _get_analytics_store().stats_headline(frm, t)
+    try:
+        available = len(_ws.list_all_wikis())
+    except Exception:
+        available = 0
+    return {"from": frm, "to": t,
+            "metrics": {"available_wikis": available, **metrics}}
+
+
+@app.get("/api/stats/timeseries")
+async def stats_timeseries(request: Request,
+                           metrics: str = Query("interactions"),
+                           from_: Optional[str] = Query(None, alias="from"),
+                           to: Optional[str] = Query(None),
+                           bucket: Optional[str] = Query(None)):
+    _diag_gate(request)
+    frm, t = _stats_range(from_, to)
+    b = bucket or _auto_bucket(frm, t)
+    if b not in ("hour", "day", "week"):
+        raise HTTPException(status_code=422, detail=f"Unknown bucket: {b}")
+    names = [m.strip() for m in metrics.split(",") if m.strip()]
+    from api.analytics_store import EventValidationError as _EVE
+    try:
+        series = await _get_analytics_store().stats_timeseries(names, frm, t, b)
+    except _EVE as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    return {"from": frm, "to": t, "bucket": b, "series": series}
+
+
+@app.get("/api/stats/adoption")
+async def stats_adoption(request: Request,
+                         from_: Optional[str] = Query(None, alias="from"),
+                         to: Optional[str] = Query(None)):
+    _diag_gate(request)
+    frm, t = _stats_range(from_, to)
+    return {"from": frm, "to": t,
+            **(await _get_analytics_store().stats_adoption(frm, t))}
+
+
+@app.get("/api/stats/delivery")
+async def stats_delivery(request: Request,
+                         from_: Optional[str] = Query(None, alias="from"),
+                         to: Optional[str] = Query(None)):
+    _diag_gate(request)
+    frm, t = _stats_range(from_, to)
+    return {"from": frm, "to": t,
+            **(await _get_analytics_store().stats_delivery(frm, t))}
+
+
+@app.get("/api/stats/quality")
+async def stats_quality(request: Request,
+                        from_: Optional[str] = Query(None, alias="from"),
+                        to: Optional[str] = Query(None)):
+    _diag_gate(request)
+    frm, t = _stats_range(from_, to)
+    return {"from": frm, "to": t,
+            **(await _get_analytics_store().stats_quality(frm, t))}
+
+
+@app.get("/api/stats/operations")
+async def stats_operations(request: Request,
+                           from_: Optional[str] = Query(None, alias="from"),
+                           to: Optional[str] = Query(None)):
+    _diag_gate(request)
+    frm, t = _stats_range(from_, to)
+    return {"from": frm, "to": t,
+            **(await _get_analytics_store().stats_operations(frm, t))}
+
+
+@app.get("/api/stats/interactions")
+async def stats_interactions(request: Request,
+                             from_: Optional[str] = Query(None, alias="from"),
+                             to: Optional[str] = Query(None),
+                             status: Optional[str] = Query(None),
+                             repo_key: Optional[str] = Query(None),
+                             limit: int = Query(50, ge=1, le=200)):
+    _diag_gate(request)
+    frm, t = _stats_range(from_, to)
+    rows = await _get_analytics_store().list_interactions(
+        frm, t, status=status, repo_key=repo_key, limit=limit)
+    return {"from": frm, "to": t, "interactions": rows}
+
+
+@app.get("/api/stats/interactions/{interaction_id}")
+async def stats_interaction_detail(interaction_id: str, request: Request):
+    """One interaction's projection + its ordered event chain."""
+    _diag_gate(request)
+    store = _get_analytics_store()
+    it = await store.get_interaction(interaction_id)
+    if it is None:
+        raise HTTPException(status_code=404, detail="Interaction not found")
+    events = await store.get_events(interaction_id)
+    return {"interaction": it, "events": events}
+
+
+@app.get("/api/stats/events")
+async def stats_raw_events(request: Request,
+                           from_: Optional[str] = Query(None, alias="from"),
+                           to: Optional[str] = Query(None),
+                           event_type: Optional[str] = Query(None),
+                           interaction_id: Optional[str] = Query(None),
+                           limit: int = Query(100, ge=1, le=500)):
+    """Raw event inspection (diagnostics)."""
+    _diag_gate(request)
+    frm, t = _stats_range(from_, to)
+    rows = await _get_analytics_store().list_raw_events(
+        frm, t, event_type=event_type, interaction_id=interaction_id,
+        limit=limit)
+    return {"from": frm, "to": t, "events": rows}
+
+
 # --- Auto Correction toggle (the global CONFLICT_RECONCILE schedule) --------
 # The toggle IS the sentinel schedule's `enabled` flag (single source of truth).
 # Exposed via dedicated endpoints because the generic schedule API is 5-part

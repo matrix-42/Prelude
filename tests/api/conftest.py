@@ -221,7 +221,7 @@ def app():
     """
     # Import inside the fixture so monkeypatch'd env is applied before module load.
     from api.api import app as _app  # type: ignore
-    for attr in ("store", "executor", "scheduler"):
+    for attr in ("store", "executor", "scheduler", "analytics_store"):
         if hasattr(_app.state, attr):
             delattr(_app.state, attr)
     return _app

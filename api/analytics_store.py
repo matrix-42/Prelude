@@ -837,3 +837,279 @@ class AnalyticsStore:
                 "SELECT COUNT(*) FROM analytics_interactions "
                 "WHERE installation_id = ? AND status = 'active'",
                 (installation_id,)).fetchone()[0]
+
+    # ------------------------------------------------------------------
+    # Stats queries (docs/STATISTICS_SPEC.md §5/§6) — on-demand SQL, v1.
+    # NOTE: NO query filters on client_type (inert placeholder — user
+    # decision: assume all usage is human). All ranges are [frm, to).
+    # ------------------------------------------------------------------
+
+    async def stats_headline(self, frm: str, to: str) -> dict:
+        return await self._run(self._stats_headline_sync, frm, to)
+
+    def _stats_headline_sync(self, frm: str, to: str) -> dict:
+        R = "occurred_at >= ? AND occurred_at < ?"
+        with self._conn() as conn:
+            def one(sql, *params):
+                return conn.execute(sql, params).fetchone()[0] or 0
+            # Sync outcome lives in the typed `outcome` column when the client
+            # set it, else in detail JSON — COALESCE covers both producers.
+            sync_ok = one(
+                f"SELECT COUNT(*) FROM analytics_events WHERE "
+                f"event_type='sync.finished' AND {R} AND "
+                f"COALESCE(outcome, json_extract(detail,'$.sync_outcome')) "
+                f"IN ('refreshed','no_change')", frm, to)
+            # commits deduped by observation_key (repo:from:to) so a retried
+            # stale-update run counts its commit range ONCE.
+            commits_observed = one(
+                f"SELECT COALESCE(SUM(cv),0) FROM ("
+                f"  SELECT MAX(count_value) cv FROM analytics_events"
+                f"  WHERE event_type='commits.observed' AND {R}"
+                f"  GROUP BY COALESCE(json_extract(detail,'$.observation_key'),"
+                f"                    event_id))", frm, to)
+            commits_incorporated = one(
+                f"SELECT COALESCE(SUM(cv),0) FROM ("
+                f"  SELECT MAX(count_value) cv FROM analytics_events"
+                f"  WHERE event_type='commits.incorporated' AND {R}"
+                f"  GROUP BY COALESCE(json_extract(detail,'$.observation_key'),"
+                f"                    event_id))", frm, to)
+            return {
+                "active_installations": one(
+                    f"SELECT COUNT(DISTINCT installation_id) FROM analytics_events"
+                    f" WHERE domain='skill' AND installation_id IS NOT NULL AND {R}",
+                    frm, to),
+                "active_actors": one(
+                    f"SELECT COUNT(DISTINCT actor_id) FROM analytics_events"
+                    f" WHERE domain='skill' AND actor_id IS NOT NULL AND {R}",
+                    frm, to),
+                "skill_interactions": one(
+                    f"SELECT COUNT(DISTINCT interaction_id) FROM analytics_events"
+                    f" WHERE event_type='interaction.started' AND {R}", frm, to),
+                "successful_syncs": sync_ok,
+                # context-assisted requires an actual context.used event (the
+                # projection flag is only ever set by one) AND a real start.
+                "context_assisted_interactions": one(
+                    "SELECT COUNT(*) FROM analytics_interactions WHERE "
+                    "context_assisted=1 AND start_event_id IS NOT NULL AND "
+                    "started_at >= ? AND started_at < ?", frm, to),
+                "questions_captured": one(
+                    "SELECT COUNT(*) FROM analytics_interactions WHERE "
+                    "start_event_id IS NOT NULL AND question IS NOT NULL AND "
+                    "question != '' AND started_at >= ? AND started_at < ?",
+                    frm, to),
+                "commits_observed": commits_observed,
+                "commits_incorporated": commits_incorporated,
+                "stale_updates_completed": one(
+                    f"SELECT COUNT(*) FROM analytics_events WHERE "
+                    f"event_type='stale_update.completed' AND {R} AND "
+                    f"outcome IN ('updated','no_change')", frm, to),
+                "conflicts_reported": one(
+                    f"SELECT COUNT(*) FROM analytics_events WHERE "
+                    f"event_type='conflict.reported' AND "
+                    f"observed_by='server_observed' AND {R} AND "
+                    f"json_extract(detail,'$.was_new')", frm, to),
+                "conflicts_resolved": one(
+                    f"SELECT COUNT(*) FROM analytics_events WHERE "
+                    f"event_type='conflict.resolved' AND {R}", frm, to),
+            }
+
+    _TIMESERIES_METRICS = {
+        # metric name -> (SQL WHERE fragment over analytics_events)
+        "interactions": "event_type='interaction.started'",
+        "successful_syncs": ("event_type='sync.finished' AND COALESCE(outcome,"
+                             " json_extract(detail,'$.sync_outcome'))"
+                             " IN ('refreshed','no_change')"),
+        "searches": "event_type IN ('search.performed','wiki.search_served')",
+        "conflicts": ("event_type='conflict.reported'"
+                      " AND observed_by='server_observed'"),
+        "events": "1=1",
+    }
+
+    async def stats_timeseries(self, metrics: list, frm: str, to: str,
+                               bucket: str) -> dict:
+        return await self._run(self._stats_timeseries_sync, metrics, frm, to,
+                               bucket)
+
+    def _stats_timeseries_sync(self, metrics, frm, to, bucket) -> dict:
+        buckets = {
+            "hour": "strftime('%Y-%m-%dT%H:00:00Z', occurred_at)",
+            "day": "strftime('%Y-%m-%d', occurred_at)",
+            # Monday-start weeks, labeled by the Monday date.
+            "week": ("date(occurred_at, '-' || ((strftime('%w', occurred_at)"
+                     " + 6) % 7) || ' days')"),
+        }
+        expr = buckets.get(bucket)
+        if expr is None:
+            raise EventValidationError(f"unknown bucket: {bucket}")
+        out = {}
+        with self._conn() as conn:
+            for m in metrics:
+                cond = self._TIMESERIES_METRICS.get(m)
+                if cond is None:
+                    raise EventValidationError(f"unknown metric: {m}")
+                rows = conn.execute(
+                    f"SELECT {expr} b, COUNT(*) n FROM analytics_events "
+                    f"WHERE {cond} AND occurred_at >= ? AND occurred_at < ? "
+                    f"GROUP BY b ORDER BY b", (frm, to)).fetchall()
+                out[m] = [{"bucket": r["b"], "count": r["n"]} for r in rows]
+        return out
+
+    async def stats_adoption(self, frm: str, to: str) -> dict:
+        return await self._run(self._stats_adoption_sync, frm, to)
+
+    def _stats_adoption_sync(self, frm: str, to: str) -> dict:
+        R = "occurred_at >= ? AND occurred_at < ?"
+        with self._conn() as conn:
+            actors = conn.execute(
+                f"SELECT actor_id, MAX(git_name) git_name,"
+                f" MAX(git_email) git_email,"
+                f" MIN(occurred_at) first_seen, MAX(occurred_at) last_seen,"
+                f" COUNT(DISTINCT interaction_id) interactions,"
+                f" COUNT(DISTINCT repo_key) repos"
+                f" FROM analytics_events WHERE domain='skill'"
+                f" AND actor_id IS NOT NULL AND {R}"
+                f" GROUP BY actor_id ORDER BY last_seen DESC LIMIT 200",
+                (frm, to)).fetchall()
+            installs = conn.execute(
+                f"SELECT installation_id, MAX(skill_version) skill_version,"
+                f" MAX(hostname) hostname,"
+                f" MIN(occurred_at) first_seen, MAX(occurred_at) last_seen,"
+                f" COUNT(DISTINCT interaction_id) interactions"
+                f" FROM analytics_events WHERE domain='skill'"
+                f" AND installation_id IS NOT NULL AND {R}"
+                f" GROUP BY installation_id ORDER BY last_seen DESC LIMIT 200",
+                (frm, to)).fetchall()
+            versions = conn.execute(
+                f"SELECT COALESCE(skill_version,'unknown') v,"
+                f" COUNT(DISTINCT installation_id) n"
+                f" FROM analytics_events WHERE domain='skill' AND {R}"
+                f" GROUP BY v ORDER BY n DESC", (frm, to)).fetchall()
+            repos = conn.execute(
+                f"SELECT repo_key, COUNT(DISTINCT actor_id) actors,"
+                f" COUNT(DISTINCT interaction_id) interactions,"
+                f" MAX(occurred_at) last_used"
+                f" FROM analytics_events WHERE domain='skill'"
+                f" AND repo_key IS NOT NULL AND {R}"
+                f" GROUP BY repo_key ORDER BY last_used DESC LIMIT 200",
+                (frm, to)).fetchall()
+        return {"actors": [dict(r) for r in actors],
+                "installations": [dict(r) for r in installs],
+                "skill_versions": [dict(r) for r in versions],
+                "repos": [dict(r) for r in repos]}
+
+    async def stats_delivery(self, frm: str, to: str) -> dict:
+        return await self._run(self._stats_delivery_sync, frm, to)
+
+    def _stats_delivery_sync(self, frm: str, to: str) -> dict:
+        R = "occurred_at >= ? AND occurred_at < ?"
+        with self._conn() as conn:
+            sync_outcomes = conn.execute(
+                f"SELECT COALESCE(outcome, json_extract(detail,"
+                f" '$.sync_outcome'), 'unknown') o, COUNT(*) n"
+                f" FROM analytics_events WHERE event_type='sync.finished'"
+                f" AND {R} GROUP BY o", (frm, to)).fetchall()
+            deliveries = conn.execute(
+                f"SELECT event_type, COUNT(*) n FROM analytics_events"
+                f" WHERE observed_by='server_observed' AND event_type IN"
+                f" ('wiki.resolve','wiki.manifest_delivered',"
+                f"  'wiki.page_delivered','wiki.search_served',"
+                f"  'skill.package_downloaded') AND {R}"
+                f" GROUP BY event_type", (frm, to)).fetchall()
+            zero_result = conn.execute(
+                f"SELECT COUNT(*) FROM analytics_events WHERE {R} AND ("
+                f" (event_type='search.performed' AND"
+                f"  json_extract(detail,'$.result_count')=0) OR"
+                f" (event_type='wiki.search_served' AND count_value=0))",
+                (frm, to)).fetchone()[0]
+            pages_used = conn.execute(
+                "SELECT COALESCE(SUM(pages_used_count),0) FROM"
+                " analytics_interactions WHERE started_at >= ? AND"
+                " started_at < ?", (frm, to)).fetchone()[0]
+        return {"sync_outcomes": {r["o"]: r["n"] for r in sync_outcomes},
+                "deliveries": {r["event_type"]: r["n"] for r in deliveries},
+                "zero_result_searches": zero_result,
+                "pages_used_total": pages_used}
+
+    async def stats_quality(self, frm: str, to: str) -> dict:
+        return await self._run(self._stats_quality_sync, frm, to)
+
+    def _stats_quality_sync(self, frm: str, to: str) -> dict:
+        with self._conn() as conn:
+            statuses = conn.execute(
+                "SELECT status, COUNT(*) n FROM analytics_interactions"
+                " WHERE started_at >= ? AND started_at < ?"
+                " GROUP BY status", (frm, to)).fetchall()
+            gaps = conn.execute(
+                "SELECT COUNT(*) FROM analytics_events WHERE"
+                " event_type='coverage.gap' AND occurred_at >= ? AND"
+                " occurred_at < ?", (frm, to)).fetchone()[0]
+            questions = conn.execute(
+                "SELECT interaction_id, question, question_kind, status,"
+                " repo_key, started_at, context_assisted"
+                " FROM analytics_interactions WHERE start_event_id IS NOT NULL"
+                " AND question IS NOT NULL AND question != ''"
+                " AND started_at >= ? AND started_at < ?"
+                " ORDER BY started_at DESC LIMIT 50", (frm, to)).fetchall()
+        return {"interaction_statuses": {r["status"]: r["n"] for r in statuses},
+                "coverage_gaps": gaps,
+                "recent_questions": [dict(r) for r in questions]}
+
+    async def stats_operations(self, frm: str, to: str) -> dict:
+        return await self._run(self._stats_operations_sync, frm, to)
+
+    def _stats_operations_sync(self, frm: str, to: str) -> dict:
+        R = "occurred_at >= ? AND occurred_at < ?"
+        with self._conn() as conn:
+            by_type = conn.execute(
+                f"SELECT event_type, COALESCE(outcome,'') o, COUNT(*) n"
+                f" FROM analytics_events WHERE domain='prelude' AND {R}"
+                f" AND (event_type LIKE 'generation.%'"
+                f"      OR event_type LIKE 'stale_update.%'"
+                f"      OR event_type LIKE 'conflict_reconcile.%')"
+                f" GROUP BY event_type, o",
+                (frm, to)).fetchall()
+        out: dict = {}
+        for r in by_type:
+            out.setdefault(r["event_type"], {})[r["o"] or "any"] = r["n"]
+        return {"operations": out}
+
+    async def list_interactions(self, frm: str, to: str, *, status=None,
+                                repo_key=None, limit=50) -> list:
+        return await self._run(self._list_interactions_sync, frm, to,
+                               status, repo_key, limit)
+
+    def _list_interactions_sync(self, frm, to, status, repo_key, limit) -> list:
+        limit = max(1, min(int(limit), 200))
+        conds = ["started_at >= ?", "started_at < ?"]
+        params: list = [frm, to]
+        if status:
+            conds.append("status = ?"); params.append(status)
+        if repo_key:
+            conds.append("repo_key = ?"); params.append(repo_key)
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM analytics_interactions WHERE"
+                f" {' AND '.join(conds)} ORDER BY started_at DESC LIMIT {limit}",
+                params).fetchall()
+            return [dict(r) for r in rows]
+
+    async def list_raw_events(self, frm: str, to: str, *, event_type=None,
+                              interaction_id=None, limit=100) -> list:
+        return await self._run(self._list_raw_events_sync, frm, to,
+                               event_type, interaction_id, limit)
+
+    def _list_raw_events_sync(self, frm, to, event_type, interaction_id,
+                              limit) -> list:
+        limit = max(1, min(int(limit), 500))
+        conds = ["occurred_at >= ?", "occurred_at < ?"]
+        params: list = [frm, to]
+        if event_type:
+            conds.append("event_type = ?"); params.append(event_type)
+        if interaction_id:
+            conds.append("interaction_id = ?"); params.append(interaction_id)
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM analytics_events WHERE {' AND '.join(conds)}"
+                f" ORDER BY occurred_at DESC, id DESC LIMIT {limit}",
+                params).fetchall()
+            return [dict(r) for r in rows]
