@@ -30,6 +30,8 @@ SCRIPT_SRC = (Path(__file__).resolve().parents[2]
 
 class _Recorder(BaseHTTPRequestHandler):
     records: list  # (path, body_dict) — assigned per server instance
+    gets: list     # (path, headers_dict) — recorded GETs (sync traffic)
+    wiki: dict     # path -> (status, bytes) routes for the wiki lookup API
 
     def do_POST(self):  # noqa: N802
         length = int(self.headers.get("Content-Length", "0"))
@@ -43,6 +45,16 @@ class _Recorder(BaseHTTPRequestHandler):
         payload = json.dumps({"accepted": True, "duplicate": False}).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_GET(self):  # noqa: N802 — serves the wiki lookup API for sync
+        self.server.gets.append(  # type: ignore[attr-defined]
+            (self.path, dict(self.headers)))
+        status, payload = self.server.wiki.get(  # type: ignore[attr-defined]
+            self.path, (404, b"not found"))
+        self.send_response(status)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -72,10 +84,28 @@ def stub_server(monkeypatch):
     monkeypatch.setattr(socket, "socket", _real_socket_class())  # undo net-block
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
     srv.records = []  # type: ignore[attr-defined]
+    srv.gets = []     # type: ignore[attr-defined]
+    srv.wiki = {}     # type: ignore[attr-defined]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     yield srv
     srv.shutdown()
+
+
+KEY = "github__o__r__b-deadbeef__en"
+
+
+def _arm_wiki(srv, generated_at="2026-07-01T00:00:00Z"):
+    """Serve a 2-page wiki through the lookup API routes sync uses."""
+    manifest = json.dumps({
+        "generated_at": generated_at, "multi_module": False,
+        "wiki_structure": {"pages": [{"id": "index"}, {"id": "auth"}]},
+    }).encode()
+    srv.wiki = {
+        f"/api/wiki/lookup/list/{KEY}": (200, manifest),
+        f"/api/wiki/lookup/page/{KEY}/index": (200, b"# Index\n"),
+        f"/api/wiki/lookup/page/{KEY}/auth": (200, b"# Auth\n"),
+    }
 
 
 @pytest.fixture
@@ -232,6 +262,71 @@ def test_arg_errors_exit_2(skill, stub_server):
                 "--outcome", "nope").returncode == 2
     assert _run(skill, "bogus").returncode == 2
     assert len(stub_server.records) == 0                   # nothing sent
+
+
+def _events_of(stub_server, etype):
+    out = []
+    for _, b in stub_server.records:
+        for e in ([b] if "event_type" in b else b.get("events", [])):
+            if e.get("event_type") == etype:
+                out.append(e)
+    return out
+
+
+def test_sync_refreshed_then_no_change(skill, stub_server):
+    _config(skill, stub_server.server_address[1])
+    _arm_wiki(stub_server)
+    iid = _run(skill, "start", "--question", "q").stdout.strip()
+    r = _run(skill, "sync", "--interaction-id", iid)
+    assert r.returncode == 0, r.stderr
+    assert (skill["dir"] / "pages" / "index.md").exists()
+    assert (skill["dir"] / "pages" / "auth.md").exists()
+    fin = _events_of(stub_server, "sync.finished")
+    assert fin and fin[-1]["detail"]["sync_outcome"] == "refreshed"
+    assert fin[-1]["detail"]["pages_downloaded"] == 2
+    # Second sync: manifest signature unchanged → no_change fast path.
+    r = _run(skill, "sync", "--interaction-id", iid)
+    assert r.returncode == 0
+    fin = _events_of(stub_server, "sync.finished")
+    assert fin[-1]["detail"]["sync_outcome"] == "no_change"
+    # sync.started emitted once per sync run.
+    assert len(_events_of(stub_server, "sync.started")) == 2
+
+
+def test_sync_correlation_headers_on_lookup_calls(skill, stub_server):
+    _config(skill, stub_server.server_address[1])
+    _arm_wiki(stub_server)
+    iid = _run(skill, "start", "--question", "q").stdout.strip()
+    _run(skill, "sync", "--interaction-id", iid)
+    lookup_gets = [h for p, h in stub_server.gets if "/api/wiki/lookup/" in p]
+    assert lookup_gets
+    for headers in lookup_gets:
+        assert headers.get("X-Prelude-Interaction-ID") == iid
+        assert headers.get("X-Prelude-Installation-ID")
+
+
+def test_sync_stale_cache_and_failed_no_cache(skill, stub_server):
+    # No cache + dead server → exit 1.
+    _config(skill, 1)
+    r = _run(skill, "sync")
+    assert r.returncode == 1
+    # Build a cache from the live server first.
+    _config(skill, stub_server.server_address[1])
+    _arm_wiki(stub_server)
+    assert _run(skill, "sync").returncode == 0
+    # Server dies → stale cache is still usable → exit 0 with WARN.
+    _config(skill, 1)
+    r = _run(skill, "sync")
+    assert r.returncode == 0
+    assert "stale local cache" in r.stderr
+
+
+def test_bare_sync_emits_no_telemetry(skill, stub_server):
+    _config(skill, stub_server.server_address[1])
+    _arm_wiki(stub_server)
+    assert _run(skill, "sync").returncode == 0     # no --interaction-id
+    assert (skill["dir"] / "pages" / "index.md").exists()
+    assert stub_server.records == []               # zero intake POSTs
 
 
 def test_kill_switch_disables_telemetry(skill, stub_server):

@@ -516,6 +516,486 @@ cmd_flush() {
 }
 
 # ---------------------------------------------------------------------------
+# sync — ported from the legacy sync.sh (behavioral parity), instrumented.
+#
+# Exit codes preserved: 0 = usable context under pages/ (fresh, up-to-date,
+# or stale-but-usable cache), 1 = no usable context at all.
+#
+# Every exit path sets SYNC_OUTCOME ∈ refreshed | no_change | stale_cache |
+# partial | failed_no_cache, and cmd_sync emits exactly ONE sync.finished
+# event carrying it (plus page counts + duration). Telemetry is only emitted
+# when --interaction-id is provided — sync events belong to an interaction
+# chain; a bare `prelude.sh sync` stays silent (and fully functional).
+# ---------------------------------------------------------------------------
+
+LOCAL_PAGES="$SKILL_DIR/pages"
+LOCAL_MANIFEST="$SKILL_DIR/manifest.json"
+SYNC_STATE_FILE="$STATE_DIR/sync.json"
+
+REPO_BRANCH=""
+if command -v git >/dev/null 2>&1; then
+    REPO_BRANCH="$(git -C "$SKILL_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '')"
+fi
+
+SYNC_OUTCOME=""
+SYNC_PAGES=0
+SYNC_PAGES_FAILED=0
+
+# Correlation headers for the sync HTTP calls — lets server-observed delivery
+# events line up with the client-reported sync chain. Values are uuids/ids
+# (no spaces), so plain word-splitting is safe on bash 3.2.
+CORR_ARGS=""
+set_corr_args() {
+    local iid="$1"
+    CORR_ARGS=""
+    [ -n "$iid" ] && CORR_ARGS="-H X-Prelude-Interaction-ID:$iid"
+    local inst
+    inst="$(installation_id)"
+    [ -n "$inst" ] && CORR_ARGS="$CORR_ARGS -H X-Prelude-Installation-ID:$inst"
+}
+
+staging=""
+cleanup_staging() {
+    [ -n "$staging" ] && [ -d "$staging" ] && rm -rf "$staging"
+}
+trap cleanup_staging EXIT
+
+have_usable_cache() {
+    [ -f "$LOCAL_PAGES/index.md" ]
+}
+
+fallback_or_fail() {
+    local reason="$1"
+    if have_usable_cache; then
+        local stale_hint="(unknown)"
+        if [ -f "$SYNC_STATE_FILE" ]; then
+            stale_hint="$(awk -F'"' '/"last_pulled"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '?')"
+        fi
+        warn "$reason"
+        warn "Using stale local cache from $stale_hint — upstream was unavailable."
+        SYNC_OUTCOME="stale_cache"
+        return 0
+    fi
+    err "$reason"
+    err "No local cache to fall back to — skill will run without pre-generated context."
+    SYNC_OUTCOME="failed_no_cache"
+    return 1
+}
+
+resolve_key() {
+    if [ -n "${PRELUDE_DEFAULT_KEY:-}" ]; then
+        DEFAULT_KEY="$PRELUDE_DEFAULT_KEY"
+        return 0
+    fi
+    local cached_key=""
+    if [ -z "${PRELUDE_REPO:-}" ] || [ -z "${PRELUDE_BRANCH:-}" ]; then
+        if [ -f "$SYNC_STATE_FILE" ]; then
+            cached_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        fi
+        if [ -n "$cached_key" ]; then
+            warn "PRELUDE_REPO/PRELUDE_BRANCH not set — using cached key: $cached_key"
+            DEFAULT_KEY="$cached_key"
+            return 0
+        fi
+        err "PRELUDE_DEFAULT_KEY, PRELUDE_REPO, and PRELUDE_BRANCH are all unset."
+        err "Set at least PRELUDE_REPO and PRELUDE_BRANCH in config.env."
+        return 1
+    fi
+    if ! have_curl; then
+        err "curl not found — required for key resolution"
+        return 1
+    fi
+    local base="${PRELUDE_SOURCE%/}"
+    local resolve_url="$base/api/wiki/lookup/resolve?repo=$PRELUDE_REPO&branch=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$PRELUDE_BRANCH" 2>/dev/null || printf '%s' "$PRELUDE_BRANCH")"
+    # Subfolder scope: append ONLY when non-empty (whole-repo URL stays
+    # byte-identical; scoped skill resolves its own wiki).
+    if [ -n "${PRELUDE_SUBFOLDER:-}" ]; then
+        resolve_url="$resolve_url&subfolder=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$PRELUDE_SUBFOLDER" 2>/dev/null || printf '%s' "$PRELUDE_SUBFOLDER")"
+    fi
+    local resolved
+    # shellcheck disable=SC2086
+    resolved="$(curl -sf --max-time 10 $CORR_ARGS "$resolve_url" 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin)['key'])" 2>/dev/null || echo '')"
+    if [ -n "$resolved" ]; then
+        DEFAULT_KEY="$resolved"
+        if [ -f "$SYNC_STATE_FILE" ]; then
+            python3 -c "
+import json, sys
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+d['default_key'] = sys.argv[2]
+with open(sys.argv[1], 'w') as f:
+    json.dump(d, f, indent=2)
+" "$SYNC_STATE_FILE" "$resolved" 2>/dev/null || true
+        else
+            ensure_state_dir
+            printf '{"default_key":"%s","last_pulled":"never"}\n' "$resolved" > "$SYNC_STATE_FILE"
+        fi
+        return 0
+    fi
+    if [ -f "$SYNC_STATE_FILE" ]; then
+        cached_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+    fi
+    if [ -n "$cached_key" ]; then
+        warn "resolve endpoint unreachable — using cached key: $cached_key"
+        DEFAULT_KEY="$cached_key"
+        return 0
+    fi
+    err "Could not resolve wiki key: server offline and no cached key."
+    return 1
+}
+
+page_id_to_rel_path() {
+    local pid="$1"
+    case "$pid" in
+        __repo__*) echo "${pid#__repo__}.md" ;;
+        *__*)
+            local mod="${pid%%__*}"
+            local stem="${pid#*__}"
+            echo "${mod}/${stem}.md" ;;
+        *) echo "${pid}.md" ;;
+    esac
+}
+
+write_sync_state() {
+    # $1=extra json fields, ONE PER LINE (trailing comma each). The state file
+    # is read back with `awk -F'"' '/"source_sig"/ {print $4}'` — that parser
+    # requires each field on its own line (a squeezed line would make $4 the
+    # wrong value), exactly like the original sync.sh format.
+    ensure_state_dir
+    cat >"$SYNC_STATE_FILE" <<EOF
+{
+  "source": "$PRELUDE_SOURCE",
+$1
+  "pages_count": $SYNC_PAGES,
+  "branch": "$REPO_BRANCH",
+  "last_pulled": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+EOF
+}
+
+pull_file_source() {
+    local src_root="${PRELUDE_SOURCE#file://}"
+    local is_multi=0
+    [ -d "$src_root/modules" ] && is_multi=1
+    local sig_file
+    if [ $is_multi -eq 1 ]; then
+        sig_file="$src_root/generation.yaml"
+    else
+        sig_file="$src_root/manifest.json"
+    fi
+    if [ ! -f "$sig_file" ]; then
+        fallback_or_fail "source not found at $sig_file — has the context been generated?"
+        return $?
+    fi
+    local src_sig
+    src_sig="$(stat -f '%m:%z' "$sig_file" 2>/dev/null || stat -c '%Y:%s' "$sig_file")"
+    local last_sig=""
+    if [ -f "$SYNC_STATE_FILE" ]; then
+        last_sig="$(awk -F'"' '/"source_sig"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+    fi
+    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && have_usable_cache; then
+        log "up to date (source unchanged: $src_sig)"
+        SYNC_OUTCOME="no_change"
+        return 0
+    fi
+    staging="$(mktemp -d "${SKILL_DIR}/.sync-staging.XXXXXX")"
+    if [ $is_multi -eq 1 ]; then
+        if [ -d "$src_root/pages" ]; then
+            if command -v rsync >/dev/null 2>&1; then
+                rsync -a "$src_root/pages/" "$staging/" >/dev/null || {
+                    fallback_or_fail "rsync of repo pages from $src_root/pages failed"
+                    return $?
+                }
+            else
+                cp -R "$src_root/pages/." "$staging/" || {
+                    fallback_or_fail "cp of repo pages from $src_root/pages failed"
+                    return $?
+                }
+            fi
+        fi
+        for mod_dir in "$src_root/modules"/*/; do
+            [ -d "$mod_dir/pages" ] || continue
+            local mod_name
+            mod_name="$(basename "$mod_dir")"
+            mkdir -p "$staging/$mod_name"
+            if command -v rsync >/dev/null 2>&1; then
+                rsync -a "$mod_dir/pages/" "$staging/$mod_name/" >/dev/null || {
+                    warn "rsync of module $mod_name pages failed — skipping"
+                }
+            else
+                cp -R "$mod_dir/pages/." "$staging/$mod_name/" || {
+                    warn "cp of module $mod_name pages failed — skipping"
+                }
+            fi
+        done
+    else
+        local src_pages="$src_root/pages"
+        if [ ! -d "$src_pages" ]; then
+            fallback_or_fail "source pages dir not found at $src_pages"
+            return $?
+        fi
+        if command -v rsync >/dev/null 2>&1; then
+            rsync -a --delete "$src_pages/" "$staging/" >/dev/null || {
+                fallback_or_fail "rsync from $src_pages failed"
+                return $?
+            }
+        else
+            cp -R "$src_pages/." "$staging/" || {
+                fallback_or_fail "cp -R from $src_pages failed"
+                return $?
+            }
+        fi
+        cp "$src_root/manifest.json" "$LOCAL_MANIFEST" 2>/dev/null || true
+    fi
+    rm -rf "$LOCAL_PAGES"
+    mv "$staging" "$LOCAL_PAGES"
+    staging=""
+    SYNC_PAGES="$(find "$LOCAL_PAGES" -name '*.md' | wc -l | tr -d ' ')"
+    write_sync_state "  \"source_sig\": \"$src_sig\",
+  \"multi_module\": $is_multi,"
+    log "synced $SYNC_PAGES page(s) from $src_root"
+    SYNC_OUTCOME="refreshed"
+    return 0
+}
+
+pull_api_source() {
+    local base="${PRELUDE_SOURCE%/}"
+    local key="$DEFAULT_KEY"
+    local manifest_url="$base/api/wiki/lookup/list/$key"
+    if ! have_curl; then
+        fallback_or_fail "curl not found — required for http transport"
+        return $?
+    fi
+    staging="$(mktemp -d "${SKILL_DIR}/.sync-staging.XXXXXX")"
+    # shellcheck disable=SC2086
+    curl -sf --max-time 30 $CORR_ARGS -o "$staging/manifest.json" "$manifest_url" || {
+        fallback_or_fail "GET $manifest_url failed"
+        return $?
+    }
+    local src_sig
+    src_sig="$(python3 -c "
+import json, sys
+with open(sys.argv[1]) as f:
+    m = json.load(f)
+print(m.get('generated_at') or '')
+" "$staging/manifest.json" 2>/dev/null || echo '')"
+    if [ -z "$src_sig" ]; then
+        if command -v shasum >/dev/null 2>&1; then
+            src_sig="sha1:$(shasum -a 1 "$staging/manifest.json" | awk '{print $1}')"
+        elif command -v sha1sum >/dev/null 2>&1; then
+            src_sig="sha1:$(sha1sum "$staging/manifest.json" | awk '{print $1}')"
+        else
+            src_sig="$(stat -f '%m:%z' "$staging/manifest.json" 2>/dev/null \
+                       || stat -c '%Y:%s' "$staging/manifest.json")"
+        fi
+    fi
+    local last_sig=""
+    if [ -f "$SYNC_STATE_FILE" ]; then
+        last_sig="$(awk -F'"' '/"source_sig"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+    fi
+    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && have_usable_cache; then
+        log "up to date (generated_at unchanged: $src_sig)"
+        SYNC_OUTCOME="no_change"
+        return 0
+    fi
+    local page_ids is_multi
+    page_ids="$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    m = json.load(f)
+for p in (m.get("wiki_structure") or {}).get("pages", []):
+    print(p["id"])
+' "$staging/manifest.json" 2>/dev/null)" || {
+        fallback_or_fail "manifest.json is not valid JSON"
+        return $?
+    }
+    is_multi="$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    m = json.load(f)
+print(1 if m.get("multi_module") else 0)
+' "$staging/manifest.json" 2>/dev/null || echo 0)"
+    local fetched=0 failed=0 not_found=0
+    while IFS= read -r pid; do
+        [ -z "$pid" ] && continue
+        local rel_path
+        rel_path="$(page_id_to_rel_path "$pid")"
+        local dest="$staging/$rel_path"
+        mkdir -p "$(dirname "$dest")"
+        local url="$base/api/wiki/lookup/page/$key/$pid"
+        local code
+        # shellcheck disable=SC2086
+        code="$(curl -sf --max-time 20 $CORR_ARGS -o "$dest" -w '%{http_code}' "$url" 2>/dev/null || echo 000)"
+        case "$code" in
+            200) fetched=$((fetched + 1)) ;;
+            404) not_found=$((not_found + 1)); rm -f "$dest" ;;
+            *)   failed=$((failed + 1)); rm -f "$dest" ;;
+        esac
+    done <<<"$page_ids"
+    if [ $fetched -eq 0 ]; then
+        fallback_or_fail "0 pages fetched from $base (404s: $not_found, errors: $failed)"
+        return $?
+    fi
+    [ $failed -gt 0 ] && warn "$failed page(s) failed to download; continuing with the $fetched we got"
+    rm -f "$staging/manifest.json"
+    rm -rf "$LOCAL_PAGES"
+    mv "$staging" "$LOCAL_PAGES"
+    staging=""
+    SYNC_PAGES=$fetched
+    SYNC_PAGES_FAILED=$failed
+    write_sync_state "  \"default_key\": \"$key\",
+  \"source_sig\": \"$src_sig\",
+  \"multi_module\": $is_multi,
+  \"mode\": \"api\","
+    log "synced $fetched page(s) via API from $base (key=$key)"
+    # A sync with ANY failed expected page is PARTIAL, not successful — even
+    # though the promoted cache is usable (spec amendment, codex round 2).
+    if [ $failed -gt 0 ]; then
+        SYNC_OUTCOME="partial"
+    else
+        SYNC_OUTCOME="refreshed"
+    fi
+    return 0
+}
+
+pull_http_source() {
+    local base="${PRELUDE_SOURCE%/}"
+    case "$base" in
+        */"$DEFAULT_KEY") ;;
+        *) base="$base/$DEFAULT_KEY" ;;
+    esac
+    local manifest_url="$base/manifest.json"
+    if ! have_curl; then
+        fallback_or_fail "curl not found"
+        return $?
+    fi
+    local head
+    head="$(curl -sfI --max-time 10 "$manifest_url" 2>/dev/null)" || {
+        fallback_or_fail "HEAD $manifest_url failed (server unreachable or 404)"
+        return $?
+    }
+    local src_sig
+    src_sig="$(printf '%s' "$head" | awk 'BEGIN{IGNORECASE=1} /^(Last-Modified|ETag):/ {gsub(/\r/,""); print; exit}')"
+    src_sig="${src_sig:-no-signature}"
+    local last_sig=""
+    if [ -f "$SYNC_STATE_FILE" ]; then
+        last_sig="$(awk -F'"' '/"source_sig"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+    fi
+    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && have_usable_cache; then
+        log "up to date (server signature unchanged: $src_sig)"
+        SYNC_OUTCOME="no_change"
+        return 0
+    fi
+    staging="$(mktemp -d "${SKILL_DIR}/.sync-staging.XXXXXX")"
+    curl -sf --max-time 30 -o "$staging/manifest.json" "$manifest_url" || {
+        fallback_or_fail "GET $manifest_url failed"
+        return $?
+    }
+    local page_ids
+    page_ids="$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    m = json.load(f)
+for p in (m.get("wiki_structure") or {}).get("pages", []):
+    print(p["id"])
+print("index")
+' "$staging/manifest.json" 2>/dev/null)" || {
+        fallback_or_fail "manifest.json is not valid JSON"
+        return $?
+    }
+    local fetched=0 failed=0 not_found=0
+    while IFS= read -r pid; do
+        [ -z "$pid" ] && continue
+        local url="$base/pages/${pid}.md"
+        local dest="$staging/${pid}.md"
+        local code
+        code="$(curl -sf --max-time 20 -o "$dest" -w '%{http_code}' "$url" 2>/dev/null || echo 000)"
+        case "$code" in
+            200) fetched=$((fetched + 1)) ;;
+            404) not_found=$((not_found + 1)); rm -f "$dest" ;;
+            *)   failed=$((failed + 1)); rm -f "$dest" ;;
+        esac
+    done <<<"$page_ids"
+    if [ $fetched -eq 0 ]; then
+        fallback_or_fail "0 pages fetched from $base/pages/ (404s: $not_found, errors: $failed)"
+        return $?
+    fi
+    [ $failed -gt 0 ] && warn "$failed page(s) failed; continuing with $fetched"
+    rm -f "$staging/manifest.json"
+    rm -rf "$LOCAL_PAGES"
+    mv "$staging" "$LOCAL_PAGES"
+    staging=""
+    SYNC_PAGES=$fetched
+    SYNC_PAGES_FAILED=$failed
+    write_sync_state "  \"default_key\": \"$DEFAULT_KEY\",
+  \"source_sig\": \"$src_sig\","
+    log "synced $fetched page(s) from $base"
+    if [ $failed -gt 0 ]; then
+        SYNC_OUTCOME="partial"
+    else
+        SYNC_OUTCOME="refreshed"
+    fi
+    return 0
+}
+
+dispatch_http() {
+    local base="${PRELUDE_SOURCE%/}"
+    local key="$DEFAULT_KEY"
+    local api_probe_url="$base/api/wiki/lookup/list/$key"
+    # shellcheck disable=SC2086
+    if have_curl \
+        && curl -sf --max-time 5 $CORR_ARGS -o /dev/null "$api_probe_url" 2>/dev/null; then
+        pull_api_source
+    else
+        pull_http_source
+    fi
+}
+
+cmd_sync() {
+    local iid=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --interaction-id) iid="${2:-}"; shift 2 ;;
+            *) usage ;;
+        esac
+    done
+    set_corr_args "$iid"
+    local t0
+    t0="$(date +%s)"
+    if [ -n "$iid" ] && telemetry_enabled; then
+        git_identity
+        queue_event events "$iid" \
+            "$(build_envelope sync.started "$iid" '{}' '{}')"
+    fi
+    DEFAULT_KEY=""
+    local rc=0
+    if ! resolve_key; then
+        SYNC_OUTCOME="failed_no_cache"
+        have_usable_cache && SYNC_OUTCOME="stale_cache"
+        rc=1
+        [ "$SYNC_OUTCOME" = "stale_cache" ] && rc=0
+    else
+        case "$PRELUDE_SOURCE" in
+            file://*)           pull_file_source;   rc=$? ;;
+            http://*|https://*) dispatch_http;      rc=$? ;;
+            *)
+                err "unsupported PRELUDE_SOURCE: $PRELUDE_SOURCE"
+                SYNC_OUTCOME="failed_no_cache"
+                rc=1
+                ;;
+        esac
+    fi
+    if [ -n "$iid" ] && telemetry_enabled; then
+        local dur=$(( ($(date +%s) - t0) * 1000 ))
+        local detail="{\"sync_outcome\": $(json_str "${SYNC_OUTCOME:-failed_no_cache}"), \"pages_downloaded\": $SYNC_PAGES, \"pages_failed\": $SYNC_PAGES_FAILED}"
+        local extra="{\"outcome\": $(json_str "${SYNC_OUTCOME:-failed_no_cache}"), \"duration_ms\": $dur}"
+        queue_event events "$iid" \
+            "$(build_envelope sync.finished "$iid" "$detail" "$extra")"
+    fi
+    return $rc
+}
+
+# ---------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------
 
@@ -523,6 +1003,7 @@ cmd_flush() {
 subcmd="$1"; shift
 case "$subcmd" in
     start)  cmd_start "$@" ;;
+    sync)   cmd_sync "$@" ;;
     use)    cmd_use "$@" ;;
     search) cmd_search "$@" ;;
     finish) cmd_finish "$@" ;;
