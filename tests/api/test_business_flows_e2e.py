@@ -884,3 +884,39 @@ async def test_f16_list_all_wikis_per_branch(stack, tmp_path):
     branches = sorted(w.get("branch") for w in entries)
     assert "main" in branches
     assert "release/7.6" in branches
+
+
+async def test_subfolder_wiki_pullable_via_lookup(stack):
+    """Regression: /api/wiki/lookup/{list,page} MUST resolve a SUBFOLDER-scoped
+    wiki. The key's b-hash folds branch+subfolder; the endpoints previously called
+    read_manifest/read_page with subfolder='' → the whole-repo dir → 404, so the
+    skill (sync.sh) could not pull a subfolder wiki. Now they recover the subfolder
+    via subfolder_for_key(key)."""
+    from pathlib import Path
+    from api import wiki_storage
+    from api.job_model import make_repo_key
+    OWNER, REPO, TYPE, LANG, BRANCH, SUB = "alice", "myrepo", "github", "en", "main", "svc"
+    sub_key = make_repo_key(TYPE, OWNER, REPO, LANG, BRANCH, SUB)
+
+    # Seed a minimal subfolder-scoped wiki under the SCOPED key's own dir.
+    storage_dir = wiki_storage.get_storage_dir_by_key(sub_key)
+    pages = Path(storage_dir, "pages")
+    pages.mkdir(parents=True, exist_ok=True)
+    (pages / "architecture-overview.md").write_text("# Arch\n\nScoped to svc.\n", encoding="utf-8")
+    (pages / "overview.md").write_text("# Overview\n\nScoped page content.\n", encoding="utf-8")
+    wiki_storage.update_generation_yaml_safe(storage_dir, updates={"init": {
+        "owner": OWNER, "repo": REPO, "repo_type": TYPE, "language": LANG,
+        "branch": BRANCH, "subfolder": SUB,
+    }})
+
+    client = stack["client"]
+    # lookup/list must NOT 404 (the bug) and must enumerate the scoped pages.
+    r = await client.get(f"/api/wiki/lookup/list/{sub_key}")
+    assert r.status_code == 200, r.text
+    pids = {p["id"] for p in r.json()["wiki_structure"]["pages"]}
+    assert "__repo__overview" in pids, pids
+
+    # lookup/page must fetch a page from the SCOPED dir (not the whole-repo one).
+    rp = await client.get(f"/api/wiki/lookup/page/{sub_key}/__repo__overview")
+    assert rp.status_code == 200, rp.text
+    assert "Scoped page content" in rp.text
