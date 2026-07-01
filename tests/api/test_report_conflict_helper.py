@@ -1,10 +1,13 @@
-"""Executes the REAL skill helper `report-conflict.sh` with a stub `curl` on
-PATH, so the script's actual runtime behaviour is tested without a live server:
-config.env read, key resolution (key vs repo+branch), the python3 JSON build,
-the optional-token header, and — the regression that motivated this file — the
-`set -u` empty-array `${HDR[@]}` expansion that aborted the helper on bash 3.2
-BEFORE it ever issued the request. `bash -n` could not catch that; running the
-script does.
+"""Executes the REAL `prelude.sh conflict` subcommand with a stub `curl` on
+PATH, so the script's actual runtime behaviour is tested without a live
+server: config.env read, key resolution (key vs repo+branch+subfolder
+fallback), the python3 JSON build, the optional-token header, and the
+bash 3.2 `set -u` empty-array `${HDR[@]}` expansion regression that aborted
+the ORIGINAL report-conflict.sh before it ever issued the request. `bash -n`
+cannot catch that; running the script does.
+
+(Skill v2: report-conflict.sh was absorbed into prelude.sh — same best-effort
+contract: never fails the caller, skips without page/claim/identity.)
 """
 import json
 import os
@@ -15,13 +18,14 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
-HELPER = Path(__file__).resolve().parents[2] / "api/skill_template/scripts/report-conflict.sh"
+HELPER = (Path(__file__).resolve().parents[2]
+          / "api/skill_template/scripts/prelude.sh")
 
 
 def _setup(tmp_path, *, key=None, repo=None, branch=None, token=None):
     skill = tmp_path / "skill"
     (skill / "scripts").mkdir(parents=True)
-    (skill / "scripts" / "report-conflict.sh").write_text(HELPER.read_text())
+    (skill / "scripts" / "prelude.sh").write_text(HELPER.read_text())
     cfg = ["PRELUDE_SOURCE=http://localhost:9999"]
     if key:
         cfg.append(f"PRELUDE_DEFAULT_KEY={key}")
@@ -41,7 +45,8 @@ def _setup(tmp_path, *, key=None, repo=None, branch=None, token=None):
         '#!/usr/bin/env bash\nprintf "%s\\n" "$@" >> "$CURL_LOG"\necho 200\n')
     os.chmod(binp / "curl", 0o755)
 
-    env = {**os.environ, "PATH": f"{binp}:{os.environ['PATH']}", "CURL_LOG": str(log)}
+    env = {**os.environ, "PATH": f"{binp}:{os.environ['PATH']}",
+           "CURL_LOG": str(log), "HOME": str(tmp_path / "home")}
     # config.env carries identity; make sure the ambient env doesn't leak one in.
     for k in ("PRELUDE_DEFAULT_KEY", "PRELUDE_REPO", "PRELUDE_BRANCH",
               "PRELUDE_SOURCE", "PRELUDE_CONFLICT_TOKEN"):
@@ -53,7 +58,7 @@ def _setup(tmp_path, *, key=None, repo=None, branch=None, token=None):
 
 def _run(skill, env, args):
     return subprocess.run(
-        ["bash", str(skill / "scripts" / "report-conflict.sh"), *args],
+        ["bash", str(skill / "scripts" / "prelude.sh"), "conflict", *args],
         capture_output=True, text=True, env=env)
 
 
@@ -70,7 +75,7 @@ def test_helper_actually_issues_request_no_token(tmp_path):
                           "--source-truth", "source shows Y",
                           "--source-ref", "A.java:5", "--note", "n"])
     assert r.returncode == 0, r.stderr
-    assert "reported conflict" in r.stdout
+    assert "reported conflict" in r.stderr        # logs go to stderr in v2
     assert log.exists(), "curl was never invoked — helper aborted before the request"
     assert "/api/wiki/conflicts" in log.read_text()
     assert _body(log) == {
@@ -80,12 +85,15 @@ def test_helper_actually_issues_request_no_token(tmp_path):
     }
 
 
-def test_helper_repo_branch_fallback(tmp_path):
+def test_helper_repo_branch_fallback_includes_subfolder(tmp_path):
     skill, log, env = _setup(tmp_path, repo="r", branch="main")  # no key
     r = _run(skill, env, ["--page", "p", "--claim", "c"])
     assert r.returncode == 0, r.stderr
     b = _body(log)
     assert b.get("repo") == "r" and b.get("branch") == "main" and "key" not in b
+    # The fallback ALWAYS carries the subfolder scope ('' = whole-repo strict)
+    # so twin wikis of the same repo+branch never both match.
+    assert b.get("subfolder") == ""
 
 
 def test_helper_includes_token_header_when_set(tmp_path):
@@ -94,6 +102,15 @@ def test_helper_includes_token_header_when_set(tmp_path):
     r = _run(skill, env, ["--page", "p", "--claim", "c"])
     assert r.returncode == 0, r.stderr
     assert "X-Prelude-Conflict-Token: s3cret" in log.read_text()
+
+
+def test_helper_interaction_header_when_id_given(tmp_path):
+    skill, log, env = _setup(tmp_path, key="github__o__r__b-deadbeef__en")
+    env["PRELUDE_ANALYTICS_ENABLED"] = "0"   # isolate the conflict POST
+    r = _run(skill, env, ["--interaction-id", "itx-42",
+                          "--page", "p", "--claim", "c"])
+    assert r.returncode == 0, r.stderr
+    assert "X-Prelude-Interaction-ID: itx-42" in log.read_text()
 
 
 def test_helper_skips_without_page_or_claim(tmp_path):

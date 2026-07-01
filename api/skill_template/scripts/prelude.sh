@@ -8,8 +8,9 @@
 #   prelude.sh use    --interaction-id ID --page P [--source F] [--agreement A]
 #   prelude.sh search --interaction-id ID --query Q --result-count N
 #   prelude.sh finish --interaction-id ID --outcome completed [--answer "..."]
+#   prelude.sh sync   --interaction-id ID          → pull/refresh pages/
+#   prelude.sh conflict --interaction-id ID --page P --claim "..." [...]
 #   prelude.sh flush                               → retry spooled telemetry
-#   (sync / conflict subcommands are added by the sync/conflict port steps.)
 #
 # Telemetry contract:
 #   - FAIL-OPEN: reporting never blocks or fails the agent's real task.
@@ -362,7 +363,7 @@ queue_event() {
 # ---------------------------------------------------------------------------
 
 usage() {
-    err "usage: prelude.sh start|use|search|finish|flush [options]  (see SKILL.md)"
+    err "usage: prelude.sh start|sync|use|search|conflict|finish|flush [options]  (see SKILL.md)"
     exit 2
 }
 
@@ -996,15 +997,100 @@ cmd_sync() {
 }
 
 # ---------------------------------------------------------------------------
+# conflict — ported from the legacy report-conflict.sh (best-effort contract:
+# NEVER fails the caller; missing args/identity → skip with exit 0, no
+# request). Wraps POST /api/wiki/conflicts and additionally queues a
+# client-side conflict.reported telemetry event when an interaction id is
+# given. The report is a HINT — Prelude re-verifies against source.
+# ---------------------------------------------------------------------------
+
+cmd_conflict() {
+    local iid="" page="" claim="" source_truth="" source_ref="" note=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --interaction-id) iid="${2:-}"; shift 2 ;;
+            --page)           page="${2:-}"; shift 2 ;;
+            --claim)          claim="${2:-}"; shift 2 ;;
+            --source-truth)   source_truth="${2:-}"; shift 2 ;;
+            --source-ref)     source_ref="${2:-}"; shift 2 ;;
+            --note)           note="${2:-}"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    if [ -z "$page" ] || [ -z "$claim" ]; then
+        warn "conflict: --page and --claim are required; skipping"
+        return 0
+    fi
+    if ! have_curl || ! have_python; then
+        warn "conflict: curl/python3 unavailable; skipping"
+        return 0
+    fi
+    # Identity: configured key → cached key from sync state → repo+branch
+    # (+subfolder — ALWAYS sent in fallback mode so a whole-repo and a
+    # subfolder wiki of the same repo+branch never both match).
+    local key="${PRELUDE_DEFAULT_KEY:-}"
+    if [ -z "$key" ] && [ -f "$SYNC_STATE_FILE" ]; then
+        key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+    fi
+    if [ -z "$key" ] && { [ -z "${PRELUDE_REPO:-}" ] || [ -z "${PRELUDE_BRANCH:-}" ]; }; then
+        warn "conflict: no wiki key and no PRELUDE_REPO/PRELUDE_BRANCH; skipping"
+        return 0
+    fi
+    local body
+    body="$(python3 - "$key" "${PRELUDE_REPO:-}" "${PRELUDE_BRANCH:-}" "${PRELUDE_SUBFOLDER:-}" "$page" "$claim" "$source_truth" "$source_ref" "$note" <<'PY'
+import json, sys
+key, repo, branch, subfolder, page, claim, truth, ref, note = sys.argv[1:10]
+cap = lambda s, n=4000: (s or "")[:n]
+body = {"page_id": cap(page, 512), "wiki_claim": cap(claim)}
+if key:
+    body["key"] = key
+elif repo and branch:
+    body["repo"], body["branch"] = repo, branch
+    body["subfolder"] = subfolder
+if truth: body["source_truth"] = cap(truth)
+if ref:   body["source_ref"] = cap(ref, 512)
+if note:  body["note"] = cap(note)
+print(json.dumps(body))
+PY
+)" || { warn "conflict: failed to build payload; skipping"; return 0; }
+
+    # Optional shared token + interaction correlation. bash 3.2-safe empty-
+    # array expansion via the ${arr[@]+...} guard (the regression the old
+    # helper's tests exist for).
+    HDR=()
+    [ -n "${PRELUDE_CONFLICT_TOKEN:-}" ] && \
+        HDR=(-H "X-Prelude-Conflict-Token: ${PRELUDE_CONFLICT_TOKEN}")
+    [ -n "$iid" ] && HDR=(${HDR[@]+"${HDR[@]}"} -H "X-Prelude-Interaction-ID: $iid")
+    local code
+    code="$(curl -sf --max-time 10 -o /dev/null -w '%{http_code}' \
+        -X POST "${PRELUDE_SOURCE%/}/api/wiki/conflicts" \
+        -H "Content-Type: application/json" ${HDR[@]+"${HDR[@]}"} \
+        --data "$body" 2>/dev/null || echo 000)"
+    if [ "$code" = "200" ]; then
+        log "reported conflict for page '$page'"
+    else
+        warn "conflict: server returned $code (non-blocking, ignored)"
+    fi
+    if [ -n "$iid" ] && telemetry_enabled; then
+        git_identity
+        local detail="{\"page_id\": $(json_str "$page")}"
+        queue_event events "$iid" \
+            "$(build_envelope conflict.reported "$iid" "$detail" '{}')"
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------
 
 [ $# -ge 1 ] || usage
 subcmd="$1"; shift
 case "$subcmd" in
-    start)  cmd_start "$@" ;;
-    sync)   cmd_sync "$@" ;;
-    use)    cmd_use "$@" ;;
+    start)   cmd_start "$@" ;;
+    sync)    cmd_sync "$@" ;;
+    use)     cmd_use "$@" ;;
+    conflict) cmd_conflict "$@" ;;
     search) cmd_search "$@" ;;
     finish) cmd_finish "$@" ;;
     flush)  cmd_flush "$@" ;;

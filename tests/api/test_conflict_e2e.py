@@ -287,19 +287,22 @@ async def test_skill_package_carries_reporter(client, wiki):
 
     with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
         names = set(zf.namelist())
-        assert "prelude/scripts/report-conflict.sh" in names
-        assert "prelude/scripts/sync.sh" in names
+        # Skill v2: ONE unified script; the legacy pair is gone.
+        assert "prelude/scripts/prelude.sh" in names
+        assert "prelude/scripts/report-conflict.sh" not in names
+        assert "prelude/scripts/sync.sh" not in names
         skill_md = zf.read("prelude/SKILL.md").decode("utf-8")
-    assert "report-conflict.sh" in skill_md
+    assert "prelude.sh" in skill_md
+    assert "conflict" in skill_md
 
 
 # ===========================================================================
-# 4. The bundled reporter is valid bash (syntax check, no execution)
+# 4. The bundled script is valid bash (syntax check, no execution)
 # ===========================================================================
 
 def test_report_conflict_helper_is_valid_bash():
     repo_root = Path(__file__).resolve().parents[2]
-    script = repo_root / "api" / "skill_template" / "scripts" / "report-conflict.sh"
+    script = repo_root / "api" / "skill_template" / "scripts" / "prelude.sh"
     assert script.is_file(), script
     proc = subprocess.run(
         ["bash", "-n", str(script)], capture_output=True, text=True)

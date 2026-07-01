@@ -2799,16 +2799,16 @@ async def wiki_skill_package(
     )
 
     # Read verbatim files
+    # Skill v2: ONE unified script (prelude.sh) replaces sync.sh +
+    # report-conflict.sh — a single stable executable = a single permission
+    # grant on the agent platform. No legacy compat (locked decision).
     skill_md_path = os.path.join(_SKILL_TEMPLATE_DIR, "SKILL.md")
-    sync_sh_path = os.path.join(_SKILL_TEMPLATE_DIR, "scripts", "sync.sh")
-    report_sh_path = os.path.join(_SKILL_TEMPLATE_DIR, "scripts", "report-conflict.sh")
+    prelude_sh_path = os.path.join(_SKILL_TEMPLATE_DIR, "scripts", "prelude.sh")
     try:
         with open(skill_md_path, encoding="utf-8") as f:
             skill_md_content = f.read()
-        with open(sync_sh_path, encoding="utf-8") as f:
-            sync_sh_content = f.read()
-        with open(report_sh_path, encoding="utf-8") as f:
-            report_sh_content = f.read()
+        with open(prelude_sh_path, encoding="utf-8") as f:
+            prelude_sh_content = f.read()
     except OSError as e:
         raise HTTPException(status_code=500, detail=f"skill template missing: {e}")
 
@@ -2817,13 +2817,9 @@ async def wiki_skill_package(
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("prelude/SKILL.md", skill_md_content)
         zf.writestr("prelude/config.env", config_rendered)
-        for script_name, script_content in (
-            ("sync.sh", sync_sh_content),
-            ("report-conflict.sh", report_sh_content),
-        ):
-            info = zipfile.ZipInfo(f"prelude/scripts/{script_name}")
-            info.external_attr = 0o755 << 16  # executable bit
-            zf.writestr(info, script_content)
+        info = zipfile.ZipInfo("prelude/scripts/prelude.sh")
+        info.external_attr = 0o755 << 16  # executable bit
+        zf.writestr(info, prelude_sh_content)
     buf.seek(0)
 
     return StreamingResponse(
