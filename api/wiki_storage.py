@@ -733,8 +733,16 @@ def read_manifest(
     }
 
 
-def find_key_by_repo_branch(repo: str, branch: str) -> list:
+def find_key_by_repo_branch(
+    repo: str, branch: str, subfolder: Optional[str] = None,
+) -> list:
     """Scan wikicache for 5-part keys whose repo name and branch both match.
+
+    `subfolder` disambiguates a whole-repo wiki from a subfolder wiki of the
+    SAME repo+branch (both otherwise match → an ambiguous 409):
+      None  → match ANY subfolder scope (legacy callers, unchanged behaviour).
+      ""    → whole-repo wiki ONLY (generation.yaml init.subfolder empty/absent).
+      "<x>" → that subfolder scope ONLY.
 
     Returns a list of matching keys — normally 0 or 1. Callers should treat
     len > 1 as an ambiguous result (409) and len == 0 as not found (404).
@@ -765,7 +773,8 @@ def find_key_by_repo_branch(repo: str, branch: str) -> list:
                 (gen.get("init") or {}).get("branch")
                 or (gen.get("git") or {}).get("branch")
             )
-            if branch_name == branch:
+            gen_sub = (gen.get("init") or {}).get("subfolder") or ""
+            if branch_name == branch and (subfolder is None or gen_sub == subfolder):
                 matches.append(entry)
         except Exception:
             continue

@@ -1976,18 +1976,26 @@ def _parse_wiki_key_branch(key: str) -> tuple:
 async def wiki_lookup_resolve(
     repo: str = Query(..., description="Repository name (e.g. 'fortincm')"),
     branch: str = Query(..., description="Branch name (the wiki's branch identity)"),
+    subfolder: str = Query(
+        "",
+        description="Subfolder scope. Empty (default) resolves the WHOLE-REPO "
+        "wiki; a non-empty value resolves that subfolder-scoped wiki. This keeps "
+        "a whole-repo wiki and a subfolder wiki of the same repo+branch disjoint "
+        "(otherwise both match → 409).",
+    ),
 ):
-    """Resolve a repo name + branch to a 5-part wiki key.
+    """Resolve a repo name + branch (+ optional subfolder) to a 5-part wiki key.
 
     Returns the key usable with all /api/wiki/lookup/* endpoints.
-    404 if no wiki has been generated for that repo+branch.
+    404 if no wiki has been generated for that repo+branch(+subfolder).
     409 if multiple keys match (ambiguous).
     """
-    matches = _ws.find_key_by_repo_branch(repo, branch)
+    matches = _ws.find_key_by_repo_branch(repo, branch, subfolder)
     if not matches:
         raise HTTPException(
             status_code=404,
-            detail=f"No wiki found for repo={repo!r} branch={branch!r}",
+            detail=f"No wiki found for repo={repo!r} branch={branch!r} "
+                   f"subfolder={subfolder!r}",
         )
     if len(matches) > 1:
         raise HTTPException(
@@ -2411,12 +2419,17 @@ async def wiki_skill_package(
     except OSError as e:
         raise HTTPException(status_code=500, detail=f"skill template missing: {e}")
 
+    # Recover the subfolder from the key so the downloaded skill is
+    # self-describing: sync.sh passes it to the resolve endpoint if the baked
+    # PRELUDE_DEFAULT_KEY ever needs re-resolving. Empty for a whole-repo wiki.
+    subfolder = _ws.subfolder_for_key(key)
     config_rendered = (
         config_content
         .replace("{{SERVER_URL}}", server_url)
         .replace("{{KEY}}", key)
         .replace("{{REPO}}", rp)
         .replace("{{BRANCH}}", branch or "")
+        .replace("{{SUBFOLDER}}", subfolder)
         .replace("{{OWNER}}", ow)
         .replace("{{REPO_TYPE}}", rt)
         .replace("{{LANGUAGE}}", lg)

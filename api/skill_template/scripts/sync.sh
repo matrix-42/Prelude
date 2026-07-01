@@ -47,6 +47,7 @@ fi
 PRELUDE_SOURCE="${PRELUDE_SOURCE:-http://localhost:8001}"
 PRELUDE_REPO="${PRELUDE_REPO:-}"
 PRELUDE_BRANCH="${PRELUDE_BRANCH:-}"
+PRELUDE_SUBFOLDER="${PRELUDE_SUBFOLDER:-}"
 
 REPO_BRANCH=""
 if command -v git >/dev/null 2>&1; then
@@ -121,6 +122,13 @@ resolve_key() {
 
     local base="${PRELUDE_SOURCE%/}"
     local resolve_url="$base/api/wiki/lookup/resolve?repo=$PRELUDE_REPO&branch=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$PRELUDE_BRANCH" 2>/dev/null || printf '%s' "$PRELUDE_BRANCH")"
+    # Subfolder scope: append ONLY when non-empty, so a whole-repo skill's URL
+    # stays byte-identical to before (the server defaults subfolder='' =
+    # whole-repo). A subfolder skill scopes the resolve to its own wiki, so a
+    # whole-repo and a subfolder wiki of the same repo+branch never collide.
+    if [ -n "${PRELUDE_SUBFOLDER:-}" ]; then
+        resolve_url="$resolve_url&subfolder=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$PRELUDE_SUBFOLDER" 2>/dev/null || printf '%s' "$PRELUDE_SUBFOLDER")"
+    fi
     local resolved
     resolved="$(curl -sf --max-time 10 "$resolve_url" 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin)['key'])" 2>/dev/null || echo '')"
 

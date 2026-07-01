@@ -920,3 +920,44 @@ async def test_subfolder_wiki_pullable_via_lookup(stack):
     rp = await client.get(f"/api/wiki/lookup/page/{sub_key}/__repo__overview")
     assert rp.status_code == 200, rp.text
     assert "Scoped page content" in rp.text
+
+
+async def test_resolve_disambiguates_whole_repo_vs_subfolder(stack):
+    """Regression: /api/wiki/lookup/resolve keeps a whole-repo wiki and a
+    subfolder wiki of the SAME repo+branch fully disjoint. Empty subfolder
+    (default) → whole-repo ONLY; a non-empty subfolder → that subfolder ONLY;
+    neither is 409-ambiguous even when BOTH wikis exist. (Tests empty AND
+    non-empty, per the requirement that the two be completely separate.)"""
+    from pathlib import Path
+    from api import wiki_storage
+    from api.job_model import make_repo_key
+    TYPE, OWNER, REPO, LANG, BRANCH, SUB = "github", "alice", "twinrepo", "en", "main", "svc"
+    whole_key = make_repo_key(TYPE, OWNER, REPO, LANG, BRANCH)          # subfolder ""
+    sub_key = make_repo_key(TYPE, OWNER, REPO, LANG, BRANCH, SUB)
+    assert whole_key != sub_key
+
+    def seed(key: str, subfolder: str):
+        d = Path(wiki_storage.get_storage_dir_by_key(key))
+        (d / "pages").mkdir(parents=True, exist_ok=True)
+        (d / "pages" / "overview.md").write_text("# Overview\n", encoding="utf-8")
+        wiki_storage.update_generation_yaml_safe(str(d), updates={"init": {
+            "owner": OWNER, "repo": REPO, "repo_type": TYPE, "language": LANG,
+            "branch": BRANCH, "subfolder": subfolder,
+        }})
+    seed(whole_key, "")   # whole-repo wiki
+    seed(sub_key, SUB)    # subfolder wiki — SAME repo + branch
+
+    client = stack["client"]
+    # EMPTY subfolder (default): whole-repo ONLY, must NOT 409.
+    r = await client.get(f"/api/wiki/lookup/resolve?repo={REPO}&branch={BRANCH}")
+    assert r.status_code == 200, r.text
+    assert r.json()["key"] == whole_key, r.json()
+    # explicit empty subfolder → same whole-repo key.
+    r0 = await client.get(f"/api/wiki/lookup/resolve?repo={REPO}&branch={BRANCH}&subfolder=")
+    assert r0.status_code == 200 and r0.json()["key"] == whole_key, r0.text
+    # NON-EMPTY subfolder: that subfolder ONLY.
+    rs = await client.get(f"/api/wiki/lookup/resolve?repo={REPO}&branch={BRANCH}&subfolder={SUB}")
+    assert rs.status_code == 200, rs.text
+    assert rs.json()["key"] == sub_key, rs.json()
+    # fully disjoint — the two never resolve to the same wiki.
+    assert r.json()["key"] != rs.json()["key"]
