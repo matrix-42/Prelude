@@ -37,6 +37,9 @@ if str(ROOT) not in sys.path:
 def _isolate_env(monkeypatch, tmp_path):
     """Scrub real config and redirect persistence to tmp dirs."""
     monkeypatch.setenv("PRELUDE_DB_PATH", str(tmp_path / "jobs.db"))
+    # Analytics telemetry gets its own isolated DB (analytics_store.py) so
+    # tests never write to the real ~/.prelude/analytics.db.
+    monkeypatch.setenv("PRELUDE_ANALYTICS_DB_PATH", str(tmp_path / "analytics.db"))
     monkeypatch.setenv("PRELUDE_TIMEZONE", "UTC")
     # The single-instance flock holds a module-global fd for the process
     # lifetime; that leaks across tests in one pytest process. Disable it for
