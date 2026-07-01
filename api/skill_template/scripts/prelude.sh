@@ -266,7 +266,15 @@ outbox_put() {
 }
 
 outbox_evict() {
-    # Bounded spool: keep ≤100 files; evict oldest non-start/non-finish first.
+    # Bounded spool: ≤100 files AND ≤2MiB; evict oldest non-start/non-finish
+    # first (protected kinds only go when nothing else is left to evict).
+    local kb
+    kb="$(du -sk "$OUTBOX_DIR" 2>/dev/null | awk '{print $1}' || echo 0)"
+    if [ "${kb:-0}" -gt 2048 ]; then
+        ls -1 "$OUTBOX_DIR" | sort | head -20 | while IFS= read -r f; do
+            rm -f "$OUTBOX_DIR/$f"
+        done
+    fi
     local count
     count="$(ls "$OUTBOX_DIR" 2>/dev/null | wc -l | tr -d ' ')"
     [ "$count" -le 100 ] && return 0
@@ -291,7 +299,7 @@ flush_outbox() {
     local base="${PRELUDE_SOURCE%/}"
     local deadline=$(( $(date +%s) + PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS ))
     local sent=0
-    while [ "$(date +%s)" -le "$deadline" ]; do
+    while [ "$(date +%s)" -lt "$deadline" ]; do
         local first
         first="$(ls -1 "$OUTBOX_DIR" 2>/dev/null | sort | head -1)"
         [ -z "$first" ] && break
@@ -330,8 +338,21 @@ PY
                 2*) while IFS= read -r f; do rm -f "$OUTBOX_DIR/$f"; done < "$batch_list"
                     sent=$((sent + 1)) ;;
                 409|413|422)
-                    warn "telemetry batch permanently rejected ($code) — dropping"
-                    while IFS= read -r f; do rm -f "$OUTBOX_DIR/$f"; done < "$batch_list" ;;
+                    # Server batches are TRANSACTIONAL: a batch 4xx ingested
+                    # NOTHING, so one bad event must not discard up to 49
+                    # innocent batchmates. Retry individually — only an
+                    # INDIVIDUAL 4xx is a permanent drop.
+                    warn "telemetry batch rejected ($code) — retrying individually"
+                    while IFS= read -r f; do
+                        [ "$(date +%s)" -ge "$deadline" ] && break
+                        code="$(post_file "$url" "$OUTBOX_DIR/$f")"
+                        case "$code" in
+                            2*)          rm -f "$OUTBOX_DIR/$f" ;;
+                            409|413|422) warn "telemetry event permanently rejected ($code) — dropping"
+                                         rm -f "$OUTBOX_DIR/$f" ;;
+                            *)           break ;;
+                        esac
+                    done < "$batch_list" ;;
                 *)  rm -f "$batch_list"; break ;;
             esac
             rm -f "$batch_list"
@@ -349,9 +370,17 @@ PY
     return 0
 }
 
-# queue_event <kind> <interaction_id> <envelope_json>
-#   Spool-then-flush: the envelope is durable in the outbox before any network
-#   attempt, so a crash/timeout can never lose it; flush drains best-effort.
+# spool_event <kind> <interaction_id> <envelope_json>
+#   Durable-first: the envelope lands in the outbox BEFORE any network
+#   attempt, so a crash/timeout can never lose it. No flush — callers that
+#   emit several events flush ONCE at the end (a dead analytics endpoint must
+#   cost at most one 2s budget per COMMAND, not per event).
+spool_event() {
+    telemetry_enabled || return 0
+    outbox_put "$1" "$2" "$3" || return 0
+}
+
+# queue_event — spool + single bounded flush (single-event commands).
 queue_event() {
     telemetry_enabled || return 0
     outbox_put "$1" "$2" "$3" || return 0
@@ -387,12 +416,12 @@ cmd_start() {
     local question="" qfile="" qkind="initial" parent=""
     while [ $# -gt 0 ]; do
         case "$1" in
-            --question)              question="${2:-}"; shift 2 ;;
-            --question-file)         qfile="${2:-}"; shift 2 ;;
-            --question-kind)         qkind="${2:-initial}"; shift 2 ;;
-            --parent-interaction-id) parent="${2:-}"; shift 2 ;;
-            --session-id)            PRELUDE_SESSION_ID="${2:-}"; export PRELUDE_SESSION_ID; shift 2 ;;
-            --session-provenance)    PRELUDE_SESSION_PROVENANCE="${2:-}"; export PRELUDE_SESSION_PROVENANCE; shift 2 ;;
+            --question)              question="${2:-}"; shift 2 || usage ;;
+            --question-file)         qfile="${2:-}"; shift 2 || usage ;;
+            --question-kind)         qkind="${2:-initial}"; shift 2 || usage ;;
+            --parent-interaction-id) parent="${2:-}"; shift 2 || usage ;;
+            --session-id)            PRELUDE_SESSION_ID="${2:-}"; export PRELUDE_SESSION_ID; shift 2 || usage ;;
+            --session-provenance)    PRELUDE_SESSION_PROVENANCE="${2:-}"; export PRELUDE_SESSION_PROVENANCE; shift 2 || usage ;;
             *) usage ;;
         esac
     done
@@ -419,31 +448,36 @@ cmd_use() {
     local iid="" pages="" sources="" agreement=""
     while [ $# -gt 0 ]; do
         case "$1" in
-            --interaction-id) iid="${2:-}"; shift 2 ;;
+            --interaction-id) iid="${2:-}"; shift 2 || usage ;;
             --page)      pages="$pages${pages:+
-}${2:-}"; shift 2 ;;
+}${2:-}"; shift 2 || usage ;;
             --source)    sources="$sources${sources:+
-}${2:-}"; shift 2 ;;
-            --agreement) agreement="${2:-}"; shift 2 ;;
+}${2:-}"; shift 2 || usage ;;
+            --agreement) agreement="${2:-}"; shift 2 || usage ;;
             *) usage ;;
         esac
     done
     [ -n "$iid" ] || usage
     [ -n "$pages$sources" ] || usage
     telemetry_enabled || return 0
+    # Server caps arrays at 200 elements — truncate client-side (batch would
+    # otherwise be rejected whole).
+    pages="$(printf '%s\n' "$pages" | head -200)"
+    sources="$(printf '%s\n' "$sources" | head -200)"
     git_identity
     if [ -n "$pages" ]; then
         local detail="{\"page_ids\": $(json_str_list "$pages")}"
-        queue_event events "$iid" \
+        spool_event events "$iid" \
             "$(build_envelope context.used "$iid" "$detail" '{}')"
     fi
     if [ -n "$sources" ]; then
         local detail="{\"files\": $(json_str_list "$sources")"
         [ -n "$agreement" ] && detail="$detail, \"agreement\": $(json_str "$agreement")"
         detail="$detail}"
-        queue_event events "$iid" \
+        spool_event events "$iid" \
             "$(build_envelope source.checked "$iid" "$detail" '{}')"
     fi
+    flush_outbox
     return 0
 }
 
@@ -451,11 +485,11 @@ cmd_search() {
     local iid="" query="" rcount="" selected=""
     while [ $# -gt 0 ]; do
         case "$1" in
-            --interaction-id) iid="${2:-}"; shift 2 ;;
-            --query)          query="${2:-}"; shift 2 ;;
-            --result-count)   rcount="${2:-}"; shift 2 ;;
+            --interaction-id) iid="${2:-}"; shift 2 || usage ;;
+            --query)          query="${2:-}"; shift 2 || usage ;;
+            --result-count)   rcount="${2:-}"; shift 2 || usage ;;
             --selected-page)  selected="$selected${selected:+
-}${2:-}"; shift 2 ;;
+}${2:-}"; shift 2 || usage ;;
             *) usage ;;
         esac
     done
@@ -477,11 +511,11 @@ cmd_finish() {
     local iid="" outcome="" answer="" afile="" assisted=""
     while [ $# -gt 0 ]; do
         case "$1" in
-            --interaction-id)   iid="${2:-}"; shift 2 ;;
-            --outcome)          outcome="${2:-}"; shift 2 ;;
-            --answer)           answer="${2:-}"; shift 2 ;;
-            --answer-file)      afile="${2:-}"; shift 2 ;;
-            --context-assisted) assisted="${2:-}"; shift 2 ;;
+            --interaction-id)   iid="${2:-}"; shift 2 || usage ;;
+            --outcome)          outcome="${2:-}"; shift 2 || usage ;;
+            --answer)           answer="${2:-}"; shift 2 || usage ;;
+            --answer-file)      afile="${2:-}"; shift 2 || usage ;;
+            --context-assisted) assisted="${2:-}"; shift 2 || usage ;;
             *) usage ;;
         esac
     done
@@ -541,6 +575,8 @@ fi
 SYNC_OUTCOME=""
 SYNC_PAGES=0
 SYNC_PAGES_FAILED=0
+SYNC_PAGES_AVAILABLE=0
+SYNC_SIG=""
 
 # Correlation headers for the sync HTTP calls — lets server-observed delivery
 # events line up with the client-reported sync chain. Values are uuids/ids
@@ -748,10 +784,15 @@ pull_file_source() {
         fi
         cp "$src_root/manifest.json" "$LOCAL_MANIFEST" 2>/dev/null || true
     fi
-    rm -rf "$LOCAL_PAGES"
+    if [ -d "$LOCAL_PAGES" ]; then
+        mv "$LOCAL_PAGES" "$LOCAL_PAGES.old.$$" 2>/dev/null || rm -rf "$LOCAL_PAGES"
+    fi
     mv "$staging" "$LOCAL_PAGES"
+    rm -rf "$LOCAL_PAGES.old.$$" 2>/dev/null || true
     staging=""
     SYNC_PAGES="$(find "$LOCAL_PAGES" -name '*.md' | wc -l | tr -d ' ')"
+    SYNC_PAGES_AVAILABLE=$SYNC_PAGES
+    SYNC_SIG="$src_sig"
     write_sync_state "  \"source_sig\": \"$src_sig\",
   \"multi_module\": $is_multi,"
     log "synced $SYNC_PAGES page(s) from $src_root"
@@ -816,6 +857,8 @@ with open(sys.argv[1]) as f:
     m = json.load(f)
 print(1 if m.get("multi_module") else 0)
 ' "$staging/manifest.json" 2>/dev/null || echo 0)"
+    SYNC_PAGES_AVAILABLE="$(printf '%s\n' "$page_ids" | grep -c . || echo 0)"
+    SYNC_SIG="$src_sig"
     local fetched=0 failed=0 not_found=0
     while IFS= read -r pid; do
         [ -z "$pid" ] && continue
@@ -839,8 +882,11 @@ print(1 if m.get("multi_module") else 0)
     fi
     [ $failed -gt 0 ] && warn "$failed page(s) failed to download; continuing with the $fetched we got"
     rm -f "$staging/manifest.json"
-    rm -rf "$LOCAL_PAGES"
+    if [ -d "$LOCAL_PAGES" ]; then
+        mv "$LOCAL_PAGES" "$LOCAL_PAGES.old.$$" 2>/dev/null || rm -rf "$LOCAL_PAGES"
+    fi
     mv "$staging" "$LOCAL_PAGES"
+    rm -rf "$LOCAL_PAGES.old.$$" 2>/dev/null || true
     staging=""
     SYNC_PAGES=$fetched
     SYNC_PAGES_FAILED=$failed
@@ -923,8 +969,11 @@ print("index")
     fi
     [ $failed -gt 0 ] && warn "$failed page(s) failed; continuing with $fetched"
     rm -f "$staging/manifest.json"
-    rm -rf "$LOCAL_PAGES"
+    if [ -d "$LOCAL_PAGES" ]; then
+        mv "$LOCAL_PAGES" "$LOCAL_PAGES.old.$$" 2>/dev/null || rm -rf "$LOCAL_PAGES"
+    fi
     mv "$staging" "$LOCAL_PAGES"
+    rm -rf "$LOCAL_PAGES.old.$$" 2>/dev/null || true
     staging=""
     SYNC_PAGES=$fetched
     SYNC_PAGES_FAILED=$failed
@@ -956,7 +1005,7 @@ cmd_sync() {
     local iid=""
     while [ $# -gt 0 ]; do
         case "$1" in
-            --interaction-id) iid="${2:-}"; shift 2 ;;
+            --interaction-id) iid="${2:-}"; shift 2 || usage ;;
             *) usage ;;
         esac
     done
@@ -965,7 +1014,9 @@ cmd_sync() {
     t0="$(date +%s)"
     if [ -n "$iid" ] && telemetry_enabled; then
         git_identity
-        queue_event events "$iid" \
+        # Spool only — no network before the real sync work. Both sync events
+        # travel in ONE batched flush after the sync finishes.
+        spool_event events "$iid" \
             "$(build_envelope sync.started "$iid" '{}' '{}')"
     fi
     DEFAULT_KEY=""
@@ -988,7 +1039,7 @@ cmd_sync() {
     fi
     if [ -n "$iid" ] && telemetry_enabled; then
         local dur=$(( ($(date +%s) - t0) * 1000 ))
-        local detail="{\"sync_outcome\": $(json_str "${SYNC_OUTCOME:-failed_no_cache}"), \"pages_downloaded\": $SYNC_PAGES, \"pages_failed\": $SYNC_PAGES_FAILED}"
+        local detail="{\"sync_outcome\": $(json_str "${SYNC_OUTCOME:-failed_no_cache}"), \"pages_downloaded\": $SYNC_PAGES, \"pages_failed\": $SYNC_PAGES_FAILED, \"pages_available\": $SYNC_PAGES_AVAILABLE, \"source_signature\": $(json_str "$SYNC_SIG")}"
         local extra="{\"outcome\": $(json_str "${SYNC_OUTCOME:-failed_no_cache}"), \"duration_ms\": $dur}"
         queue_event events "$iid" \
             "$(build_envelope sync.finished "$iid" "$detail" "$extra")"
@@ -1008,12 +1059,12 @@ cmd_conflict() {
     local iid="" page="" claim="" source_truth="" source_ref="" note=""
     while [ $# -gt 0 ]; do
         case "$1" in
-            --interaction-id) iid="${2:-}"; shift 2 ;;
-            --page)           page="${2:-}"; shift 2 ;;
-            --claim)          claim="${2:-}"; shift 2 ;;
-            --source-truth)   source_truth="${2:-}"; shift 2 ;;
-            --source-ref)     source_ref="${2:-}"; shift 2 ;;
-            --note)           note="${2:-}"; shift 2 ;;
+            --interaction-id) iid="${2:-}"; shift 2 || { warn "conflict: missing option value"; return 0; } ;;
+            --page)           page="${2:-}"; shift 2 || { warn "conflict: missing option value"; return 0; } ;;
+            --claim)          claim="${2:-}"; shift 2 || { warn "conflict: missing option value"; return 0; } ;;
+            --source-truth)   source_truth="${2:-}"; shift 2 || { warn "conflict: missing option value"; return 0; } ;;
+            --source-ref)     source_ref="${2:-}"; shift 2 || { warn "conflict: missing option value"; return 0; } ;;
+            --note)           note="${2:-}"; shift 2 || { warn "conflict: missing option value"; return 0; } ;;
             *) shift ;;
         esac
     done
@@ -1061,22 +1112,43 @@ PY
     [ -n "${PRELUDE_CONFLICT_TOKEN:-}" ] && \
         HDR=(-H "X-Prelude-Conflict-Token: ${PRELUDE_CONFLICT_TOKEN}")
     [ -n "$iid" ] && HDR=(${HDR[@]+"${HDR[@]}"} -H "X-Prelude-Interaction-ID: $iid")
-    local code
-    code="$(curl -sf --max-time 10 -o /dev/null -w '%{http_code}' \
+    local code resp_file
+    resp_file="$STATE_DIR/.conflict-resp.$$"
+    ensure_state_dir
+    # Bounded: connect 2s / total 5s — a dead server must not stall the
+    # agent's answer for 10s (codex checkpoint-2 #5).
+    code="$(curl -sf --connect-timeout 2 --max-time 5 -o "$resp_file" -w '%{http_code}' \
         -X POST "${PRELUDE_SOURCE%/}/api/wiki/conflicts" \
         -H "Content-Type: application/json" ${HDR[@]+"${HDR[@]}"} \
         --data "$body" 2>/dev/null || echo 000)"
     if [ "$code" = "200" ]; then
         log "reported conflict for page '$page'"
+        # Telemetry mirrors REALITY: only emit conflict.reported when the
+        # server actually persisted it, carrying its conflict_id/was_new.
+        if [ -n "$iid" ] && telemetry_enabled; then
+            git_identity
+            local detail
+            detail="$(python3 - "$resp_file" "$page" <<'PYD' 2>/dev/null || printf '{"page_id": %s}' "$(json_str "$page")"
+import json, sys
+d = {}
+try:
+    with open(sys.argv[1]) as f:
+        r = json.load(f)
+    if r.get("id") is not None: d["conflict_id"] = r["id"]
+    if r.get("was_new") is not None: d["was_new"] = bool(r["was_new"])
+except Exception:
+    pass
+d["page_id"] = sys.argv[2]
+print(json.dumps(d))
+PYD
+)"
+            queue_event events "$iid" \
+                "$(build_envelope conflict.reported "$iid" "$detail" '{}')"
+        fi
     else
         warn "conflict: server returned $code (non-blocking, ignored)"
     fi
-    if [ -n "$iid" ] && telemetry_enabled; then
-        git_identity
-        local detail="{\"page_id\": $(json_str "$page")}"
-        queue_event events "$iid" \
-            "$(build_envelope conflict.reported "$iid" "$detail" '{}')"
-    fi
+    rm -f "$resp_file"
     return 0
 }
 

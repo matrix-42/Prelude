@@ -41,8 +41,12 @@ class _Recorder(BaseHTTPRequestHandler):
         except Exception:
             body = {"_raw": raw.decode("utf-8", "replace")}
         self.server.records.append((self.path, body))  # type: ignore[attr-defined]
-        code = 201 if self.path.endswith("/start") else 202
-        payload = json.dumps({"accepted": True, "duplicate": False}).encode()
+        if self.path == "/api/wiki/conflicts":
+            code = getattr(self.server, "conflict_status", 200)
+            payload = json.dumps({"id": 7, "was_new": True}).encode()
+        else:
+            code = 201 if self.path.endswith("/start") else 202
+            payload = json.dumps({"accepted": True, "duplicate": False}).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -327,6 +331,103 @@ def test_bare_sync_emits_no_telemetry(skill, stub_server):
     assert _run(skill, "sync").returncode == 0     # no --interaction-id
     assert (skill["dir"] / "pages" / "index.md").exists()
     assert stub_server.records == []               # zero intake POSTs
+
+
+def test_missing_option_value_exits_2_not_hang(skill, stub_server):
+    """Codex cp2 #2: `--question` with NO value used to make `shift 2` fail
+    and the parse loop spin forever. Must exit 2 promptly (the 30s subprocess
+    timeout turns a regression into a hard test failure)."""
+    _config(skill, stub_server.server_address[1])
+    assert _run(skill, "start", "--question").returncode == 2
+    assert _run(skill, "finish", "--interaction-id").returncode == 2
+    # conflict keeps its best-effort contract: skip with exit 0, no request.
+    r = _run(skill, "conflict", "--page")
+    assert r.returncode == 0
+    assert not [p for p, _ in stub_server.records if "conflicts" in p]
+
+
+def test_use_sends_one_batched_request(skill, stub_server):
+    """Codex cp2 #4: pages + sources = TWO events but ONE flush → one batched
+    POST (a dead endpoint costs at most one budget per command)."""
+    _config(skill, stub_server.server_address[1])
+    iid = _run(skill, "start", "--question", "q").stdout.strip()
+    stub_server.records.clear()
+    _run(skill, "use", "--interaction-id", iid,
+         "--page", "p1", "--source", "a.py")
+    event_posts = [b for p, b in stub_server.records if p.endswith("/events")]
+    assert len(event_posts) == 1
+    assert {e["event_type"] for e in event_posts[0]["events"]} == {
+        "context.used", "source.checked"}
+
+
+def test_batch_reject_falls_back_to_individual_sends(skill, stub_server):
+    """Codex cp2 #1: a batch 4xx ingested NOTHING server-side (transactional)
+    — the flush must retry events individually, not drop the whole batch."""
+    _config(skill, stub_server.server_address[1])
+    iid = "11111111-2222-3333-4444-555555555555"
+    outbox = skill["dir"] / ".prelude-state" / "outbox"
+    outbox.mkdir(parents=True, exist_ok=True)
+    good = {"event_id": "e-good", "event_type": "search.performed",
+            "identity": {}, "detail": {"query": "q", "result_count": 1}}
+    poison = {"event_id": "e-poison", "event_type": "search.performed",
+              "identity": {}, "detail": {"query": "p", "result_count": 2}}
+    (outbox / f"1.events.{iid}.a.json").write_text(json.dumps(good))
+    (outbox / f"2.events.{iid}.b.json").write_text(json.dumps(poison))
+    # First flush: the BATCH request is rejected (422) → individual retries.
+    stub_server.batch_reject_once = True
+
+    class _Once(_Recorder):
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length))
+            self.server.records.append((self.path, body))
+            if "events" in body and getattr(self.server, "batch_reject_once", False):
+                self.server.batch_reject_once = False
+                payload = b'{"detail": "bad batch"}'
+                self.send_response(422)
+            elif body.get("event_id") == "e-poison":
+                payload = b'{"detail": "bad event"}'
+                self.send_response(422)
+            else:
+                payload = b'{"accepted": true}'
+                self.send_response(202)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    stub_server.RequestHandlerClass = _Once
+    r = _run(skill, "flush")
+    assert r.returncode == 0
+    # good delivered individually (202) and removed; poison dropped (422).
+    assert not list(outbox.glob("*.json")), list(outbox.glob("*"))
+    individual = [b for p, b in stub_server.records
+                  if p.endswith("/events") and "events" not in b]
+    assert {b["event_id"] for b in individual} == {"e-good", "e-poison"}
+
+
+def test_conflict_telemetry_only_on_persisted_report(skill, stub_server):
+    """Codex cp2 #5: conflict.reported telemetry mirrors REALITY — emitted
+    only when the server persisted the report, carrying conflict_id/was_new."""
+    _config(skill, stub_server.server_address[1])
+    iid = _run(skill, "start", "--question", "q").stdout.strip()
+    # Failure case: server 500s the conflict POST → NO telemetry event.
+    stub_server.conflict_status = 500
+    stub_server.records.clear()
+    _run(skill, "conflict", "--interaction-id", iid,
+         "--page", "p1", "--claim", "c")
+    events = [e for p, b in stub_server.records if p.endswith("/events")
+              for e in ([b] if "event_type" in b else b.get("events", []))]
+    assert not [e for e in events if e["event_type"] == "conflict.reported"]
+    # Success case: 200 with id/was_new → telemetry carries them.
+    stub_server.conflict_status = 200
+    stub_server.records.clear()
+    _run(skill, "conflict", "--interaction-id", iid,
+         "--page", "p1", "--claim", "c")
+    events = [e for p, b in stub_server.records if p.endswith("/events")
+              for e in ([b] if "event_type" in b else b.get("events", []))]
+    rep = [e for e in events if e["event_type"] == "conflict.reported"]
+    assert rep and rep[0]["detail"]["conflict_id"] == 7
+    assert rep[0]["detail"]["was_new"] is True
 
 
 def test_kill_switch_disables_telemetry(skill, stub_server):
