@@ -442,6 +442,17 @@ export function GenerationModal({
                 value={branch}
                 onChange={(e) => onBranchChange?.(e.target.value)}
                 placeholder="default"
+                // Branch & Subfolder are wiki-IDENTITY choices, not saved
+                // preferences. Chrome's form-history autofill would re-inject a
+                // previously-onboarded value (e.g. an old subfolder) and — because
+                // autofill fires onChange — overwrite the field even on a fresh
+                // whole-repo onboard, then re-inject it after the Generate
+                // navigation. Disable autofill here so these fields start (and
+                // stay) exactly what the user set. The Token field keeps autofill
+                // on purpose (it IS a saved credential).
+                autoComplete="off"
+                data-1p-ignore
+                data-lpignore="true"
                 disabled={busy || isRegen}
                 className="input-japanese w-40 px-3 py-1.5 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono disabled:opacity-50 disabled:cursor-not-allowed"
               />
@@ -465,6 +476,11 @@ export function GenerationModal({
                 value={subfolder}
                 onChange={(e) => onSubfolderChange?.(e.target.value)}
                 placeholder="e.g. fortincm — leave blank for the whole repo"
+                // See the Branch input above — identity field, autofill OFF so a
+                // stale subfolder is never re-injected on a fresh whole-repo onboard.
+                autoComplete="off"
+                data-1p-ignore
+                data-lpignore="true"
                 disabled={busy || isRegen}
                 className="input-japanese w-72 px-3 py-1.5 text-sm rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono disabled:opacity-50 disabled:cursor-not-allowed"
               />

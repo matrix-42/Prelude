@@ -569,7 +569,19 @@ export default function RepoWikiPage() {
   const [reloadNonce, setReloadNonce] = useState(0);
   useEffect(() => {
     const reqScope = `${(branch ?? '').trim()}\x00${subfolder}`;
-    if (loadedForScopeRef.current === null) return;     // first load not started
+    // `loadedForScopeRef === null` means the initial loadData never ran. That
+    // is the norm for a FRESH ONBOARD: the mount effect opens the Generate
+    // Context modal WITHOUT running loadData (branch isn't resolved yet), so
+    // this ref stays null. Normally we skip the reset in that state. BUT when
+    // the user clicks Generate, confirmRefresh resolves the branch, navigates
+    // (empty → resolved) and sets `pendingGenerateRef` — that branch change
+    // fires THIS effect, and it MUST bump reloadNonce so the post-navigation
+    // loadData runs and consumes the pending-generate intent. Bailing on null
+    // here made the FIRST Generate click silently no-op (loadData never re-ran);
+    // the SECOND click only worked because the branch was already set, so
+    // confirmRefresh skipped navigation and POSTed directly. Let the null case
+    // through ONLY when an explicit Generate is pending.
+    if (loadedForScopeRef.current === null && !pendingGenerateRef.current) return;
     if (loadedForScopeRef.current === reqScope) return;  // branch+subfolder unchanged
     // Scope changed → bump the epoch so EVERY in-flight async (cache load,
     // status poll, guidance load) drops its now-stale result, and clear the
