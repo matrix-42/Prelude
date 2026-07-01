@@ -315,3 +315,122 @@ async def test_clock_skew_clamped_to_server_time(store):
     it = await store.get_interaction(iid)
     assert it["started_at"].startswith("20")             # clamped to now, not 1999
     assert not it["started_at"].startswith("1999")
+
+
+# ---------------------------------------------------------------------------
+# Codex review checkpoint 1 fixes
+# ---------------------------------------------------------------------------
+
+async def test_event_id_reuse_with_different_timestamp_is_conflict(store):
+    """#1: the payload hash covers the RAW client timestamp — same fields,
+    different occurred_at = conflicting reuse, not a silent duplicate."""
+    iid = "itx-ts"
+    await store.record_start(_start(iid))
+    eid = str(uuid.uuid4())
+    ev = _event("search.performed", event_id=eid,
+                detail={"query": "q", "result_count": 1})
+    await store.record_events(iid, [ev])
+    ev2 = dict(ev); ev2["occurred_at"] = "2026-07-01T11:00:00Z"
+    with pytest.raises(DuplicateEventConflict):
+        await store.record_events(iid, [ev2])
+
+
+async def test_finish_foreign_event_id_reuse_is_conflict(store):
+    """#3: a reused event_id is checked BEFORE semantic-duplicate handling —
+    finishing closed interaction B with interaction A's event_id conflicts."""
+    a, b = "itx-A", "itx-B"
+    await store.record_start(_start(a))
+    await store.record_start(_start(b))
+    fin_a = _finish(a, outcome="completed", final_answer="X")
+    await store.record_finish(fin_a)
+    await store.record_finish(_finish(b, outcome="completed", final_answer="X"))
+    # Reuse A's finish event_id against (already closed, same outcome/answer) B.
+    reuse = _finish(b, outcome="completed", final_answer="X",
+                    event_id=fin_a["event_id"])
+    with pytest.raises(DuplicateEventConflict):
+        await store.record_finish(reuse)
+
+
+async def test_detail_contracts_enforced(store):
+    """#4: per-type detail contracts reject malformed events at intake."""
+    iid = "itx-dc"
+    await store.record_start(_start(iid))
+    with pytest.raises(EventValidationError):   # sync.finished without outcome
+        await store.record_events(iid, [_event("sync.finished", detail={})])
+    with pytest.raises(EventValidationError):   # page_ids not a list
+        await store.record_events(iid, [
+            _event("context.used", detail={"page_ids": "not-a-list"})])
+    with pytest.raises(EventValidationError):   # search without query
+        await store.record_events(iid, [
+            _event("search.performed", detail={"result_count": 1})])
+    with pytest.raises(EventValidationError):   # source.checked empty
+        await store.record_events(iid, [_event("source.checked", detail={})])
+
+
+async def test_non_finite_json_rejected(store):
+    """#5: NaN/Infinity would break SQLite json_extract — rejected."""
+    iid = "itx-nan"
+    await store.record_start(_start(iid))
+    with pytest.raises(EventValidationError):
+        await store.record_events(iid, [
+            _event("search.performed",
+                   detail={"query": "q", "result_count": 1,
+                           "latency": float("nan")})])
+
+
+async def test_evidence_class_enforced(store):
+    """#10: a skill-only type can't arrive server-observed and vice versa."""
+    with pytest.raises(EventValidationError):
+        await store.append_server_event({          # server-observed sync.finished
+            "event_type": "sync.finished",
+            "detail": {"sync_outcome": "refreshed"}})
+    # Dual-class conflict.reported is fine in both classes.
+    r = await store.append_server_event({
+        "event_type": "conflict.reported", "source": "api",
+        "detail": {"was_new": True}})
+    assert r["accepted"]
+
+
+async def test_prune_clears_projection_answer(store, monkeypatch):
+    """#2: when the answer-bearing finish event expires, the projection's
+    final_answer copy must go with it."""
+    monkeypatch.setenv("PRELUDE_ANALYTICS_ANSWER_RETENTION_DAYS", "-1")
+    iid = "itx-ansret"
+    await store.record_start(_start(iid))
+    await store.record_finish(_finish(iid, final_answer="expiring"))
+    assert (await store.get_interaction(iid))["final_answer"] == "expiring"
+    await store.prune_expired()
+    it = await store.get_interaction(iid)
+    assert it is not None                     # start event still retained
+    assert it["final_answer"] is None         # answer gone with its event
+
+
+async def test_max_events_cap_enforced(store, monkeypatch):
+    """#11: PRELUDE_ANALYTICS_MAX_EVENTS deletes oldest rows beyond the cap."""
+    monkeypatch.setenv("PRELUDE_ANALYTICS_MAX_EVENTS", "3")
+    iid = "itx-cap-ev"
+    await store.record_start(_start(iid))
+    for i in range(5):
+        await store.record_events(iid, [
+            _event("search.performed",
+                   detail={"query": f"q{i}", "result_count": 0})])
+    assert await store.count_events() == 6
+    await store.prune_expired()
+    assert await store.count_events() == 3
+
+
+async def test_rebuild_restores_identity_from_late_start(store):
+    """#6: rebuild must COALESCE identity from the start event exactly like
+    the incremental path (sparse placeholder → late start fills)."""
+    iid = "itx-rbid"
+    sparse = _event("search.performed",
+                    detail={"query": "q", "result_count": 0})
+    sparse["identity"] = {}                       # placeholder with NO identity
+    await store.record_events(iid, [sparse])
+    await store.record_start(_start(iid))         # full identity arrives late
+    incremental = await store.get_interaction(iid)
+    assert incremental["actor_id"] == "actor-1"
+    await store.rebuild_interactions()
+    rebuilt = await store.get_interaction(iid)
+    for k in ("repo_key", "installation_id", "actor_id", "session_id"):
+        assert rebuilt[k] == incremental[k], k

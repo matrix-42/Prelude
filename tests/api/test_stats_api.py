@@ -165,6 +165,22 @@ async def test_raw_events_filter(client, app):
     assert len(r.json()["events"]) == 2
 
 
+async def test_repos_endpoints(client, app):
+    a, b = await _seed(client, app)
+    key = "github__o__r__b-deadbeef__en"
+    r = await client.get("/api/stats/repos")
+    assert r.status_code == 200
+    row = next(x for x in r.json()["repos"] if x["repo_key"] == key)
+    assert row["interactions"] == 2
+    assert row["successful_syncs"] == 1
+    assert row["actors"] == 1
+    r = await client.get(f"/api/stats/repos/{key}")
+    assert r.status_code == 200
+    counts = r.json()["event_counts"]
+    assert counts["interaction.started"] == 2
+    assert counts["sync.finished"] == 2
+
+
 async def test_range_validation(client, app):
     assert (await client.get(
         "/api/stats/headline?from=2026-07-02T00:00:00Z&to=2026-07-01T00:00:00Z"

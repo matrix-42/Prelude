@@ -172,6 +172,26 @@ async def test_rate_limit_429_with_retry_after(client, monkeypatch):
     assert r.headers.get("retry-after") == "60"
 
 
+async def test_rate_limit_counts_events_not_requests(client, monkeypatch):
+    """Codex review #7: a batch charges its event COUNT against the budget."""
+    monkeypatch.setenv("PRELUDE_ANALYTICS_MAX_EVENTS_PER_MINUTE", "3")
+    iid = f"itx-{uuid.uuid4()}"
+    batch = {"events": [
+        _event_body("search.performed", {"query": "a", "result_count": 0}),
+        _event_body("search.performed", {"query": "b", "result_count": 0}),
+    ]}
+    r = await client.post(f"/api/analytics/interactions/{iid}/events",
+                          json=batch)
+    assert r.status_code == 202                  # 2 of 3 spent
+    batch2 = {"events": [
+        _event_body("search.performed", {"query": "c", "result_count": 0}),
+        _event_body("search.performed", {"query": "d", "result_count": 0}),
+    ]}
+    r = await client.post(f"/api/analytics/interactions/{iid}/events",
+                          json=batch2)
+    assert r.status_code == 429                  # 2+2 > 3
+
+
 async def test_non_json_body_422(client):
     r = await client.post("/api/analytics/interactions/start",
                           content=b"not json",

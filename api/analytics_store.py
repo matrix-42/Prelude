@@ -214,6 +214,12 @@ FINISH_OUTCOMES = {
 }
 SYNC_OUTCOMES = {"refreshed", "no_change", "stale_cache", "partial", "failed_no_cache"}
 
+# Evidence-class rules (codex review #10): a skill-only event type must be
+# client-reported in the skill domain; a server-only type must be
+# server-observed. conflict.reported legitimately exists in BOTH classes
+# (the client's hint vs the server's authoritative record).
+_DUAL_CLASS_TYPES = {"conflict.reported"}
+
 MAX_ID_LEN = 128
 MAX_IDENTITY_LEN = 512
 MAX_TEXT_LEN = 4000        # question / conflict text
@@ -289,6 +295,55 @@ def _opt_int(env: dict, key: str) -> Optional[int]:
     return v
 
 
+def _str_list(detail: dict, key: str, *, required: bool = False) -> list:
+    """Validate detail[key] as a list of strings, each ≤ MAX_PATH_LEN."""
+    v = detail.get(key)
+    if v is None:
+        if required:
+            raise EventValidationError(f"detail.{key} is required")
+        return []
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        raise EventValidationError(f"detail.{key} must be a list of strings")
+    for x in v:
+        if len(x) > MAX_PATH_LEN:
+            raise EventValidationError(
+                f"detail.{key} element exceeds {MAX_PATH_LEN} chars")
+    return v
+
+
+def _validate_detail(event_type: str, detail: dict) -> None:
+    """Per-type detail contracts (codex review #4) — reject malformed events
+    at intake so the projection and metric SQL never see garbage."""
+    if event_type == "sync.finished":
+        so = detail.get("sync_outcome")
+        if so not in SYNC_OUTCOMES:
+            raise EventValidationError(
+                f"sync.finished requires detail.sync_outcome in {sorted(SYNC_OUTCOMES)}")
+    elif event_type == "context.used":
+        if not _str_list(detail, "page_ids", required=True):
+            raise EventValidationError("context.used requires non-empty page_ids")
+    elif event_type == "source.checked":
+        files = _str_list(detail, "files")
+        symbols = _str_list(detail, "symbols")
+        if not files and not symbols:
+            raise EventValidationError(
+                "source.checked requires detail.files and/or detail.symbols")
+    elif event_type == "search.performed":
+        q = detail.get("query")
+        if not isinstance(q, str) or not q or len(q) > MAX_PATH_LEN:
+            raise EventValidationError(
+                f"search.performed requires detail.query (1-{MAX_PATH_LEN} chars)")
+        rc = detail.get("result_count")
+        if not isinstance(rc, int) or isinstance(rc, bool) or rc < 0:
+            raise EventValidationError(
+                "search.performed requires non-negative detail.result_count")
+        _str_list(detail, "selected_page_ids")
+    elif event_type == "conflict.reported":
+        pid = detail.get("page_id")
+        if pid is not None and (not isinstance(pid, str) or len(pid) > MAX_PATH_LEN):
+            raise EventValidationError("conflict.reported detail.page_id invalid")
+
+
 def validate_event(env: dict) -> dict:
     """Validate one event envelope → normalized column dict (no DB access).
 
@@ -307,13 +362,30 @@ def validate_event(env: dict) -> dict:
 
     event_id = _req_str(env, "event_id", max_len=MAX_ID_LEN)
 
+    # Evidence-class rules (codex review #10): a type must arrive in its
+    # legitimate class — a server-observed "sync.finished" must never be
+    # countable as a client sync (and vice versa).
+    if event_type not in _DUAL_CLASS_TYPES:
+        if event_type in SKILL_EVENT_TYPES and (
+                observed_by != "client_reported" or domain != "skill"):
+            raise EventValidationError(
+                f"{event_type} must be client_reported in the skill domain")
+        if event_type in SERVER_EVENT_TYPES and observed_by != "server_observed":
+            raise EventValidationError(
+                f"{event_type} must be server_observed")
+
     # Clock discipline: unparseable or wildly-skewed client timestamps are
     # clamped to the server clock rather than rejected (telemetry must not
-    # fail an agent because its clock is wrong).
+    # fail an agent because its clock is wrong; a naive timestamp is read as
+    # UTC — deliberate leniency). The RAW client string still participates in
+    # the payload hash below, so an event_id retried with a DIFFERENT
+    # timestamp is a conflict, not a silent duplicate (codex review #1).
+    raw_occurred = env.get("occurred_at")
     received = datetime.now(timezone.utc)
-    occurred = _parse_ts(env.get("occurred_at"))
+    occurred = _parse_ts(raw_occurred)
     skew_days = _env_int("PRELUDE_ANALYTICS_MAX_CLOCK_SKEW_DAYS", 7)
-    if occurred is None or abs((occurred - received).days) > skew_days:
+    if occurred is None or \
+            abs((occurred - received).total_seconds()) > skew_days * 86400:
         occurred = received
 
     identity = env.get("identity") or {}
@@ -329,7 +401,15 @@ def validate_event(env: dict) -> dict:
         detail = {}
     if not isinstance(detail, dict) or not _json_depth_ok(detail):
         raise EventValidationError("detail must be a JSON object within depth/array caps")
-    detail_json = json.dumps(detail, sort_keys=True, ensure_ascii=False)
+    _validate_detail(event_type, detail)
+    try:
+        # allow_nan=False: NaN/Infinity serialize unquoted and SQLite's
+        # json_extract treats that as malformed JSON — reject at intake
+        # instead of poisoning stats reads (codex review #5).
+        detail_json = json.dumps(detail, sort_keys=True, ensure_ascii=False,
+                                 allow_nan=False)
+    except ValueError:
+        raise EventValidationError("detail contains non-finite numbers")
     if len(detail_json.encode("utf-8")) > MAX_DETAIL_BYTES:
         raise EventValidationError(f"detail exceeds {MAX_DETAIL_BYTES} bytes")
 
@@ -375,12 +455,14 @@ def validate_event(env: dict) -> dict:
         "model_name": ident("model_name", max_len=MAX_IDENTITY_LEN),
         "detail": detail_json,
     }
-    # payload_hash over the normalized row EXCLUDING volatile server fields —
-    # a byte-identical retry (same event_id) must hash identically even if it
-    # arrives later, so occurred_at (clamped) participates but received_at and
-    # expires_at do not.
+    # payload_hash covers the normalized row + the RAW client timestamp (not
+    # the clamped one, which varies with server time on late retries). A
+    # byte-identical retry hashes identically; an event_id reused with any
+    # changed field — including occurred_at — is a conflict.
     hash_src = json.dumps(
-        {k: v for k, v in row.items() if k != "occurred_at"},
+        {**{k: v for k, v in row.items() if k != "occurred_at"},
+         "client_occurred_at": raw_occurred if isinstance(raw_occurred, str)
+         else None},
         sort_keys=True, ensure_ascii=False,
     )
     row["payload_hash"] = hashlib.sha256(hash_src.encode("utf-8")).hexdigest()
@@ -401,6 +483,10 @@ class DuplicateEventConflict(Exception):
 
 class InteractionConflict(Exception):
     """Start/finish contradicts the interaction's recorded lifecycle."""
+
+
+class ActiveCapExceeded(Exception):
+    """An installation has too many concurrently-active interactions."""
 
 
 class AnalyticsStore:
@@ -519,10 +605,12 @@ class AnalyticsStore:
 
     # -- intake: start ------------------------------------------------------
 
-    async def record_start(self, env: dict) -> dict:
-        return await self._run(self._record_start_sync, env)
+    async def record_start(self, env: dict,
+                           max_active: Optional[int] = None) -> dict:
+        return await self._run(self._record_start_sync, env, max_active)
 
-    def _record_start_sync(self, env: dict) -> dict:
+    def _record_start_sync(self, env: dict,
+                           max_active: Optional[int] = None) -> dict:
         question = _req_str(env, "question", max_len=MAX_TEXT_LEN, required=False)
         question_kind = _req_str(env, "question_kind", max_len=32,
                                  allowed={"initial", "follow_up"}, required=False)
@@ -540,6 +628,18 @@ class AnalyticsStore:
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                # Active-cap check INSIDE the write transaction so two
+                # concurrent starts can't both observe cap-1 and both commit
+                # (codex review #8). BEGIN IMMEDIATE serializes writers.
+                if max_active is not None and row["installation_id"]:
+                    active = conn.execute(
+                        "SELECT COUNT(*) FROM analytics_interactions "
+                        "WHERE installation_id = ? AND status = 'active'",
+                        (row["installation_id"],)).fetchone()[0]
+                    if active >= max_active:
+                        raise ActiveCapExceeded(
+                            f"installation {row['installation_id']} has "
+                            f"{active} active interactions (cap {max_active})")
                 is_new = self._insert_event(conn, row)
                 if is_new:
                     existing = conn.execute(
@@ -643,6 +743,20 @@ class AnalyticsStore:
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                # Global event_id consistency FIRST (codex review #3): a
+                # reused event_id with a different payload is a conflict even
+                # when the target interaction is already closed; an identical
+                # retry is a duplicate regardless of projection state.
+                prior = conn.execute(
+                    "SELECT payload_hash FROM analytics_events WHERE event_id = ?",
+                    (row["event_id"],)).fetchone()
+                if prior is not None:
+                    if prior["payload_hash"] != row["payload_hash"]:
+                        raise DuplicateEventConflict(
+                            f"event_id {row['event_id']} reused with different "
+                            f"payload")
+                    conn.rollback()
+                    return {"accepted": True, "duplicate": True}
                 existing = conn.execute(
                     "SELECT status, final_answer FROM analytics_interactions "
                     "WHERE interaction_id = ?", (row["interaction_id"],),
@@ -735,6 +849,25 @@ class AnalyticsStore:
                 deleted += cur.rowcount
                 if cur.rowcount < batch:
                     break
+            # Hard cap on total retained events (codex review #11): delete
+            # oldest rows beyond PRELUDE_ANALYTICS_MAX_EVENTS.
+            max_events = _env_int("PRELUDE_ANALYTICS_MAX_EVENTS", 1000000)
+            total = conn.execute(
+                "SELECT COUNT(*) FROM analytics_events").fetchone()[0]
+            if total > max_events:
+                cur = conn.execute(
+                    "DELETE FROM analytics_events WHERE id IN ("
+                    "  SELECT id FROM analytics_events ORDER BY id ASC LIMIT ?)",
+                    (total - max_events,))
+                deleted += cur.rowcount
+                conn.commit()
+            # The answer's retention is enforced through its finish EVENT —
+            # once that event expires the projection copy must go too (codex
+            # review #2), else the answer outlives its retention window.
+            conn.execute(
+                "UPDATE analytics_interactions SET final_answer = NULL "
+                "WHERE final_answer IS NOT NULL AND finish_event_id NOT IN ("
+                "  SELECT event_id FROM analytics_events)")
             # Drop projections whose events are all gone.
             conn.execute(
                 "DELETE FROM analytics_interactions WHERE interaction_id NOT IN ("
@@ -765,14 +898,26 @@ class AnalyticsStore:
                     if et == "interaction.started":
                         d = json.loads(row["detail"] or "{}")
                         self._ensure_placeholder(conn, row)
+                        # Identity COALESCE mirrors _record_start_sync exactly
+                        # (codex review #6): a late start must fill identity a
+                        # sparse placeholder lacked, in rebuild too.
                         conn.execute(
                             """UPDATE analytics_interactions SET
                                  start_event_id=?, started_at=?,
                                  last_event_at=MAX(last_event_at,?),
+                                 repo_key=COALESCE(?, repo_key),
+                                 installation_id=COALESCE(?, installation_id),
+                                 actor_id=COALESCE(?, actor_id),
+                                 machine_id=COALESCE(?, machine_id),
+                                 session_id=COALESCE(?, session_id),
+                                 session_provenance=COALESCE(?, session_provenance),
                                  question=?, question_kind=?,
                                  parent_interaction_id=?, updated_at=?
                                WHERE interaction_id=?""",
                             (row["event_id"], row["occurred_at"], row["occurred_at"],
+                             row["repo_key"], row["installation_id"],
+                             row["actor_id"], row["machine_id"],
+                             row["session_id"], row["session_provenance"],
                              d.get("question"), d.get("question_kind"),
                              d.get("parent_interaction_id"), now_utc(),
                              row["interaction_id"]))
@@ -854,9 +999,13 @@ class AnalyticsStore:
                 return conn.execute(sql, params).fetchone()[0] or 0
             # Sync outcome lives in the typed `outcome` column when the client
             # set it, else in detail JSON — COALESCE covers both producers.
+            # Evidence class pinned (codex review #10): only CLIENT-reported
+            # skill events count — a server-observed event of the same type
+            # (impossible post-validation, but defense-in-depth) never does.
             sync_ok = one(
                 f"SELECT COUNT(*) FROM analytics_events WHERE "
                 f"event_type='sync.finished' AND {R} AND "
+                f"observed_by='client_reported' AND domain='skill' AND "
                 f"COALESCE(outcome, json_extract(detail,'$.sync_outcome')) "
                 f"IN ('refreshed','no_change')", frm, to)
             # commits deduped by observation_key (repo:from:to) so a retried
@@ -884,7 +1033,9 @@ class AnalyticsStore:
                     frm, to),
                 "skill_interactions": one(
                     f"SELECT COUNT(DISTINCT interaction_id) FROM analytics_events"
-                    f" WHERE event_type='interaction.started' AND {R}", frm, to),
+                    f" WHERE event_type='interaction.started' AND {R} AND"
+                    f" observed_by='client_reported' AND domain='skill'",
+                    frm, to),
                 "successful_syncs": sync_ok,
                 # context-assisted requires an actual context.used event (the
                 # projection flag is only ever set by one) AND a real start.
@@ -914,9 +1065,13 @@ class AnalyticsStore:
             }
 
     _TIMESERIES_METRICS = {
-        # metric name -> (SQL WHERE fragment over analytics_events)
-        "interactions": "event_type='interaction.started'",
-        "successful_syncs": ("event_type='sync.finished' AND COALESCE(outcome,"
+        # metric name -> (SQL WHERE fragment over analytics_events).
+        # Client metrics pin observed_by/domain (evidence class).
+        "interactions": ("event_type='interaction.started'"
+                         " AND observed_by='client_reported' AND domain='skill'"),
+        "successful_syncs": ("event_type='sync.finished'"
+                             " AND observed_by='client_reported'"
+                             " AND domain='skill' AND COALESCE(outcome,"
                              " json_extract(detail,'$.sync_outcome'))"
                              " IN ('refreshed','no_change')"),
         "searches": "event_type IN ('search.performed','wiki.search_served')",
@@ -1074,11 +1229,14 @@ class AnalyticsStore:
         return {"operations": out}
 
     async def list_interactions(self, frm: str, to: str, *, status=None,
-                                repo_key=None, limit=50) -> list:
+                                repo_key=None, actor_id=None,
+                                installation_id=None, limit=50) -> list:
         return await self._run(self._list_interactions_sync, frm, to,
-                               status, repo_key, limit)
+                               status, repo_key, actor_id, installation_id,
+                               limit)
 
-    def _list_interactions_sync(self, frm, to, status, repo_key, limit) -> list:
+    def _list_interactions_sync(self, frm, to, status, repo_key, actor_id,
+                                installation_id, limit) -> list:
         limit = max(1, min(int(limit), 200))
         conds = ["started_at >= ?", "started_at < ?"]
         params: list = [frm, to]
@@ -1086,12 +1244,59 @@ class AnalyticsStore:
             conds.append("status = ?"); params.append(status)
         if repo_key:
             conds.append("repo_key = ?"); params.append(repo_key)
+        if actor_id:
+            conds.append("actor_id = ?"); params.append(actor_id)
+        if installation_id:
+            conds.append("installation_id = ?"); params.append(installation_id)
         with self._conn() as conn:
             rows = conn.execute(
                 f"SELECT * FROM analytics_interactions WHERE"
                 f" {' AND '.join(conds)} ORDER BY started_at DESC LIMIT {limit}",
                 params).fetchall()
             return [dict(r) for r in rows]
+
+    async def stats_repos(self, frm: str, to: str) -> list:
+        return await self._run(self._stats_repos_sync, frm, to)
+
+    def _stats_repos_sync(self, frm: str, to: str) -> list:
+        R = "occurred_at >= ? AND occurred_at < ?"
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT repo_key,"
+                f" COUNT(*) events,"
+                f" COUNT(DISTINCT CASE WHEN domain='skill' THEN actor_id END)"
+                f"   actors,"
+                f" COUNT(DISTINCT CASE WHEN event_type='interaction.started'"
+                f"   THEN interaction_id END) interactions,"
+                f" SUM(CASE WHEN event_type='sync.finished' AND"
+                f"   observed_by='client_reported' AND COALESCE(outcome,"
+                f"   json_extract(detail,'$.sync_outcome'))"
+                f"   IN ('refreshed','no_change') THEN 1 ELSE 0 END)"
+                f"   successful_syncs,"
+                f" MAX(occurred_at) last_activity"
+                f" FROM analytics_events WHERE repo_key IS NOT NULL AND {R}"
+                f" GROUP BY repo_key ORDER BY last_activity DESC LIMIT 200",
+                (frm, to)).fetchall()
+            return [dict(r) for r in rows]
+
+    async def stats_repo_detail(self, repo_key: str, frm: str, to: str) -> dict:
+        return await self._run(self._stats_repo_detail_sync, repo_key, frm, to)
+
+    def _stats_repo_detail_sync(self, repo_key: str, frm: str, to: str) -> dict:
+        R = "occurred_at >= ? AND occurred_at < ?"
+        with self._conn() as conn:
+            summary = conn.execute(
+                f"SELECT event_type, COUNT(*) n FROM analytics_events"
+                f" WHERE repo_key = ? AND {R} GROUP BY event_type",
+                (repo_key, frm, to)).fetchall()
+            recent = conn.execute(
+                f"SELECT event_id, event_type, occurred_at, observed_by,"
+                f" outcome, interaction_id, job_id FROM analytics_events"
+                f" WHERE repo_key = ? AND {R}"
+                f" ORDER BY occurred_at DESC, id DESC LIMIT 100",
+                (repo_key, frm, to)).fetchall()
+        return {"event_counts": {r["event_type"]: r["n"] for r in summary},
+                "recent_events": [dict(r) for r in recent]}
 
     async def list_raw_events(self, frm: str, to: str, *, event_type=None,
                               interaction_id=None, limit=100) -> list:

@@ -2294,6 +2294,7 @@ async def get_audit_log(
 # with accepted=false — the skill treats intake as fire-and-forget.
 
 from api.analytics_store import (  # noqa: E402
+    ActiveCapExceeded as _ActiveCapExceeded,
     AnalyticsStore as _AnalyticsStore,
     DuplicateEventConflict as _DupEventConflict,
     EventValidationError as _EventValidationError,
@@ -2314,8 +2315,14 @@ def _get_analytics_store():
 _analytics_rate: Dict[str, tuple] = {}
 
 
-def _analytics_intake_gate(request: Request) -> None:
-    """503 when disabled; 429 (+Retry-After) over the per-IP event budget."""
+def _analytics_intake_gate(request: Request, cost: int = 1) -> None:
+    """503 when disabled; 429 (+Retry-After) over the per-IP EVENT budget.
+
+    `cost` = number of events this request carries, so a 50-event batch
+    consumes 50 units — the limit is events/minute, not requests/minute
+    (codex review #7). NOTE: the window state is per-process; this deployment
+    runs a single backend process.
+    """
     if os.environ.get("PRELUDE_ANALYTICS_INTAKE_DISABLED", "").lower() in (
         "1", "true", "yes",
     ):
@@ -2332,11 +2339,11 @@ def _analytics_intake_gate(request: Request) -> None:
     prev_window, count = _analytics_rate.get(ip, (window, 0))
     if prev_window != window:
         count = 0
-    if count >= limit:
+    if count + cost > limit:
         raise HTTPException(status_code=429,
                             detail="Analytics intake rate limit exceeded.",
                             headers={"Retry-After": "60"})
-    _analytics_rate[ip] = (window, count + 1)
+    _analytics_rate[ip] = (window, count + cost)
 
 
 async def _analytics_body(request: Request) -> dict:
@@ -2374,31 +2381,25 @@ async def analytics_interaction_start(request: Request):
     _analytics_intake_gate(request)
     body = await _analytics_body(request)
     store = _get_analytics_store()
-    # Backpressure: cap concurrently-active interactions per installation.
-    inst = (body.get("identity") or {}).get("installation_id")
-    if inst:
-        try:
-            cap = int(os.environ.get(
-                "PRELUDE_ANALYTICS_MAX_ACTIVE_INTERACTIONS_PER_INSTALLATION",
-                "100"))
-        except ValueError:
-            cap = 100
-        try:
-            if await store.count_active_interactions(inst) >= cap:
-                raise HTTPException(
-                    status_code=429,
-                    detail="Too many active interactions for this installation.",
-                    headers={"Retry-After": "3600"})
-        except HTTPException:
-            raise
-        except Exception:
-            pass  # cap check is best-effort
+    # Backpressure: active-interactions-per-installation cap, enforced INSIDE
+    # the store's write transaction (no check-then-act race — codex review #8).
     try:
-        result = await store.record_start(body)
+        cap = int(os.environ.get(
+            "PRELUDE_ANALYTICS_MAX_ACTIVE_INTERACTIONS_PER_INSTALLATION",
+            "100"))
+    except ValueError:
+        cap = 100
+    try:
+        result = await store.record_start(body, max_active=cap)
     except _EventValidationError as e:
         raise HTTPException(status_code=422, detail=str(e))
     except (_InteractionConflict, _DupEventConflict) as e:
         raise HTTPException(status_code=409, detail=str(e))
+    except _ActiveCapExceeded:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many active interactions for this installation.",
+            headers={"Retry-After": "3600"})
     except Exception as e:
         return _analytics_storage_unavailable(e)
     from fastapi.responses import JSONResponse
@@ -2418,11 +2419,14 @@ async def analytics_interaction_start(request: Request):
 async def analytics_interaction_events(interaction_id: str, request: Request):
     """Append event(s). Accepts one event object or {events: [1..50]};
     batches are transactional (a malformed batch ingests nothing)."""
-    _analytics_intake_gate(request)
+    # Disabled-check + body parse first, THEN charge the rate budget by the
+    # number of events carried (the limit is events/min, not requests/min).
+    _analytics_intake_gate(request, cost=0)
     body = await _analytics_body(request)
     events = body.get("events") if "events" in body else [body]
     if not isinstance(events, list):
         raise HTTPException(status_code=422, detail="events must be a list.")
+    _analytics_intake_gate(request, cost=max(1, len(events)))
     store = _get_analytics_store()
     try:
         result = await store.record_events(interaction_id, events)
@@ -2576,12 +2580,37 @@ async def stats_interactions(request: Request,
                              to: Optional[str] = Query(None),
                              status: Optional[str] = Query(None),
                              repo_key: Optional[str] = Query(None),
+                             actor_id: Optional[str] = Query(None),
+                             installation_id: Optional[str] = Query(None),
                              limit: int = Query(50, ge=1, le=200)):
     _diag_gate(request)
     frm, t = _stats_range(from_, to)
     rows = await _get_analytics_store().list_interactions(
-        frm, t, status=status, repo_key=repo_key, limit=limit)
+        frm, t, status=status, repo_key=repo_key, actor_id=actor_id,
+        installation_id=installation_id, limit=limit)
     return {"from": frm, "to": t, "interactions": rows}
+
+
+@app.get("/api/stats/repos")
+async def stats_repos(request: Request,
+                      from_: Optional[str] = Query(None, alias="from"),
+                      to: Optional[str] = Query(None)):
+    """Per-repository usage summary."""
+    _diag_gate(request)
+    frm, t = _stats_range(from_, to)
+    return {"from": frm, "to": t,
+            "repos": await _get_analytics_store().stats_repos(frm, t)}
+
+
+@app.get("/api/stats/repos/{repo_key}")
+async def stats_repo_detail(repo_key: str, request: Request,
+                            from_: Optional[str] = Query(None, alias="from"),
+                            to: Optional[str] = Query(None)):
+    """One repository's event-type counts + recent operational events."""
+    _diag_gate(request)
+    frm, t = _stats_range(from_, to)
+    return {"from": frm, "to": t, "repo_key": repo_key,
+            **(await _get_analytics_store().stats_repo_detail(repo_key, frm, t))}
 
 
 @app.get("/api/stats/interactions/{interaction_id}")
