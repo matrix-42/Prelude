@@ -17,6 +17,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ActivityTable, Column } from '@/components/activity/ActivityTable';
 import { DetailDrawer, KVGrid, DetailBlock } from '@/components/activity/DetailDrawer';
+import { TimeSeriesChart, DistBars, SeriesPoint } from '@/components/stats/StatsCharts';
 
 type Tab = 'overview' | 'adoption' | 'delivery' | 'questions';
 
@@ -164,6 +165,7 @@ export default function StatsPage() {
   const [adoption, setAdoption] = useState<AdoptionPayload | null>(null);
   const [operations, setOperations] = useState<OperationsPayload | null>(null);
   const [interactions, setInteractions] = useState<InteractionRow[]>([]);
+  const [series, setSeries] = useState<Record<string, SeriesPoint[]>>({});
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -182,9 +184,10 @@ export default function StatsPage() {
           if (!r.ok) throw new Error(`${p}: HTTP ${r.status}`);
           return r.json();
         };
-        const [h, d, q, a, o, i] = await Promise.all([
+        const [h, d, q, a, o, i, ts] = await Promise.all([
           get('headline'), get('delivery'), get('quality'),
           get('adoption'), get('operations'), get('interactions?limit=100'),
+          get('timeseries?metrics=interactions,successful_syncs,conflicts'),
         ]);
         if (cancelled) return;
         setHeadline(h.metrics);
@@ -193,6 +196,7 @@ export default function StatsPage() {
         setAdoption(a);
         setOperations(o.operations);
         setInteractions(i.interactions);
+        setSeries(ts.series ?? {});
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
       } finally {
@@ -263,7 +267,7 @@ export default function StatsPage() {
       type="button"
       data-testid={`stats-tab-${id}`}
       onClick={() => setParam('tab', id)}
-      className={`px-3 py-1.5 text-sm rounded-md border transition-colors ${
+      className={`px-3 py-1.5 text-base rounded-md border transition-colors ${
         tab === id
           ? 'bg-[var(--accent-primary)]/15 text-[var(--accent-primary)] border-[var(--accent-primary)]/30'
           : 'bg-transparent border-gray-300 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800'
@@ -276,7 +280,7 @@ export default function StatsPage() {
   return (
     <main className="max-w-6xl mx-auto px-4 py-6" data-testid="stats-page">
       <div className="flex flex-wrap items-center gap-3 mb-5">
-        <h1 className="text-xl font-semibold mr-auto">Usage Statistics</h1>
+        <h1 className="text-2xl font-semibold mr-auto">Usage Statistics</h1>
         <select
           data-testid="stats-range"
           value={range}
@@ -320,33 +324,45 @@ export default function StatsPage() {
             {HEADLINE_CARDS.map(({ key, label, hint }) => (
               <div key={key}
                    className="rounded-lg border border-gray-200 dark:border-gray-700 p-3">
-                <div className="text-2xl font-semibold tabular-nums">
+                <div className="text-3xl font-semibold tabular-nums">
                   {loading || !headline ? '…' : headline[key]}
                 </div>
-                <div className="text-xs text-gray-500 mt-1">{label}</div>
-                {hint && <div className="text-[10px] text-gray-400">{hint}</div>}
+                <div className="text-sm text-gray-500 mt-1">{label}</div>
+                {hint && <div className="text-xs text-gray-400">{hint}</div>}
               </div>
             ))}
           </div>
 
+          <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
+            <h2 className="text-base font-semibold mb-3">Activity over time</h2>
+            <TimeSeriesChart
+              testid="activity-chart"
+              series={series}
+              labels={{ interactions: 'Interactions',
+                        successful_syncs: 'Successful syncs',
+                        conflicts: 'Conflicts reported' }}
+            />
+          </div>
+
           <div className="grid sm:grid-cols-2 gap-4">
             <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
-              <h2 className="text-sm font-semibold mb-3">Conflict loop (quality)</h2>
+              <h2 className="text-base font-semibold mb-3">Conflict loop (quality)</h2>
               <KVGrid rows={[
                 ['Reported', String(headline?.conflicts_reported ?? '…')],
                 ['Resolved', String(headline?.conflicts_resolved ?? '…')],
               ]} />
             </div>
             <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
-              <h2 className="text-sm font-semibold mb-3">Sync outcomes</h2>
-              <KVGrid rows={Object.entries(delivery?.sync_outcomes ?? {})
-                .map(([k, v]) => [k, String(v)] as [string, React.ReactNode])} />
+              <h2 className="text-base font-semibold mb-3">Sync outcomes</h2>
+              <DistBars data={delivery?.sync_outcomes ?? {}}
+                colorFor={(k) => k === 'refreshed' || k === 'no_change'
+                  ? 'bg-emerald-500' : 'bg-amber-500'} />
             </div>
           </div>
 
           <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4"
                data-testid="attention-queue">
-            <h2 className="text-sm font-semibold mb-3">Attention needed</h2>
+            <h2 className="text-base font-semibold mb-3">Attention needed</h2>
             {attention.length === 0 ? (
               <p className="text-sm text-gray-500">Nothing needs attention. 🎉</p>
             ) : (
@@ -367,7 +383,7 @@ export default function StatsPage() {
       {tab === 'adoption' && (
         <div className="space-y-8">
           <section>
-            <h2 className="text-sm font-semibold mb-2">Actors (observed git identities)</h2>
+            <h2 className="text-base font-semibold mb-2">Actors (observed git identities)</h2>
             <ActivityTable
               testid="actors-table"
               columns={[
@@ -385,7 +401,7 @@ export default function StatsPage() {
             />
           </section>
           <section>
-            <h2 className="text-sm font-semibold mb-2">Installations</h2>
+            <h2 className="text-base font-semibold mb-2">Installations</h2>
             <ActivityTable
               testid="installations-table"
               columns={[
@@ -404,7 +420,7 @@ export default function StatsPage() {
             />
           </section>
           <section>
-            <h2 className="text-sm font-semibold mb-2">Wikis by usage</h2>
+            <h2 className="text-base font-semibold mb-2">Wikis by usage</h2>
             <ActivityTable
               testid="repos-table"
               columns={[
@@ -430,18 +446,19 @@ export default function StatsPage() {
         <div className="space-y-6">
           <div className="grid sm:grid-cols-3 gap-4">
             <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
-              <h2 className="text-sm font-semibold mb-3">Sync outcomes</h2>
-              <KVGrid rows={Object.entries(delivery?.sync_outcomes ?? {})
-                .map(([k, v]) => [k, String(v)] as [string, React.ReactNode])} />
+              <h2 className="text-base font-semibold mb-3">Sync outcomes</h2>
+              <DistBars data={delivery?.sync_outcomes ?? {}}
+                colorFor={(k) => k === 'refreshed' || k === 'no_change'
+                  ? 'bg-emerald-500' : 'bg-amber-500'} />
             </div>
             <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
-              <h2 className="text-sm font-semibold mb-3">Server deliveries</h2>
-              <KVGrid rows={Object.entries(delivery?.deliveries ?? {})
-                .map(([k, v]) => [k.replace('wiki.', '').replace('skill.', ''),
-                                  String(v)] as [string, React.ReactNode])} />
+              <h2 className="text-base font-semibold mb-3">Server deliveries</h2>
+              <DistBars data={Object.fromEntries(
+                Object.entries(delivery?.deliveries ?? {}).map(
+                  ([k, v]) => [k.replace('wiki.', '').replace('skill.', ''), v]))} />
             </div>
             <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
-              <h2 className="text-sm font-semibold mb-3">Actual use</h2>
+              <h2 className="text-base font-semibold mb-3">Actual use</h2>
               <KVGrid rows={[
                 ['Pages used', String(delivery?.pages_used_total ?? '…')],
                 ['Zero-result searches', String(delivery?.zero_result_searches ?? '…')],
@@ -450,7 +467,7 @@ export default function StatsPage() {
           </div>
 
           <section>
-            <h2 className="text-sm font-semibold mb-2">Interactions</h2>
+            <h2 className="text-base font-semibold mb-2">Interactions</h2>
             <ActivityTable
               testid="interactions-table"
               columns={interactionColumns}
@@ -469,12 +486,18 @@ export default function StatsPage() {
         <div className="space-y-6">
           <div className="grid sm:grid-cols-2 gap-4">
             <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
-              <h2 className="text-sm font-semibold mb-3">Interaction outcomes</h2>
-              <KVGrid rows={Object.entries(quality?.interaction_statuses ?? {})
-                .map(([k, v]) => [k, String(v)] as [string, React.ReactNode])} />
+              <h2 className="text-base font-semibold mb-3">Interaction outcomes</h2>
+              <DistBars data={quality?.interaction_statuses ?? {}}
+                colorFor={(k) => ({
+                  completed: 'bg-emerald-500',
+                  conflict_found: 'bg-amber-500',
+                  failed: 'bg-red-500',
+                  incomplete: 'bg-gray-400',
+                  active: 'bg-blue-500',
+                } as Record<string, string>)[k] ?? 'bg-violet-500'} />
             </div>
             <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
-              <h2 className="text-sm font-semibold mb-3">Demand signals</h2>
+              <h2 className="text-base font-semibold mb-3">Demand signals</h2>
               <KVGrid rows={[
                 ['Questions captured', String(headline?.questions_captured ?? '…')],
                 ['Context-assisted', String(headline?.context_assisted_interactions ?? '…')],
@@ -485,7 +508,7 @@ export default function StatsPage() {
           </div>
 
           <section>
-            <h2 className="text-sm font-semibold mb-2">Recent questions</h2>
+            <h2 className="text-base font-semibold mb-2">Recent questions</h2>
             <ActivityTable
               testid="questions-table"
               columns={[
