@@ -430,6 +430,20 @@ def test_conflict_telemetry_only_on_persisted_report(skill, stub_server):
     assert rep[0]["detail"]["was_new"] is True
 
 
+def test_kill_switch_env_beats_config(skill, stub_server):
+    """Real-env e2e C3 regression: config.env ships ANALYTICS_ENABLED=1 —
+    the ENVIRONMENT override =0 must still win (env > config > default)."""
+    _config(skill, stub_server.server_address[1])
+    with open(skill["dir"] / "config.env", "a") as f:
+        f.write("PRELUDE_ANALYTICS_ENABLED=1\n"
+                "export PRELUDE_ANALYTICS_ENABLED\n")
+    r = _run(skill, "start", "--question", "q",
+             env_extra={"PRELUDE_ANALYTICS_ENABLED": "0"})
+    assert r.returncode == 0
+    assert len(r.stdout.strip()) == 36
+    assert len(stub_server.records) == 0
+
+
 def test_kill_switch_disables_telemetry(skill, stub_server):
     _config(skill, stub_server.server_address[1])
     r = _run(skill, "start", "--question", "q",
@@ -439,3 +453,21 @@ def test_kill_switch_disables_telemetry(skill, stub_server):
     assert len(stub_server.records) == 0                   # nothing sent
     outbox = skill["dir"] / ".prelude-state" / "outbox"
     assert not list(outbox.glob("*.json")) if outbox.exists() else True
+
+
+def test_page_id_path_form_normalized(skill, stub_server):
+    """Real-agent e2e regression: agents pass the READ path
+    ('webservice/page-9', 'pages/webservice/page-9.md') — both use and
+    conflict must normalize to the server's '<module>__<page>' id form."""
+    _config(skill, stub_server.server_address[1])
+    iid = _run(skill, "start", "--question", "q").stdout.strip()
+    _run(skill, "use", "--interaction-id", iid,
+         "--page", "pages/webservice/page-9.md", "--page", "auth")
+    events = [e for _, b in stub_server.records
+              for e in ([b] if "event_type" in b else b.get("events", []))]
+    used = next(e for e in events if e.get("event_type") == "context.used")
+    assert used["detail"]["page_ids"] == ["webservice__page-9", "auth"]
+    _run(skill, "conflict", "--interaction-id", iid,
+         "--page", "webservice/page-9", "--claim", "c")
+    conflict = [b for p, b in stub_server.records if p == "/api/wiki/conflicts"][0]
+    assert conflict["page_id"] == "webservice__page-9"

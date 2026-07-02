@@ -76,7 +76,9 @@ Dependencies** table, a **Reverse References** section, and
 Dependencies + Reverse References sections are the highest-value parts.
 
 **Report the pages you ACTUALLY read** (batched, once per question — not per
-file):
+file). A page id is `<module>__<page>` (double underscore) — e.g. the file
+`pages/webservice/page-9.md` has id `webservice__page-9` (the script also
+accepts the path form and normalizes it):
 
 ```bash
 bash /abs/path/prelude.sh use --interaction-id "$iid" \

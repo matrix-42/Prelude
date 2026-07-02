@@ -38,6 +38,12 @@ SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 STATE_DIR="$SKILL_DIR/.prelude-state"
 OUTBOX_DIR="$STATE_DIR/outbox"
 
+# Capture the caller's env BEFORE sourcing config.env: the environment must
+# beat the config for the telemetry kill switch (config.env ships =1, so a
+# `PRELUDE_ANALYTICS_ENABLED=0 prelude.sh ...` override would otherwise be
+# silently clobbered by the sourced assignment — found in real-env e2e C3).
+_ENV_ANALYTICS_ENABLED="${PRELUDE_ANALYTICS_ENABLED:-}"
+
 CONFIG_FILE="$SKILL_DIR/config.env"
 if [ -f "$CONFIG_FILE" ]; then
     # shellcheck disable=SC1090
@@ -46,7 +52,7 @@ fi
 
 PRELUDE_SOURCE="${PRELUDE_SOURCE:-http://localhost:8001}"
 PRELUDE_SKILL_VERSION="${PRELUDE_SKILL_VERSION:-2.0.0}"
-PRELUDE_ANALYTICS_ENABLED="${PRELUDE_ANALYTICS_ENABLED:-1}"
+PRELUDE_ANALYTICS_ENABLED="${_ENV_ANALYTICS_ENABLED:-${PRELUDE_ANALYTICS_ENABLED:-1}}"
 PRELUDE_ANALYTICS_CONNECT_TIMEOUT_SECONDS="${PRELUDE_ANALYTICS_CONNECT_TIMEOUT_SECONDS:-1}"
 PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS="${PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS:-2}"
 PRELUDE_SESSION_IDLE_MINUTES="${PRELUDE_SESSION_IDLE_MINUTES:-120}"
@@ -396,6 +402,22 @@ usage() {
     exit 2
 }
 
+
+# normalize_page_id: agents naturally pass the path they READ
+# ("pages/<module>/<page>.md" or "<module>/<page>") — the server's page-id
+# form is "<module>__<page>" ("<page>" alone for repo-level pages). Found in
+# real-agent e2e: a conflict report with a slash-form id was rejected (400)
+# and silently lost. Normalize both `use --page` and `conflict --page`.
+normalize_page_id() {
+    local pid="$1"
+    pid="${pid#pages/}"
+    pid="${pid%.md}"
+    case "$pid" in
+        */*) printf '%s__%s' "${pid%%/*}" "${pid#*/}" ;;
+        *)   printf '%s' "$pid" ;;
+    esac
+}
+
 cap_text() { # $1=text $2=max → capped text on stdout
     python3 -c 'import sys; print(sys.argv[1][:int(sys.argv[2])])' "$1" "$2" \
         2>/dev/null || printf '%s' "$1"
@@ -450,7 +472,7 @@ cmd_use() {
         case "$1" in
             --interaction-id) iid="${2:-}"; shift 2 || usage ;;
             --page)      pages="$pages${pages:+
-}${2:-}"; shift 2 || usage ;;
+}$(normalize_page_id "${2:-}")"; shift 2 || usage ;;
             --source)    sources="$sources${sources:+
 }${2:-}"; shift 2 || usage ;;
             --agreement) agreement="${2:-}"; shift 2 || usage ;;
@@ -1072,6 +1094,7 @@ cmd_conflict() {
         warn "conflict: --page and --claim are required; skipping"
         return 0
     fi
+    page="$(normalize_page_id "$page")"
     if ! have_curl || ! have_python; then
         warn "conflict: curl/python3 unavailable; skipping"
         return 0
