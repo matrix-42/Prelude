@@ -1050,6 +1050,11 @@ async def _handle_stale_update_impl(job: PreludeJob, store) -> None:
             logger.warning(
                 f"[{job.job_id}] page {page_id} no longer exists on disk; skipping"
             )
+            _n_failed += 1
+            await analytics.record(event_type=analytics.E.STALE_PAGE_FAILED,
+                                   source="worker", job_id=job.job_id,
+                                   repo_key=job.repo_key, page_id=page_id,
+                                   detail={"error": "page_missing"})
             pages_completed.append(page_id)
             continue
 
@@ -1158,6 +1163,11 @@ async def _handle_stale_update_impl(job: PreludeJob, store) -> None:
         existing_md = wiki_storage.read_page(owner, repo, repo_type, language, page_id, expected_branch, subfolder)
         if not existing_md:
             logger.warning(f"[{job.job_id}] cross-module page {page_id} missing; skipping")
+            _n_failed += 1
+            await analytics.record(event_type=analytics.E.STALE_PAGE_FAILED,
+                                   source="worker", job_id=job.job_id,
+                                   repo_key=job.repo_key, page_id=page_id,
+                                   detail={"error": "page_missing"})
             cross_completed.append(page_id)
             continue
 

@@ -62,6 +62,7 @@ def real_server(monkeypatch, app):
     yield f"http://127.0.0.1:{port}"
     server.should_exit = True
     t.join(timeout=5)
+    assert not t.is_alive(), "uvicorn thread failed to stop"
 
 
 def _git(repo, *args):

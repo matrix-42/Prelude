@@ -135,6 +135,37 @@ async def lifespan(_app: "FastAPI"):
     exec_task = asyncio.create_task(executor.run(), name="job-executor")
     sched_task = asyncio.create_task(scheduler.run(), name="job-scheduler")
 
+    # Analytics maintenance (docs/STATISTICS_SPEC.md §1): hourly sweep of
+    # timed-out active interactions → incomplete; retention prune at startup
+    # then at most once per 24h. Best-effort — a maintenance failure must
+    # never affect the server.
+    async def _analytics_maintenance_loop():
+        from api.analytics_store import AnalyticsStore as _AS
+        astore = _AS()
+        hours = 24  # force a prune on the first tick (startup)
+        while True:
+            try:
+                marked = await astore.mark_incomplete_interactions()
+                if marked:
+                    logger.info(f"analytics maintenance: {marked} interaction(s)"
+                                " marked incomplete")
+            except Exception as e:
+                logger.warning(f"analytics incomplete-sweep failed: {e}")
+            if hours >= 24:
+                try:
+                    pruned = await astore.prune_expired()
+                    if pruned:
+                        logger.info(f"analytics maintenance: pruned {pruned}"
+                                    " expired event(s)")
+                except Exception as e:
+                    logger.warning(f"analytics prune failed: {e}")
+                hours = 0
+            await asyncio.sleep(3600)
+            hours += 1
+
+    analytics_task = asyncio.create_task(_analytics_maintenance_loop(),
+                                         name="analytics-maintenance")
+
     _app.state.store = store
     _app.state.executor = executor
     _app.state.scheduler = scheduler
@@ -144,6 +175,11 @@ async def lifespan(_app: "FastAPI"):
     try:
         yield
     finally:
+        analytics_task.cancel()
+        try:
+            await asyncio.wait_for(analytics_task, timeout=2)
+        except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+            pass
         await audit.record(store, action=audit.A.SYSTEM_SHUTDOWN,
                            actor_kind="system")
         try:

@@ -17,6 +17,7 @@ an endpoint response or a job outcome.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from typing import Optional
@@ -160,6 +161,13 @@ async def record(*, event_type: str,
             env["count_value"] = count_value
         if bytes_value is not None:
             env["bytes_value"] = bytes_value
-        await _store().append_server_event(env)
+        # Bounded: a contended analytics.db (busy_timeout 5s) must never
+        # stall a delivery hot path — cap the await at 1s. The to_thread
+        # write itself still completes in the background (best-effort
+        # durability), only the caller stops waiting (codex cp3 #2).
+        await asyncio.wait_for(_store().append_server_event(env), timeout=1.0)
+    except asyncio.TimeoutError:
+        logger.warning(f"analytics.record({event_type}) slow write — "
+                       "detached (ignored)")
     except Exception as exc:
         logger.warning(f"analytics.record({event_type}) failed (ignored): {exc}")
