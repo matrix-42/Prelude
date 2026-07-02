@@ -47,6 +47,11 @@ logger = logging.getLogger(__name__)
 
 PROGRESS_POLL_INTERVAL_S = 1.0
 
+# Completion-audit backfill chain cap: attempt 0 (the original run) may queue
+# attempt 1, which may queue attempt 2; a page still missing after that is
+# deterministic breakage — log loudly and stop instead of looping.
+MAX_BACKFILL_ATTEMPTS = 2
+
 
 def _wiki_job_to_progress(wiki_job: Any) -> JobProgress:
     """Translate a `wiki_generator.WikiJob` snapshot into JobProgress."""
@@ -340,11 +345,59 @@ async def handle_generate_wiki(job: PreludeJob, store) -> None:
         wj_done = wg._jobs.get(job.job_id)
         pages_done = len(getattr(wj_done, "pages_done", []) or []) \
             if wj_done is not None else 0
+
+        # Completion audit (docs/NO_LOST_PAGES_PLAN.md): planned pages that
+        # never landed on disk (page-contained failures) get one automatic
+        # backfill generation instead of waiting for a manual re-POST. The
+        # successor is returned to the EXECUTOR, which enqueues it after
+        # transitioning this job to COMPLETED — creating it here would hit
+        # the idempotency check and attach to this still-RUNNING job.
+        successor = None
+        missing = []
+        backfill_attempt = 0
+        try:
+            from api import wiki_storage
+            missing = wiki_storage.audit_missing_pages(job.repo_key)
+            backfill_attempt = int(params.get("backfill_attempt") or 0)
+        except Exception:
+            logger.exception(f"[{job.job_id}] completion audit failed")
+        if missing and backfill_attempt >= MAX_BACKFILL_ATTEMPTS:
+            logger.error(
+                f"[{job.job_id}] {len(missing)} page(s) still missing after "
+                f"{backfill_attempt} backfill attempt(s); giving up: "
+                f"{missing[:20]}")
+        elif missing:
+            # T1: params_dict() re-reads the persisted row (never holds the
+            # raw token — the in-memory injection above is local); strip
+            # defensively anyway. The secret store re-injects at run time.
+            clean = {k: v for k, v in job.params_dict().items()
+                     if k != "token"}
+            clean["backfill_attempt"] = backfill_attempt + 1
+            successor = {
+                "job_type": JobType.GENERATE_WIKI,
+                "repo_key": job.repo_key,
+                "provider": job.provider,
+                "priority": job.priority,
+                "params": clean,
+            }
+            logger.warning(
+                f"[{job.job_id}] completion audit: {len(missing)} page(s) "
+                f"missing ({missing[:20]}); queueing backfill attempt "
+                f"{backfill_attempt + 1}")
+
         await analytics.record(
             event_type=analytics.E.GENERATION_COMPLETED, source="worker",
             job_id=job.job_id, repo_key=job.repo_key, outcome="ok",
             count_value=pages_done,
-            duration_ms=int((_time.monotonic() - _t0) * 1000))
+            duration_ms=int((_time.monotonic() - _t0) * 1000),
+            # "requested", not "queued": the EXECUTOR enqueues after the
+            # COMPLETED transition and may skip on IdempotencyConflict — the
+            # actual outcome is its successor_enqueued/skipped log event and
+            # the successor job row itself.
+            detail={"missing_pages": len(missing),
+                    "backfill_requested": successor is not None})
+        if successor is not None:
+            return {"successor": successor}
     finally:
         mirror.cancel()
         try:

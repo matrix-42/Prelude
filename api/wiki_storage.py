@@ -518,6 +518,7 @@ def save_manifest(
     file_filters: Optional[Dict[str, Any]] = None,
     branch: Optional[str] = None,
     subfolder: str = "",
+    tier: Optional[str] = None,
 ) -> None:
     """Write the manifest.json with structure metadata only (no page content).
 
@@ -545,6 +546,9 @@ def save_manifest(
         "git": git,
         "guidance_used": guidance_used,
         "file_filters": file_filters,
+        # Generation tier — lets the completion audit apply the same per-tier
+        # stub threshold the resume loader uses (None on legacy manifests).
+        "tier": tier,
     }
     with open(manifest_path, 'w', encoding='utf-8') as f:
         json.dump(manifest, f, indent=2)
@@ -1296,3 +1300,78 @@ def list_all_wikis() -> List[Dict[str, Any]]:
         })
     return wikis
 
+
+
+# ---------------------------------------------------------------------------
+# Completion audit — planned pages vs disk (docs/NO_LOST_PAGES_PLAN.md)
+# ---------------------------------------------------------------------------
+
+# Per-tier stub thresholds — MUST mirror wiki_generator._MIN_PAGE_CHARS_BY_TIER
+# (the resume loader's floors). Manifests written since the no-lost-pages work
+# persist their tier; legacy manifests without one fall back to the smallest
+# tier's floor (conservative: never false-positives a healthy page).
+AUDIT_MIN_CHARS_BY_TIER = {"large": 3000, "medium": 800, "small": 400}
+AUDIT_MIN_PAGE_CHARS = 400
+
+
+def audit_missing_pages(repo_key: str,
+                        min_chars: int = AUDIT_MIN_PAGE_CHARS) -> list:
+    """List planned pages whose .md is missing or a stub on disk.
+
+    Planned = wiki_structure.pages[].id of every real manifest.json under
+    the wiki (root + modules/*) — the same disk-is-truth contract the resume
+    loader uses. Returns sorted ["<module|.>:<page_id>", ...]; empty list
+    means the wiki is complete. Best-effort: unreadable manifests are
+    skipped (never raises).
+    """
+    missing: list = []
+    seen_paths: set = set()
+    try:
+        root = get_storage_dir_by_key(repo_key)
+        if not os.path.isdir(root):
+            return []
+        manifest_dirs = [(".", root)]
+        modules_root = os.path.join(root, "modules")
+        if os.path.isdir(modules_root):
+            for mod in sorted(os.listdir(modules_root)):
+                mdir = os.path.join(modules_root, mod)
+                if os.path.isdir(mdir):
+                    manifest_dirs.append((mod, mdir))
+        for scope, base in manifest_dirs:
+            mpath = os.path.join(base, "manifest.json")
+            if not os.path.isfile(mpath):
+                continue
+            try:
+                with open(mpath, encoding="utf-8") as f:
+                    manifest = json.load(f)
+            except Exception:
+                continue
+            floor = AUDIT_MIN_CHARS_BY_TIER.get(manifest.get("tier"),
+                                                min_chars)
+            for page in (manifest.get("wiki_structure") or {}).get("pages", []):
+                pid = page.get("id")
+                if not pid:
+                    continue
+                # Bare ids resolve relative to their manifest's own dir;
+                # legacy namespaced ids (__repo__x / mod__x) resolve from
+                # root regardless of which manifest carries them.
+                if "__" in pid:
+                    ppath = _resolve_multi_page_path(root, pid)
+                else:
+                    ppath = os.path.join(base, "pages", f"{pid}.md")
+                if ppath in seen_paths:
+                    continue
+                seen_paths.add(ppath)
+                # Character length, not byte size — the resume loader
+                # compares len(content), and UTF-8 pages differ.
+                try:
+                    with open(ppath, encoding="utf-8", errors="replace") as pf:
+                        ok = len(pf.read()) >= floor
+                except OSError:
+                    ok = False
+                if not ok:
+                    missing.append(f"{scope}:{pid}")
+    except Exception as e:
+        logger.warning(f"audit_missing_pages({repo_key}) failed: {e}")
+        return []
+    return sorted(missing)

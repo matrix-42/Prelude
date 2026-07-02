@@ -18,6 +18,7 @@ from api.wiki_guidance import append_guidance
 from api.wiki_analysis import collect_package_files
 from api import wiki_prompts
 from api import wiki_storage
+from api.job_model import RateLimitError, RetryableError
 
 logger = logging.getLogger(__name__)
 
@@ -578,6 +579,15 @@ async def deep_generate_page(
             _save_manifest(job)
             logger.info(f"[{job_id}] Deep page completed: {page_info['title']} ({job.pages_completed}/{job.pages_total})")
 
+        except (RateLimitError, RetryableError):
+            # Quota wall / transient infra is a JOB pause, never a page
+            # failure. Reset the page so resume regenerates it, and raise so
+            # the executor transitions the job to RATE_LIMITED. Containing
+            # this per page burned pages 7-13 of nacos-cli in one 15-second
+            # fast-fail storm (job 7a804cb0, 2026-07-02).
+            job.pages[page_id].status = "pending"
+            job.pages[page_id].error = None
+            raise
         except Exception as e:
             logger.error(f"[{job_id}] Deep page generation failed for {page_id}: {e}", exc_info=True)
             job.pages[page_id].status = "failed"

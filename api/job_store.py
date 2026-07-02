@@ -397,7 +397,12 @@ class JobStore:
                 if existing is not None:
                     if existing["params_hash"] == phash:
                         conn.execute("COMMIT")
-                        return _row_to_job(existing)
+                        j = _row_to_job(existing)
+                        # Transient flag (not persisted): tells callers this
+                        # call ATTACHED to an already-active job rather than
+                        # creating a new row.
+                        j.attached_existing = True
+                        return j
                     conn.execute("ROLLBACK")
                     raise IdempotencyConflict(
                         existing_job_id=existing["job_id"],

@@ -190,6 +190,7 @@ def _save_manifest(job: WikiJob, request: Optional[WikiGenerateRequest] = None):
             file_filters=file_filters,
             branch=getattr(job, "branch", None),
             subfolder=getattr(job, "subfolder", ""),
+            tier=getattr(job, "tier", None),
         )
     except Exception as e:
         logger.error(f"Failed to save manifest: {e}")
@@ -222,6 +223,32 @@ _MIN_PAGE_CHARS_BY_TIER: dict[str, int] = {
     "small": 400,
 }
 MIN_PAGE_CHARS = 3000  # kept for the resume-check path (large-tier default)
+
+
+async def _gather_pages(tasks):
+    """gather() for per-page generation tasks that must not lose pages.
+
+    Plain `asyncio.gather(*tasks)` raises on the FIRST failing task and
+    leaves the siblings running unawaited — they would keep calling the LLM
+    while the job transitions to RATE_LIMITED, and a later resume would run
+    in parallel with the zombies. With return_exceptions=True every task
+    finishes (under a limit storm the rest fail fast with RateLimitError and
+    reset their pages to pending); then the first recoverable error is
+    re-raised so the job pauses instead of completing with holes.
+
+    Outer cancellation still propagates: cancelling the awaiting task
+    cancels the children and raises CancelledError out of gather().
+    """
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    for r in results:
+        if isinstance(r, (RateLimitError, RetryableError)):
+            raise r
+    for r in results:
+        # Nothing else should escape per-page containment; be loud if it does
+        # (includes a child's CancelledError, which is BaseException).
+        if isinstance(r, BaseException):
+            raise r
+    return results
 
 
 _LLM_PREAMBLE_PATTERNS = (
@@ -885,7 +912,7 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                                    callgraph=callgraph, page_catalog=page_catalog)
                 for p in wiki_structure["pages"]
             ]
-            await asyncio.gather(*tasks)
+            await _gather_pages(tasks)
 
             # Phase 5: Cross-reference pages
             if job.status != JobStatus.CANCELLED:
@@ -941,13 +968,19 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                         _save_manifest(job, request)
                         logger.info(f"[{job_id}] Page completed: {page_info['title']} ({job.pages_completed}/{job.pages_total})")
 
+                    except (RateLimitError, RetryableError):
+                        # Job pause, never a page failure — mirror the deep
+                        # tier: reset for resume, raise to the executor.
+                        job.pages[page_id].status = "pending"
+                        job.pages[page_id].error = None
+                        raise
                     except Exception as e:
                         logger.error(f"[{job_id}] Page generation failed for {page_id}: {e}")
                         job.pages[page_id].status = "failed"
                         job.pages[page_id].error = str(e)
 
             tasks = [generate_one_page(p) for p in wiki_structure["pages"]]
-            await asyncio.gather(*tasks)
+            await _gather_pages(tasks)
 
         # ---- Done ----
         job.status = JobStatus.COMPLETED

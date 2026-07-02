@@ -25,9 +25,10 @@ from api.job_model import (
     Priority,
     RateLimitError,
     RetryableError,
+    TriggerType,
     now_aware,
 )
-from api.job_store import JobStore
+from api.job_store import IdempotencyConflict, JobStore
 from api.jobs import JOB_HANDLERS, LLM_JOB_TYPES
 
 
@@ -150,10 +151,46 @@ class JobExecutor:
                 raise RuntimeError(
                     f"no handler registered for job_type={job.job_type.value}"
                 )
-            await handler(job, self._store)
+            result = await handler(job, self._store)
             await self._store.transition(
                 job.job_id, JobStatus.COMPLETED, completed_at=now_aware(),
             )
+            # Handler-requested successor (e.g. the generate-wiki completion
+            # audit's backfill). Enqueued only AFTER the COMPLETED transition
+            # — created any earlier it would idempotency-attach to the job
+            # that is still RUNNING — and BEFORE any other post-completion
+            # side effect so those can't starve it. On IdempotencyConflict
+            # the successor is skipped: if the conflicting active job
+            # completes it runs its own audit (holes covered); if it fails,
+            # that FAILED job is itself the louder alarm and the next
+            # successful generate re-audits.
+            if isinstance(result, dict) and result.get("successor"):
+                spec = result["successor"]
+                try:
+                    s = await self._store.create_job(
+                        job_type=spec["job_type"],
+                        repo_key=spec["repo_key"],
+                        trigger=TriggerType.RETRY,
+                        priority=spec["priority"],
+                        provider=spec["provider"],
+                        params=spec["params"],
+                    )
+                    logger.info(json.dumps({
+                        "event": ("successor_attached_active_job"
+                                  if getattr(s, "attached_existing", False)
+                                  else "successor_enqueued"),
+                        "parent_job_id": job.job_id,
+                        "successor_job_id": s.job_id,
+                    }))
+                except IdempotencyConflict as e:
+                    logger.info(json.dumps({
+                        "event": "successor_skipped_active_job",
+                        "parent_job_id": job.job_id,
+                        "existing_job_id": e.existing_job_id,
+                    }))
+                except Exception:
+                    logger.exception(
+                        f"[{job.job_id}] successor enqueue failed")
             # On a successful run, the provider is healthy.
             await self._store.set_provider_available(job.provider)
         except RateLimitError as e:
