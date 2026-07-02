@@ -1220,7 +1220,11 @@ class AnalyticsStore:
                 f" FROM analytics_events WHERE domain='prelude' AND {R}"
                 f" AND (event_type LIKE 'generation.%'"
                 f"      OR event_type LIKE 'stale_update.%'"
-                f"      OR event_type LIKE 'conflict_reconcile.%')"
+                f"      OR event_type LIKE 'commits.%'"
+                f"      OR event_type LIKE 'source_changes.%'"
+                f"      OR event_type LIKE 'conflict_reconcile.%'"
+                f"      OR event_type IN ('conflict.resolved',"
+                f"          'conflict.deferred'))"
                 f" GROUP BY event_type, o",
                 (frm, to)).fetchall()
         out: dict = {}
