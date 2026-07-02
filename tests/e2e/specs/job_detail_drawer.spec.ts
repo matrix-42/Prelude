@@ -22,7 +22,7 @@ async function seedJob(backendURL: string, repo = 'd-test'): Promise<string> {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
             owner: 'alice', repo, repo_type: 'local', language: 'en',
-            local_path: '/tmp/x', provider: 'claude-code-subscription',
+            local_path: '/tmp/x', branch: 'main', provider: 'claude-code-subscription',
         }),
     });
     expect(res.ok).toBeTruthy();

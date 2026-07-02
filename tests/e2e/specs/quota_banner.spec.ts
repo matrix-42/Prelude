@@ -59,7 +59,7 @@ async function setQuotaUnavailable(backendURL: string, provider: string) {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
             owner: 'qb', repo: `qb-${Date.now()}`, repo_type: 'local',
-            language: 'en', local_path: '/tmp/x', provider,
+            language: 'en', local_path: '/tmp/x', branch: 'main', provider,
         }),
     });
     expect(res.ok).toBeTruthy();
@@ -119,7 +119,7 @@ test.describe('QuotaBanner — with rate-limit stub', () => {
             method: 'POST', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
                 owner: 'rl', repo: 'r1', repo_type: 'local', language: 'en',
-                local_path: '/tmp/x', provider: 'claude-code-subscription',
+                local_path: '/tmp/x', branch: 'main', provider: 'claude-code-subscription',
             }),
         });
         expect(seedRes.ok).toBeTruthy();

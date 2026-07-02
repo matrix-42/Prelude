@@ -26,7 +26,7 @@ test.afterAll(async () => {
 
 const PARAMS = {
     owner: 'idem-test', repo: 'idem-r1', repo_type: 'local', language: 'en',
-    local_path: '/tmp/x', provider: 'claude-code-subscription',
+    local_path: '/tmp/x', branch: 'main', provider: 'claude-code-subscription',
 };
 
 test.describe('Idempotency — backend contract (E-A26..E-A27)', () => {
