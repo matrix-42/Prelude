@@ -23,6 +23,7 @@ export function TopNav() {
     { href: '/', label: 'Home' },
     { href: '/activity', label: 'Activity' },
     { href: '/schedules', label: 'Schedules' },
+    { href: '/stats', label: 'Stats' },
   ];
 
   return (
