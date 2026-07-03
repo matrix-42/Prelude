@@ -651,6 +651,27 @@ async def audit_backfill_sweep(store) -> int:
     from api.job_model import JobStatus, Priority, TriggerType
     from api.job_store import IdempotencyConflict
 
+    # Hygiene repair walks wikis ON DISK — a wiki with no job history
+    # (generated before the job store, or restored from backup) still gets
+    # repaired (live gap: the fortincm wiki had no GENERATE_WIKI rows and
+    # the sweep skipped it entirely). Backfill enqueueing below still keys
+    # off job rows, because a successor needs the original job's params.
+    def _disk_keys() -> list:
+        import os
+        root = os.path.join(wiki_storage.get_prelude_root(), "wikicache")
+        try:
+            return [d for d in os.listdir(root)
+                    if os.path.isdir(os.path.join(root, d))
+                    and d.count("__") >= 3]
+        except OSError:
+            return []
+
+    for key in await asyncio.to_thread(_disk_keys):
+        try:
+            await asyncio.to_thread(repair_page_hygiene, key)
+        except Exception:
+            logger.exception(f"hygiene sweep failed for {key}")
+
     jobs = await store.list_jobs(job_type=JobType.GENERATE_WIKI, limit=500)
     latest: dict = {}
     for j in jobs:                       # newest-first per store ordering
@@ -660,8 +681,6 @@ async def audit_backfill_sweep(store) -> int:
         if j.status != JobStatus.COMPLETED:
             continue                     # active/failed have their own paths
         try:
-            # File IO off the event loop (startup path scans every page).
-            await asyncio.to_thread(repair_page_hygiene, key)
             missing = await asyncio.to_thread(
                 wiki_storage.audit_missing_pages, key)
         except Exception:

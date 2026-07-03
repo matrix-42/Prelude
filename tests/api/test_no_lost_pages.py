@@ -511,6 +511,19 @@ async def test_phase5_skip_path_restores_orphaned_page_to_structure(
 # not orphan the holes; the next startup re-audits and enqueues.
 # ---------------------------------------------------------------------------
 
+async def test_startup_sweep_repairs_wikis_without_job_history(
+        hygiene_wiki, gen_store):
+    """Live gap (T1a, 2026-07-03): a wiki generated before the job store
+    (no GENERATE_WIKI rows) was invisible to the sweep — hygiene repair now
+    walks wikis on DISK, independent of job history."""
+    from api.jobs.generate_wiki import audit_backfill_sweep
+    key, root = hygiene_wiki
+    dirty = root / "modules" / "m1" / "pages" / "page-1.md"
+    assert "Here is the generated" in dirty.read_text()
+    await audit_backfill_sweep(gen_store)            # NO job rows exist
+    assert "Here is the generated" not in dirty.read_text()
+
+
 async def test_startup_sweep_enqueues_backfill_for_orphaned_hole(
         wiki_with_hole, gen_store):
     from api.jobs.generate_wiki import audit_backfill_sweep
