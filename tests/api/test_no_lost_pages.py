@@ -559,3 +559,25 @@ async def test_startup_sweep_skips_clean_capped_and_active(
     (root / "modules" / "m2" / "pages" / "page-2.md").write_text(_page_md(600))
     (root / "modules" / "m2" / "pages" / "page-3.md").write_text(_page_md(600))
     assert await audit_backfill_sweep(gen_store) == 0
+
+
+def test_strip_llm_preamble_live_findings_2026_07_03():
+    """Wrapper fence + preamble phrasings observed on the completed FortiNAC
+    wiki: whole-page ```markdown wrapper (repo landing arch-overview) and
+    'Here is the generated…' / 'I have enough…' / 'I have sufficient…'
+    narration (gui/nacos synthesis pages). A page that legitimately STARTS
+    with a language-tagged code block must pass through untouched."""
+    from api.wiki_generator import _strip_llm_preamble
+
+    wrapped = "```markdown\n# T — Arch\n\nbody\n```\n"
+    assert _strip_llm_preamble(wrapped).startswith("# T")
+    assert "```" not in _strip_llm_preamble(wrapped)
+
+    for pre in ("Here is the generated Architecture Overview page content:",
+                "I have enough verified data. Let me now generate the page.",
+                "I have sufficient verified evidence. Now I'll write it:"):
+        page = f"{pre}\n\n# Page\n\nbody"
+        assert _strip_llm_preamble(page).lstrip().startswith("# Page"), pre
+
+    legit = "```java\ncode\n```\n\n# Real Page\nbody\n```\n"
+    assert _strip_llm_preamble(legit) == legit

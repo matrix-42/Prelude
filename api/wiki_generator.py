@@ -253,14 +253,34 @@ async def _gather_pages(tasks):
 
 _LLM_PREAMBLE_PATTERNS = (
     "now i have", "now that i have", "i have all",
+    # Live findings 2026-07-03 (gui/nacos synthesis pages):
+    "i have enough", "i have sufficient", "now i'll",
     "let me generate", "let me compose", "let me draft", "let me write",
-    "i'll generate", "i will generate",
-    "here is the complete", "here's the complete",
-    "here is the revised", "here's the revised",
-    "here is the enhanced", "here's the enhanced",
+    "let me now",
+    "i'll generate", "i will generate", "i'll write", "i will write",
+    # "here is/here's the <anything>" — complete/revised/enhanced/generated…
+    "here is the", "here's the",
     "based on my", "based on the",
     "looking at the",
 )
+
+
+def _strip_wrapper_fence(content: str) -> str:
+    """Drop a whole-page ```/```markdown wrapper fence (live finding: the
+    repo landing arch-overview shipped with a leading ```markdown line).
+    Discriminator: wrapper openers are BARE ``` or ```markdown — a page
+    legitimately starting with a code block opens ```java/```mermaid/….
+    Requires the matching trailing fence and a real heading inside."""
+    lines = content.strip().split("\n")
+    if len(lines) >= 3 and lines[0].strip() in ("```", "```markdown", "```md"):
+        end = len(lines) - 1
+        while end > 0 and not lines[end].strip():
+            end -= 1
+        if lines[end].strip() == "```":
+            inner = "\n".join(lines[1:end]).strip()
+            if re.search(r"^#\s+\S", inner, re.MULTILINE):
+                return inner + "\n"
+    return content
 
 
 def _strip_llm_preamble(content: str) -> str:
@@ -273,6 +293,7 @@ def _strip_llm_preamble(content: str) -> str:
 
     Safe-by-default: if no anchor is found, returns content unchanged.
     """
+    content = _strip_wrapper_fence(content)
     stripped = content.lstrip()
     # Find earliest of: first `# ` H1, first `<details>` block
     anchor_markers: list[int] = []
