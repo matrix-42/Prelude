@@ -453,6 +453,44 @@ def _scan_fences(lines):
 _DIAGRAM_INFOS = ("mermaid", "plantuml", "dot", "graphviz")
 
 
+# Mermaid diagram-type keywords the LLM sometimes writes AS the fence info
+# string (```sequenceDiagram) instead of ```mermaid with the type inside.
+# The renderer (src/components/Markdown.tsx) only fires the Mermaid component
+# for info == "mermaid", so mistyped blocks display as raw text. Word-bounded
+# so ```graphql etc. never match.
+_MERMAID_TYPE_RE = __import__("re").compile(
+    r"^(sequenceDiagram|flowchart|graph|stateDiagram(?:-v2)?|erDiagram"
+    r"|classDiagram|gantt|pie|journey|mindmap|timeline)\b", __import__("re").I)
+
+
+def _retag_mermaid_fences(lines):
+    """Rewrite ```<mermaidType> fences to ```mermaid with the type moved to
+    the block's first line. Returns (lines, changed). Same CommonMark-ish
+    pairing rules as _scan_fences."""
+    import re as _re
+    out = list(lines)
+    changed = False
+    open_idx, open_len = None, 0
+    i = 0
+    while i < len(out):
+        m = _re.match(r"^( {0,3})(`{3,})(.*)$", out[i])
+        if m:
+            ticks = len(m.group(2))
+            if open_idx is None:
+                if "`" not in m.group(3):
+                    info = m.group(3).strip()
+                    if _MERMAID_TYPE_RE.match(info):
+                        out[i] = m.group(1) + m.group(2) + "mermaid"
+                        out.insert(i + 1, info)
+                        changed = True
+                        i += 1              # skip the inserted line
+                    open_idx, open_len = i, ticks
+            elif ticks >= open_len and not m.group(3).strip():
+                open_idx, open_len = None, 0
+        i += 1
+    return out, changed
+
+
 def repair_page_hygiene(repo_key: str) -> list:
     """Deterministic content-hygiene repair for every page of a wiki —
     runs at the audit stage (completion audit + startup sweep), zero LLM.
@@ -493,6 +531,9 @@ def repair_page_hygiene(repo_key: str) -> list:
                 content = _strip_llm_preamble(original)
 
                 lines = content.split("\n")
+                lines, retagged = _retag_mermaid_fences(lines)
+                if retagged:
+                    content = "\n".join(lines)
                 open_idx, info, open_len = _scan_fences(lines)
                 if open_idx is not None:
                     closer = "`" * max(3, open_len)

@@ -709,3 +709,30 @@ def test_hygiene_closer_matches_opener_length(hygiene_wiki):
         "# P7\n\n" + "content line\n" * 40 + "````mermaid\nerDiagram\n")
     repair_page_hygiene(key)
     assert (mdir / "page-7.md").read_text().rstrip().endswith("````")
+
+
+def test_hygiene_retags_mistyped_mermaid_fences(hygiene_wiki):
+    """Live finding (RADIUS & AAA page): the LLM wrote ```sequenceDiagram /
+    ```graph TD as the fence info — the renderer only fires Mermaid for
+    info == 'mermaid', so every diagram displayed as raw text. The repair
+    retags the fence and moves the type inside. ```graphql and properly
+    tagged ```mermaid blocks are untouched."""
+    from api.jobs.generate_wiki import repair_page_hygiene
+    key, root = hygiene_wiki
+    mdir = root / "modules" / "m1" / "pages"
+    body = "content line\n" * 40
+    (mdir / "page-8.md").write_text(
+        f"# P8\n\n```sequenceDiagram\nA->>B: hi\n```\n\n"
+        f"```graph TD\nA-->B\n```\n\n"
+        f"```graphql\nquery {{ x }}\n```\n\n"
+        f"```mermaid\nflowchart LR\nA-->B\n```\n\n{body}")
+
+    repaired = repair_page_hygiene(key)
+    assert "modules/m1/pages/page-8.md" in repaired
+    s = (mdir / "page-8.md").read_text()
+    assert "```sequenceDiagram" not in s and "```graph TD" not in s
+    assert s.count("```mermaid") == 3               # 2 retagged + 1 original
+    assert "```mermaid\nsequenceDiagram\nA->>B: hi\n```" in s
+    assert "```mermaid\ngraph TD\nA-->B\n```" in s
+    assert "```graphql\nquery { x }\n```" in s      # untouched
+    assert repair_page_hygiene(key) == []           # idempotent
