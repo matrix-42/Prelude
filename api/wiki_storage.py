@@ -1313,6 +1313,12 @@ def list_all_wikis() -> List[Dict[str, Any]]:
 AUDIT_MIN_CHARS_BY_TIER = {"large": 3000, "medium": 800, "small": 400}
 AUDIT_MIN_PAGE_CHARS = 400
 
+# Large-tier wikis owe these Phase 5 synthesis pages. They are appended to
+# the manifest only WHEN generated, so a module that never reached Phase 5
+# would otherwise be invisible to the audit (user-reported blind spot).
+AUDIT_REQUIRED_SYNTHESIS = ("architecture-overview", "api-reference",
+                            "business-flows", "data-aggregation-patterns")
+
 
 def audit_missing_pages(repo_key: str,
                         min_chars: int = AUDIT_MIN_PAGE_CHARS) -> list:
@@ -1348,7 +1354,13 @@ def audit_missing_pages(repo_key: str,
                 continue
             floor = AUDIT_MIN_CHARS_BY_TIER.get(manifest.get("tier"),
                                                 min_chars)
-            for page in (manifest.get("wiki_structure") or {}).get("pages", []):
+            planned = list(
+                (manifest.get("wiki_structure") or {}).get("pages", []))
+            if manifest.get("tier") == "large":
+                have = {p.get("id") for p in planned}
+                planned += [{"id": sid} for sid in AUDIT_REQUIRED_SYNTHESIS
+                            if sid not in have]
+            for page in planned:
                 pid = page.get("id")
                 if not pid:
                     continue

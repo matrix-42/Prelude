@@ -323,3 +323,27 @@ async def test_executor_successor_conflict_is_skipped_not_fatal(gen_store,
 
     assert (await gen_store.get_job(job.job_id)).status == JobStatus.COMPLETED
     monkeypatch.undo()
+
+
+def test_audit_requires_synthesis_for_large_tier(tmp_wiki_root):
+    """A large-tier module owes the four Phase 5 synthesis pages even when
+    they were never generated (they only enter the manifest once written) —
+    the audit must demand them; medium/small tiers must not (synthesis is
+    not planned there)."""
+    from api import wiki_storage
+    key = make_repo_key(RT, OWNER, REPO, LANG, BRANCH)
+    root = Path(wiki_storage.get_storage_dir_by_key(key))
+    for name, tier in (("mlarge", "large"), ("mmed", "medium")):
+        mdir = root / "modules" / name
+        (mdir / "pages").mkdir(parents=True, exist_ok=True)
+        (mdir / "manifest.json").write_text(json.dumps({
+            "tier": tier,
+            "wiki_structure": {"id": name, "title": name,
+                               "pages": [{"id": "page-1", "title": "p"}]}}))
+        (mdir / "pages" / "page-1.md").write_text("x" * 4000)
+    # One synthesis page present (big enough), three absent.
+    (root / "modules" / "mlarge" / "pages" / "api-reference.md").write_text(
+        "y" * 4000)
+    assert wiki_storage.audit_missing_pages(key) == [
+        "mlarge:architecture-overview", "mlarge:business-flows",
+        "mlarge:data-aggregation-patterns"]
