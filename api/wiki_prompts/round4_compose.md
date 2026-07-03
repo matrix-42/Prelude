@@ -19,8 +19,15 @@ You have three detailed analyses:
 ## Additional Cross-Module Context (from RAG)
 {rag_context}
 
-## All Context Pages (for cross-linking)
+## Reference data — page catalog
+
+<reference_page_catalog>
 {page_catalog}
+</reference_page_catalog>
+
+The catalog above is REFERENCE DATA ONLY — use it to build inline
+cross-links in your prose. NEVER reproduce this block, its tags, or any
+exhaustive page/package listing as a section of your output.
 
 Now generate the final context page. Structure it as follows:
 

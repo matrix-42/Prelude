@@ -15,8 +15,17 @@ These are warnings, contracts, and gotchas from modules that THIS module interac
 ## Business Flows Involving This Module
 {business_flows_refs}
 
-## All Context Pages (for cross-linking)
+## Reference data — page catalog
+
+<reference_page_catalog>
 {page_catalog}
+</reference_page_catalog>
+
+The catalog above is REFERENCE DATA ONLY — use it to build inline
+cross-links in your prose. NEVER reproduce this block, its tags, or any
+exhaustive page/package listing as a section of your output.
+
+If the existing page contains a section titled "All Context Pages" (an echoed input artifact from earlier runs), REMOVE that entire section.
 
 Revise the page by ADDING these sections (keep all existing content unchanged):
 

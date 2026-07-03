@@ -736,3 +736,64 @@ def test_hygiene_retags_mistyped_mermaid_fences(hygiene_wiki):
     assert "```mermaid\ngraph TD\nA-->B\n```" in s
     assert "```graphql\nquery { x }\n```" in s      # untouched
     assert repair_page_hygiene(key) == []           # idempotent
+
+
+def test_hygiene_strips_catalog_echo_sections(hygiene_wiki):
+    """User-reported: pages carry an echoed '## All Context Pages (…)' input
+    block (the {page_catalog} from the compose/revise prompts). Both title
+    variants are stripped, mid-page and at EOF; the body must look like the
+    catalog ('- [' items) or the section is left alone; following content
+    and fenced fake-headings are preserved."""
+    from api.jobs.generate_wiki import repair_page_hygiene
+    key, root = hygiene_wiki
+    mdir = root / "modules" / "m1" / "pages"
+    body = "content line\n" * 40
+    cat = "- [Alpha](./page-1.md) — package: a\n- [Beta](./page-2.md) — package: b\n"
+
+    # mid-page echo, next same-level heading preserved
+    (mdir / "page-8.md").write_text(
+        f"# P8\n\n{body}\n## All Context Pages (for cross-linking)\n\n{cat}"
+        f"\n## Real Next Section\n\nkeep me\n")
+    # EOF echo, cross-referencing variant, lower-level heading inside dies
+    (mdir / "page-9.md").write_text(
+        f"# P9\n\n{body}\n### All Context Pages (for cross-referencing)\n\n"
+        f"{cat}#### sub of echo\nmore echo\n")
+    # same heading but NON-catalog body → untouched
+    (mdir / "page-10.md").write_text(
+        f"# P10\n\n{body}\n## All Context Pages (for cross-linking)\n\n"
+        f"Prose explaining context pages, not a link dump.\n")
+    # heading text inside a fence → untouched
+    (mdir / "page-11.md").write_text(
+        f"# P11\n\n```text\n## All Context Pages (for cross-linking)\n{cat}```\n\n{body}")
+    before10 = (mdir / "page-10.md").read_text()
+    before11 = (mdir / "page-11.md").read_text()
+
+    repaired = repair_page_hygiene(key)
+    assert "modules/m1/pages/page-8.md" in repaired
+    assert "modules/m1/pages/page-9.md" in repaired
+    assert "modules/m1/pages/page-10.md" not in repaired
+    assert "modules/m1/pages/page-11.md" not in repaired
+
+    p8 = (mdir / "page-8.md").read_text()
+    assert "All Context Pages" not in p8
+    assert "## Real Next Section" in p8 and "keep me" in p8
+    p9 = (mdir / "page-9.md").read_text()
+    assert "All Context Pages" not in p9 and "sub of echo" not in p9
+    assert (mdir / "page-10.md").read_text() == before10
+    assert (mdir / "page-11.md").read_text() == before11
+    assert repair_page_hygiene(key) == []            # idempotent
+
+
+def test_hygiene_catalog_echo_respects_tilde_fences(hygiene_wiki):
+    """codex: a catalog-looking heading inside a ~~~ fence is code, not an
+    echo — must be untouched."""
+    from api.jobs.generate_wiki import repair_page_hygiene
+    key, root = hygiene_wiki
+    mdir = root / "modules" / "m1" / "pages"
+    (mdir / "page-12.md").write_text(
+        "# P12\n\n~~~text\n## All Context Pages (for cross-linking)\n"
+        "- [X](./page-1.md) — package: x\n~~~\n\n" + "content line\n" * 40)
+    before = (mdir / "page-12.md").read_text()
+    repaired = repair_page_hygiene(key)
+    assert "modules/m1/pages/page-12.md" not in repaired
+    assert (mdir / "page-12.md").read_text() == before

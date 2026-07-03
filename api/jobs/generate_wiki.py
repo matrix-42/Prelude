@@ -491,6 +491,74 @@ def _retag_mermaid_fences(lines):
     return out, changed
 
 
+_CATALOG_ECHO_RE = __import__("re").compile(
+    r"^(#{1,6})\s*All Context Pages\s*\((?:for cross-linking|for "
+    r"cross-referencing)\)\s*#*\s*$", __import__("re").I)
+
+
+def _strip_catalog_echo(lines):
+    """Remove echoed '## All Context Pages (…)' sections — the {page_catalog}
+    INPUT block from the compose/revise prompts that the LLM sometimes copies
+    into its output (78 pages on the first deployed wiki). Fence-aware; the
+    section body must LOOK like the catalog (first non-blank line is a
+    '- [' link item) or it is left alone; deletion runs to the next heading
+    of the same or higher level outside fences, else EOF.
+    Returns (lines, changed)."""
+    import re as _re
+    out = []
+    changed = False
+    i = 0
+    in_fence = False
+    fence_len = 0
+    fence_ch = "`"
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
+        m_f = _re.match(r"^( {0,3})(`{3,}|~{3,})(.*)$", ln)
+        if m_f:
+            ch, t = m_f.group(2)[0], len(m_f.group(2))
+            if not in_fence:
+                if not (ch == "`" and "`" in m_f.group(3)):
+                    in_fence, fence_len, fence_ch = True, t, ch
+            elif ch == fence_ch and t >= fence_len \
+                    and not m_f.group(3).strip():
+                in_fence = False
+        m = None if in_fence else _CATALOG_ECHO_RE.match(ln)
+        if m:
+            level = len(m.group(1))
+            j = i + 1
+            while j < n and not lines[j].strip():
+                j += 1
+            if j < n and lines[j].lstrip().startswith("- ["):
+                # walk to the section end (fence-aware within the section)
+                k = j
+                sec_fence, sec_len, sec_ch = False, 0, "`"
+                while k < n:
+                    mf = _re.match(r"^( {0,3})(`{3,}|~{3,})(.*)$", lines[k])
+                    if mf:
+                        ch2, t = mf.group(2)[0], len(mf.group(2))
+                        if not sec_fence:
+                            if not (ch2 == "`" and "`" in mf.group(3)):
+                                sec_fence, sec_len, sec_ch = True, t, ch2
+                        elif ch2 == sec_ch and t >= sec_len \
+                                and not mf.group(3).strip():
+                            sec_fence = False
+                    elif not sec_fence:
+                        mh = _re.match(r"^(#{1,6})\s+\S", lines[k])
+                        if mh and len(mh.group(1)) <= level:
+                            break
+                    k += 1
+                while out and not out[-1].strip():
+                    out.pop()                     # collapse blanks before it
+                out.append("")
+                changed = True
+                i = k
+                continue
+        out.append(ln)
+        i += 1
+    return out, changed
+
+
 def repair_page_hygiene(repo_key: str) -> list:
     """Deterministic content-hygiene repair for every page of a wiki —
     runs at the audit stage (completion audit + startup sweep), zero LLM.
@@ -531,8 +599,9 @@ def repair_page_hygiene(repo_key: str) -> list:
                 content = _strip_llm_preamble(original)
 
                 lines = content.split("\n")
+                lines, echoed = _strip_catalog_echo(lines)
                 lines, retagged = _retag_mermaid_fences(lines)
-                if retagged:
+                if echoed or retagged:
                     content = "\n".join(lines)
                 open_idx, info, open_len = _scan_fences(lines)
                 if open_idx is not None:
