@@ -758,6 +758,9 @@ def test_hygiene_strips_catalog_echo_sections(hygiene_wiki):
     (mdir / "page-9.md").write_text(
         f"# P9\n\n{body}\n### All Context Pages (for cross-referencing)\n\n"
         f"{cat}#### sub of echo\nmore echo\n")
+    # bare-title variant (no parenthetical) — live straggler page
+    (mdir / "page-13.md").write_text(
+        f"# P13\n\n{body}\n## All Context Pages\n{cat}")
     # same heading but NON-catalog body → untouched
     (mdir / "page-10.md").write_text(
         f"# P10\n\n{body}\n## All Context Pages (for cross-linking)\n\n"
@@ -771,6 +774,7 @@ def test_hygiene_strips_catalog_echo_sections(hygiene_wiki):
     repaired = repair_page_hygiene(key)
     assert "modules/m1/pages/page-8.md" in repaired
     assert "modules/m1/pages/page-9.md" in repaired
+    assert "modules/m1/pages/page-13.md" in repaired
     assert "modules/m1/pages/page-10.md" not in repaired
     assert "modules/m1/pages/page-11.md" not in repaired
 

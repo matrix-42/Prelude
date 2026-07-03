@@ -492,8 +492,8 @@ def _retag_mermaid_fences(lines):
 
 
 _CATALOG_ECHO_RE = __import__("re").compile(
-    r"^(#{1,6})\s*All Context Pages\s*\((?:for cross-linking|for "
-    r"cross-referencing)\)\s*#*\s*$", __import__("re").I)
+    r"^(#{1,6})\s*All Context Pages\s*(?:\((?:for cross-linking|for "
+    r"cross-referencing)\))?\s*#*\s*$", __import__("re").I)
 
 
 def _strip_catalog_echo(lines):
