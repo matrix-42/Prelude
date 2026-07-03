@@ -135,6 +135,19 @@ async def lifespan(_app: "FastAPI"):
     exec_task = asyncio.create_task(executor.run(), name="job-executor")
     sched_task = asyncio.create_task(scheduler.run(), name="job-scheduler")
 
+    # Startup audit sweep (no-lost-pages): re-run the completion audit for
+    # the latest COMPLETED generate job of every wiki and enqueue missing
+    # backfills — covers a crash landing between a parent's COMPLETED
+    # transition and its successor enqueue (audit otherwise runs only at
+    # job completion, so that hole would never be retried). Best-effort.
+    try:
+        from api.jobs.generate_wiki import audit_backfill_sweep
+        _swept = await audit_backfill_sweep(store)
+        if _swept:
+            logger.warning(f"startup audit sweep enqueued {_swept} backfill(s)")
+    except Exception as e:
+        logger.error(f"startup audit sweep failed: {e}", exc_info=True)
+
     # Analytics maintenance (docs/STATISTICS_SPEC.md §1): hourly sweep of
     # timed-out active interactions → incomplete; retention prune at startup
     # then at most once per 24h. Best-effort — a maintenance failure must

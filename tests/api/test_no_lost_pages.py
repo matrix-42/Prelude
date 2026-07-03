@@ -501,3 +501,61 @@ async def test_phase5_skip_path_restores_orphaned_page_to_structure(
     cc = next(s for s in job.wiki_structure.get("sections") or []
               if s["id"] == "section-cross-cutting")
     assert "architecture-overview" in cc["pages"]
+
+
+# ---------------------------------------------------------------------------
+# Startup audit sweep — crash-window coverage (codex chaos review): a kill
+# between the parent's COMPLETED transition and the successor enqueue must
+# not orphan the holes; the next startup re-audits and enqueues.
+# ---------------------------------------------------------------------------
+
+async def test_startup_sweep_enqueues_backfill_for_orphaned_hole(
+        wiki_with_hole, gen_store):
+    from api.jobs.generate_wiki import audit_backfill_sweep
+
+    # Simulate the crash window: parent COMPLETED, holes on disk, NO
+    # successor was ever created.
+    job = await gen_store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=wiki_with_hole,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider="claude-code-subscription",
+        params={"owner": OWNER, "repo": REPO, "repo_type": RT,
+                "language": LANG, "branch": BRANCH})
+    await gen_store.transition(job.job_id, JobStatus.RUNNING)
+    await gen_store.transition(job.job_id, JobStatus.COMPLETED,
+                               completed_at=None)
+
+    assert await audit_backfill_sweep(gen_store) == 1
+    pending = await gen_store.list_jobs(repo_key=wiki_with_hole,
+                                        status=JobStatus.PENDING)
+    assert len(pending) == 1
+    s = pending[0]
+    assert s.trigger == TriggerType.RETRY
+    assert s.params_dict()["backfill_attempt"] == 1
+    assert "token" not in s.params_dict()
+    # Idempotent: second sweep attaches to the pending successor, no dup.
+    assert await audit_backfill_sweep(gen_store) == 0
+
+
+async def test_startup_sweep_skips_clean_capped_and_active(
+        wiki_with_hole, gen_store, tmp_path):
+    from api.jobs.generate_wiki import audit_backfill_sweep
+    from api import wiki_storage
+
+    # Capped: latest completed job already at attempt 2 → no requeue.
+    job = await gen_store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=wiki_with_hole,
+        trigger=TriggerType.RETRY, priority=Priority.NORMAL,
+        provider="claude-code-subscription",
+        params={"owner": OWNER, "repo": REPO, "repo_type": RT,
+                "language": LANG, "branch": BRANCH, "backfill_attempt": 2})
+    await gen_store.transition(job.job_id, JobStatus.RUNNING)
+    await gen_store.transition(job.job_id, JobStatus.COMPLETED,
+                               completed_at=None)
+    assert await audit_backfill_sweep(gen_store) == 0
+
+    # Clean wiki: fill the holes → sweep is a no-op.
+    root = Path(wiki_storage.get_storage_dir_by_key(wiki_with_hole))
+    (root / "modules" / "m2" / "pages" / "page-2.md").write_text(_page_md(600))
+    (root / "modules" / "m2" / "pages" / "page-3.md").write_text(_page_md(600))
+    assert await audit_backfill_sweep(gen_store) == 0

@@ -417,5 +417,58 @@ async def handle_generate_wiki(job: PreludeJob, store) -> None:
                 logger.exception(f"[{job.job_id}] final progress flush failed")
 
 
+async def audit_backfill_sweep(store) -> int:
+    """Startup safety net (codex chaos-review finding): a crash between a
+    parent job's COMPLETED transition and its backfill-successor enqueue
+    leaves audit-visible holes with NOTHING scheduled to retry them — the
+    audit only runs at job completion. Re-run it here for every repo_key
+    whose LATEST generate job is COMPLETED and enqueue the missing backfill.
+    Idempotent (create_job attaches/conflicts on active jobs; clean wikis
+    are a no-op). Returns the number of backfills enqueued."""
+    from api import wiki_storage
+    from api.job_model import JobStatus, Priority, TriggerType
+    from api.job_store import IdempotencyConflict
+
+    jobs = await store.list_jobs(job_type=JobType.GENERATE_WIKI, limit=500)
+    latest: dict = {}
+    for j in jobs:                       # newest-first per store ordering
+        latest.setdefault(j.repo_key, j)
+    enqueued = 0
+    for key, j in latest.items():
+        if j.status != JobStatus.COMPLETED:
+            continue                     # active/failed have their own paths
+        try:
+            missing = wiki_storage.audit_missing_pages(key)
+        except Exception:
+            continue
+        if not missing:
+            continue
+        params = j.params_dict() or {}
+        attempt = int(params.get("backfill_attempt") or 0)
+        if attempt >= MAX_BACKFILL_ATTEMPTS:
+            logger.error(
+                f"startup audit: {key} has {len(missing)} missing page(s) "
+                f"after {attempt} backfill attempt(s); NOT requeueing: "
+                f"{missing[:10]}")
+            continue
+        clean = {k: v for k, v in params.items() if k != "token"}
+        clean["backfill_attempt"] = attempt + 1
+        try:
+            s = await store.create_job(
+                job_type=JobType.GENERATE_WIKI, repo_key=key,
+                trigger=TriggerType.RETRY, priority=j.priority,
+                provider=j.provider, params=clean)
+            enqueued += 1
+            logger.warning(json.dumps({
+                "event": "startup_audit_backfill",
+                "repo_key": key, "missing": len(missing),
+                "successor_job_id": s.job_id}))
+        except IdempotencyConflict:
+            pass                         # an active job covers the scope
+        except Exception:
+            logger.exception(f"startup audit backfill failed for {key}")
+    return enqueued
+
+
 # Side-effect: register on import.
 register(JobType.GENERATE_WIKI, handle_generate_wiki)
