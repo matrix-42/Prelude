@@ -214,7 +214,8 @@ async def test_handler_returns_backfill_successor(wiki_with_hole, gen_store,
     ev = r.json()["events"]
     assert len(ev) == 1
     detail = json.loads(ev[0]["detail"])
-    assert detail == {"missing_pages": 2, "backfill_requested": True}
+    assert detail == {"missing_pages": 2, "pages_repaired": 0,
+                      "backfill_requested": True}
 
 
 async def test_handler_attempt_cap_stops_the_chain(wiki_with_hole, gen_store,
@@ -225,7 +226,8 @@ async def test_handler_attempt_cap_stops_the_chain(wiki_with_hole, gen_store,
     assert result is None                      # holes remain, chain capped
     r = await client.get("/api/stats/events?event_type=generation.completed")
     detail = json.loads(r.json()["events"][0]["detail"])
-    assert detail == {"missing_pages": 2, "backfill_requested": False}
+    assert detail == {"missing_pages": 2, "pages_repaired": 0,
+                      "backfill_requested": False}
 
 
 async def test_handler_clean_wiki_no_successor(tmp_wiki_root, gen_store,
@@ -594,3 +596,116 @@ def test_git_pull_timeout_env_tunable(monkeypatch):
     assert _pull_timeout_default() == 45
     monkeypatch.setenv("PRELUDE_GIT_PULL_TIMEOUT_SECONDS", "bogus")
     assert _pull_timeout_default() == 300
+
+
+# ---------------------------------------------------------------------------
+# Audit-stage content-hygiene repair (user request 2026-07-03): head
+# contamination + unclosed fences are auto-repaired, deterministically.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def hygiene_wiki(tmp_wiki_root):
+    from api import wiki_storage
+    key = make_repo_key(RT, OWNER, REPO, LANG, BRANCH)
+    root = Path(wiki_storage.get_storage_dir_by_key(key))
+    mdir = root / "modules" / "m1" / "pages"
+    mdir.mkdir(parents=True, exist_ok=True)
+    (root / "pages").mkdir(parents=True, exist_ok=True)
+    body = "content line\n" * 40
+
+    # 1. whole-page ```markdown wrapper (the repo-landing live case)
+    (root / "pages" / "architecture-overview.md").write_text(
+        f"```markdown\n# Arch\n\n{body}```\n")
+    # 2. narration preamble (gui/nacos live case)
+    (mdir / "page-1.md").write_text(
+        f"Here is the generated page content:\n\n---\n\n# Page One\n\n{body}")
+    # 3. unclosed mermaid fence swallowing the page remainder
+    (mdir / "page-2.md").write_text(
+        f"# Page Two\n\n```mermaid\nerDiagram\n    A {{\n        int x\n"
+        f"    }}\n\n\n## Critical Facts\n\n{body}")
+    # 4. unclosed fence with NO heading after → close at EOF
+    (mdir / "page-3.md").write_text(f"# Page Three\n\n{body}```java\ncode")
+    # 5. clean page — must not be touched
+    (mdir / "page-4.md").write_text(
+        f"# Page Four\n\n```java\ncode\n```\n\n{body}")
+    return key, root
+
+
+def test_hygiene_repair_fixes_all_classes(hygiene_wiki):
+    from api.jobs.generate_wiki import repair_page_hygiene
+    key, root = hygiene_wiki
+    clean_before = (root / "modules" / "m1" / "pages" / "page-4.md").read_text()
+
+    repaired = repair_page_hygiene(key)
+    assert sorted(repaired) == [
+        "modules/m1/pages/page-1.md", "modules/m1/pages/page-2.md",
+        "modules/m1/pages/page-3.md", "pages/architecture-overview.md"]
+
+    arch = (root / "pages" / "architecture-overview.md").read_text()
+    assert arch.startswith("# Arch") and "```" not in arch
+    p1 = (root / "modules" / "m1" / "pages" / "page-1.md").read_text()
+    assert p1.lstrip().startswith("# Page One")
+    p2 = (root / "modules" / "m1" / "pages" / "page-2.md").read_text()
+    fences2 = [ln for ln in p2.split("\n") if ln.strip().startswith("```")]
+    assert len(fences2) % 2 == 0                     # balanced now
+    assert p2.index("```", p2.index("erDiagram")) < p2.index("## Critical")
+    p3 = (root / "modules" / "m1" / "pages" / "page-3.md").read_text()
+    assert p3.rstrip().endswith("```")               # closed at EOF
+    assert (root / "modules" / "m1" / "pages" / "page-4.md").read_text() \
+        == clean_before                              # untouched
+
+    assert repair_page_hygiene(key) == []            # idempotent
+
+
+async def test_completion_audit_runs_hygiene_repair(hygiene_wiki, gen_store,
+                                                    client, app, monkeypatch):
+    """The audit stage itself repairs contamination and reports the count."""
+    key, root = hygiene_wiki
+    # manifest so the audit has something to walk (all pages present)
+    (root / "modules" / "m1" / "manifest.json").write_text(json.dumps({
+        "wiki_structure": {"id": "m1", "title": "m1", "pages": [
+            {"id": f"page-{i}", "title": f"p{i}"} for i in range(1, 5)]}}))
+
+    job, result = await _run_handler(gen_store, key, monkeypatch=monkeypatch)
+    assert result is None                            # no missing pages
+    r = await client.get("/api/stats/events?event_type=generation.completed")
+    detail = json.loads(r.json()["events"][0]["detail"])
+    assert detail["pages_repaired"] == 4
+    assert detail["missing_pages"] == 0
+
+
+def test_hygiene_fence_scan_is_commonmark_aware(hygiene_wiki):
+    """codex: indented ``` is literal code (not a fence); an unclosed
+    code-language fence closes at EOF (its body may hold col-0 # comments),
+    never mid-block before a comment."""
+    from api.jobs.generate_wiki import repair_page_hygiene
+    key, root = hygiene_wiki
+    mdir = root / "modules" / "m1" / "pages"
+    body = "content line\n" * 40
+    # indented backticks inside a properly closed block — balanced, no touch
+    (mdir / "page-5.md").write_text(
+        f"# P5\n\n```text\nexample:\n    ```\n    nested-looking\n    ```\n"
+        f"```\n\n{body}")
+    # unclosed PYTHON fence whose body has col-0 comments and a fake heading
+    (mdir / "page-6.md").write_text(
+        f"# P6\n\n{body}```python\n# not a heading, a comment\nx = 1\n")
+    before5 = (mdir / "page-5.md").read_text()
+
+    repaired = repair_page_hygiene(key)
+    assert "modules/m1/pages/page-5.md" not in repaired
+    assert (mdir / "page-5.md").read_text() == before5
+    p6 = (mdir / "page-6.md").read_text()
+    assert p6.rstrip().endswith("```")               # closed at EOF...
+    assert "# not a heading" in p6.split("```python")[1].split("```")[0]
+    # ...NOT before the comment line (block content intact)
+
+
+def test_hygiene_closer_matches_opener_length(hygiene_wiki):
+    """codex: a ````-opener needs a ≥4-backtick closer (CommonMark)."""
+    from api.jobs.generate_wiki import repair_page_hygiene
+    key, root = hygiene_wiki
+    mdir = root / "modules" / "m1" / "pages"
+    (mdir / "page-7.md").write_text(
+        "# P7\n\n" + "content line\n" * 40 + "````mermaid\nerDiagram\n")
+    repair_page_hygiene(key)
+    assert (mdir / "page-7.md").read_text().rstrip().endswith("````")

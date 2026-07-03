@@ -355,8 +355,10 @@ async def handle_generate_wiki(job: PreludeJob, store) -> None:
         successor = None
         missing = []
         backfill_attempt = 0
+        repaired = []
         try:
             from api import wiki_storage
+            repaired = repair_page_hygiene(job.repo_key)
             missing = wiki_storage.audit_missing_pages(job.repo_key)
             backfill_attempt = int(params.get("backfill_attempt") or 0)
         except Exception:
@@ -395,6 +397,7 @@ async def handle_generate_wiki(job: PreludeJob, store) -> None:
             # actual outcome is its successor_enqueued/skipped log event and
             # the successor job row itself.
             detail={"missing_pages": len(missing),
+                    "pages_repaired": len(repaired),
                     "backfill_requested": successor is not None})
         if successor is not None:
             return {"successor": successor}
@@ -415,6 +418,115 @@ async def handle_generate_wiki(job: PreludeJob, store) -> None:
                 )
             except Exception:
                 logger.exception(f"[{job.job_id}] final progress flush failed")
+
+
+def _scan_fences(lines):
+    """CommonMark-ish stateful fence scan: an opener/closer has <=3 leading
+    spaces and >=3 backticks; a closer must be at least as long as its
+    opener. Indented ``` (4+ spaces) is literal code, not a fence.
+    Returns (open_idx, info_string, open_len) for a fence left open at
+    EOF, else (None, None, 0) — the closer must repeat at least open_len
+    backticks (CommonMark)."""
+    import re as _re
+    open_idx, open_len, info = None, 0, None
+    for i, ln in enumerate(lines):
+        m = _re.match(r"^( {0,3})(`{3,})(.*)$", ln)
+        if not m:
+            continue
+        ticks = len(m.group(2))
+        if open_idx is None:
+            # CommonMark: a backtick-fence info string may not contain
+            # backticks — such a line is inline code, not an opener.
+            if "`" in m.group(3):
+                continue
+            open_idx, open_len, info = i, ticks, m.group(3).strip()
+        elif ticks >= open_len and not m.group(3).strip():
+            open_idx, open_len, info = None, 0, None
+    return open_idx, info, open_len
+
+
+# Fence info-strings whose bodies cannot contain column-0 `# ` lines, so a
+# markdown heading after the opener safely marks where the block ended.
+# Code languages (python etc.) CAN contain col-0 `# comment` lines — for
+# those — and for untyped ``` fences, whose content is arbitrary — an
+# unclosed fence is closed at EOF instead of guessing mid-block.
+_DIAGRAM_INFOS = ("mermaid", "plantuml", "dot", "graphviz")
+
+
+def repair_page_hygiene(repo_key: str) -> list:
+    """Deterministic content-hygiene repair for every page of a wiki —
+    runs at the audit stage (completion audit + startup sweep), zero LLM.
+
+    Fixes the two shipped-dirty classes found live 2026-07-03:
+    1. Head contamination — whole-page ```markdown wrapper fences and
+       narration preambles ("Here is the generated…") via
+       wiki_generator._strip_llm_preamble (safe-by-default).
+    2. Unclosed code fences — a fence left open at EOF swallows the rest
+       of the page when rendered (live case: unclosed ```mermaid ate
+       100-300 lines). For diagram-ish fences the closer is inserted
+       before the first col-0 markdown heading after the opener (backing
+       over blanks); for code-language fences it is appended at EOF
+       (their bodies may legitimately contain col-0 `# ` lines).
+
+    Writes are atomic (tmp + os.replace). Returns repo-relative paths of
+    repaired files. Best-effort per file, idempotent, never removes
+    content, never raises.
+    """
+    import glob
+    import os
+    import re as _re
+    from api import wiki_storage
+    from api.wiki_generator import _strip_llm_preamble
+
+    repaired: list = []
+    try:
+        root = wiki_storage.get_storage_dir_by_key(repo_key)
+        if not os.path.isdir(root):
+            return []
+        candidates = (glob.glob(os.path.join(root, "pages", "*.md"))
+                      + glob.glob(os.path.join(root, "modules", "*", "pages",
+                                               "*.md")))
+        for path in candidates:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    original = f.read()
+                content = _strip_llm_preamble(original)
+
+                lines = content.split("\n")
+                open_idx, info, open_len = _scan_fences(lines)
+                if open_idx is not None:
+                    closer = "`" * max(3, open_len)
+                    close_at = None
+                    lang = (info or "").split(None, 1)[0].lower() if info else ""
+                    if lang in _DIAGRAM_INFOS:
+                        for j in range(open_idx + 1, len(lines)):
+                            if _re.match(r"^#{1,6}\s+\S", lines[j]):
+                                close_at = j
+                                break
+                    if close_at is None:
+                        lines.append(closer)
+                    else:
+                        while close_at > open_idx + 1 and \
+                                not lines[close_at - 1].strip():
+                            close_at -= 1
+                        lines.insert(close_at, closer)
+                    content = "\n".join(lines)
+
+                if content != original:
+                    tmp = path + ".hygiene.tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        f.write(content)
+                    os.replace(tmp, path)            # atomic
+                    rel = os.path.relpath(path, root)
+                    repaired.append(rel)
+                    logger.warning(json.dumps({
+                        "event": "page_hygiene_repaired",
+                        "repo_key": repo_key, "page": rel}))
+            except Exception:
+                logger.exception(f"hygiene repair failed for {path}")
+    except Exception:
+        logger.exception(f"repair_page_hygiene({repo_key}) failed")
+    return repaired
 
 
 async def audit_backfill_sweep(store) -> int:
@@ -438,7 +550,10 @@ async def audit_backfill_sweep(store) -> int:
         if j.status != JobStatus.COMPLETED:
             continue                     # active/failed have their own paths
         try:
-            missing = wiki_storage.audit_missing_pages(key)
+            # File IO off the event loop (startup path scans every page).
+            await asyncio.to_thread(repair_page_hygiene, key)
+            missing = await asyncio.to_thread(
+                wiki_storage.audit_missing_pages, key)
         except Exception:
             continue
         if not missing:
