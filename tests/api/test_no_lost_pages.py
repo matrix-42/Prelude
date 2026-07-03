@@ -581,3 +581,16 @@ def test_strip_llm_preamble_live_findings_2026_07_03():
 
     legit = "```java\ncode\n```\n\n# Real Page\nbody\n```\n"
     assert _strip_llm_preamble(legit) == legit
+
+
+def test_git_pull_timeout_env_tunable(monkeypatch):
+    """Live finding 2026-07-03: the fixed 30s pull timeout guaranteed
+    failure on large catch-up fetches (982k-object pack ≈ 3-5 min) and got
+    mislabeled network/auth. Default is now 300s, env-overridable."""
+    from api.git_log import _pull_timeout_default
+    monkeypatch.delenv("PRELUDE_GIT_PULL_TIMEOUT_SECONDS", raising=False)
+    assert _pull_timeout_default() == 300
+    monkeypatch.setenv("PRELUDE_GIT_PULL_TIMEOUT_SECONDS", "45")
+    assert _pull_timeout_default() == 45
+    monkeypatch.setenv("PRELUDE_GIT_PULL_TIMEOUT_SECONDS", "bogus")
+    assert _pull_timeout_default() == 300

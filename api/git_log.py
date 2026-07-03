@@ -17,6 +17,7 @@ Conventions:
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 from dataclasses import dataclass
 from enum import Enum
@@ -133,12 +134,23 @@ def is_git_repo(repo_path: str) -> bool:
     return out == "true"
 
 
+def _pull_timeout_default() -> int:
+    """Env-tunable pull timeout. The old fixed 30s guaranteed failure on
+    large catch-up fetches (live finding 2026-07-03: a shallow FortiNAC
+    clone owed a ~982k-object pack at ~6 MiB/s ≈ 3-5 min; every scheduled
+    stale-update pull died at 30s and was mislabeled network/auth)."""
+    try:
+        return int(os.environ.get("PRELUDE_GIT_PULL_TIMEOUT_SECONDS", "300"))
+    except ValueError:
+        return 300
+
+
 def pull(
     repo_path: str,
     *,
     token: Optional[str] = None,
     repo_type: str = "github",
-    timeout: int = 30,
+    timeout: Optional[int] = None,
 ) -> PullStatus:
     """Attempt `git pull --ff-only` in repo_path. Best-effort, never raises.
 
@@ -167,6 +179,8 @@ def pull(
     import signal
     from api.git_auth import credential_env
 
+    if timeout is None:
+        timeout = _pull_timeout_default()
     auth_args, auth_env = credential_env(token, repo_type)
     env = {**os.environ, **auth_env} if auth_env else None
     try:
