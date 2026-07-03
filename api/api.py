@@ -2269,9 +2269,16 @@ async def report_wiki_conflict(body: _ConflictReport, request: Request):
 
     # 2. Validate the key + recover (rt, ow, rp, lg, branch) fail-closed.
     repo_type, owner, repo, language, branch = _parse_wiki_key_branch(resolved_key)
+    # Subfolder is folded into the key hash and NOT recoverable from the
+    # branch alone — omitting it recomputed the WHOLE-REPO dir and 404'd
+    # every conflict report from a subfolder-scoped wiki (live finding
+    # 2026-07-03: two real agent conflict reports silently lost to
+    # fail-open on the fortincm_repo wiki).
+    subfolder = _ws.subfolder_for_key(resolved_key)
 
     # 3. Page must exist; hash current content for change-detection.
-    content = _ws.read_page(owner, repo, repo_type, language, body.page_id, branch)
+    content = _ws.read_page(owner, repo, repo_type, language, body.page_id,
+                            branch, subfolder)
     if content is None:
         raise HTTPException(
             status_code=404,
@@ -2811,7 +2818,9 @@ async def wiki_pages_zip(key: str):
       pages/<module>/page-1.md  ...
     """
     repo_type, owner, repo, language, branch = _parse_wiki_key_branch(key)
-    storage_dir = _ws.get_storage_dir(owner, repo, repo_type, language, branch)
+    subfolder = _ws.subfolder_for_key(key)  # scoped wikis: zip the right dir
+    storage_dir = _ws.get_storage_dir(owner, repo, repo_type, language,
+                                      branch, subfolder)
 
     buf = io.BytesIO()
     added = 0

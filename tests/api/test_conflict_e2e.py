@@ -322,3 +322,40 @@ async def test_intake_gate_disabled_returns_503(client, wiki, monkeypatch):
         "source_ref": f"{SOURCE_FILE}:1",
     })
     assert r.status_code == 503, r.text
+
+
+async def test_conflict_report_on_subfolder_scoped_wiki(client, tmp_wiki_root):
+    """Live finding 2026-07-03 (real-agent corpus): the conflict endpoint
+    recomputed the storage dir WITHOUT the subfolder (it is folded into the
+    key hash), 404'd every report from a subfolder-scoped wiki, and
+    fail-open silently dropped two genuine agent conflict reports."""
+    from api import wiki_storage
+    from api.job_model import make_repo_key
+
+    OW, RP, RT, LG, BR, SUB = "sfo", "sfr", "github", "en", "dev", "scope/x"
+    key = make_repo_key(RT, OW, RP, LG, BR, SUB)
+    wiki_storage.ensure_storage_dir(OW, RP, RT, LG, BR, SUB)
+    wiki_storage.save_manifest(
+        OW, RP, RT, LG,
+        wiki_structure={"id": RP, "title": RP,
+                        "pages": [{"id": "m1__page-1", "filePaths": [],
+                                   "title": "P1"}]},
+        repo_info={"owner": OW, "repo": RP, "type": RT},
+        git={"commit": "cafe", "branch": BR}, branch=BR, subfolder=SUB)
+    sd = wiki_storage.get_storage_dir(OW, RP, RT, LG, BR, SUB)
+    import os
+    from pathlib import Path
+    pp = Path(sd) / "modules" / "m1" / "pages" / "page-1.md"
+    pp.parent.mkdir(parents=True, exist_ok=True)
+    pp.write_text("# P1\n\nclaims X.\n")
+    wiki_storage.update_generation_yaml_safe(sd, {
+        "init": {"owner": OW, "repo": RP, "repo_type": RT, "language": LG,
+                 "branch": BR, "subfolder": SUB},
+        "git": {"commit_sha": "cafe", "branch": BR}})
+
+    r = await client.post("/api/wiki/conflicts", json={
+        "key": key, "page_id": "m1__page-1",
+        "wiki_claim": "claims X", "source_truth": "source shows Y",
+        "source_ref": "a.java:1"})
+    assert r.status_code == 200, r.text
+    assert r.json()["id"] > 0

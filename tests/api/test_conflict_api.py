@@ -47,7 +47,7 @@ def _ws_ok(monkeypatch):
     monkeypatch.setattr(api_mod._ws, "branch_for_key", lambda key: "main")
     monkeypatch.setattr(
         api_mod._ws, "read_page",
-        lambda owner, repo, repo_type, language, page_id, branch: (
+        lambda owner, repo, repo_type, language, page_id, branch, subfolder="": (
             PAGE_BODY if page_id == PAGE_ID else None
         ),
     )
@@ -134,7 +134,7 @@ async def test_post_repo_branch_forwards_subfolder(client, _ws_ok, monkeypatch):
     monkeypatch.setattr(_ws_ok._ws, "branch_for_key", lambda key: "main")
     monkeypatch.setattr(
         _ws_ok._ws, "read_page",
-        lambda owner, repo, repo_type, language, page_id, branch: (
+        lambda owner, repo, repo_type, language, page_id, branch, subfolder="": (
             PAGE_BODY if page_id == PAGE_ID else None
         ),
     )
