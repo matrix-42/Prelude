@@ -326,10 +326,10 @@ async def test_executor_successor_conflict_is_skipped_not_fatal(gen_store,
 
 
 def test_audit_requires_synthesis_for_large_tier(tmp_wiki_root):
-    """A large-tier module owes the four Phase 5 synthesis pages even when
-    they were never generated (they only enter the manifest once written) —
-    the audit must demand them; medium/small tiers must not (synthesis is
-    not planned there)."""
+    """A large-tier module owes the UNCONDITIONAL synthesis pages (arch +
+    api-reference) even when never generated. business-flows /
+    data-aggregation-patterns are conditional/best-effort and can be
+    legitimately absent — never demanded. Medium/small owe none."""
     from api import wiki_storage
     key = make_repo_key(RT, OWNER, REPO, LANG, BRANCH)
     root = Path(wiki_storage.get_storage_dir_by_key(key))
@@ -341,9 +341,163 @@ def test_audit_requires_synthesis_for_large_tier(tmp_wiki_root):
             "wiki_structure": {"id": name, "title": name,
                                "pages": [{"id": "page-1", "title": "p"}]}}))
         (mdir / "pages" / "page-1.md").write_text("x" * 4000)
-    # One synthesis page present (big enough), three absent.
+    # api-reference present; arch absent; flows/agg absent but NOT owed.
     (root / "modules" / "mlarge" / "pages" / "api-reference.md").write_text(
         "y" * 4000)
     assert wiki_storage.audit_missing_pages(key) == [
-        "mlarge:architecture-overview", "mlarge:business-flows",
-        "mlarge:data-aggregation-patterns"]
+        "mlarge:architecture-overview"]
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 synthesis: per-page containment (live finding: common lost
+# business-flows + data-aggregation when api-reference came back below the
+# size floor and the whole module aborted, 2026-07-02)
+# ---------------------------------------------------------------------------
+
+def _synth_job(tmp_wiki_root):
+    from api import wiki_storage
+    from api.wiki_generator import WikiJob
+    wiki_storage.ensure_storage_dir(OWNER, REPO, RT, LANG, BRANCH)
+    return WikiJob(job_id="j-synth", owner=OWNER, repo=REPO, repo_type=RT,
+                   language=LANG, branch=BRANCH, tier="large",
+                   wiki_structure={"id": REPO, "title": REPO, "pages": []},
+                   pages={})
+
+
+async def test_phase5_one_bad_page_does_not_starve_the_rest(tmp_wiki_root,
+                                                            llm_stub,
+                                                            monkeypatch,
+                                                            tmp_path):
+    from api import wiki_llm, wiki_storage
+    calls = []
+
+    async def fake(provider, model, prompt, cwd=None, **kw):
+        calls.append(prompt)
+        if len(calls) == 1:                 # arch → stub → save refuses
+            return "too short"
+        return "# Synth\n\n" + "long line of synthesis content\n" * 150
+
+    monkeypatch.setattr(wiki_llm, "call_llm", fake)
+    job = _synth_job(tmp_wiki_root)
+    await wiki_llm.generate_cross_references(     # must NOT raise
+        "j-synth", job, analysis_report="", request=_Req(),
+        callgraph={"pkg": {"calls": ["a"], "called_by": []}},
+        page_catalog={}, repo_path=str(tmp_path))
+
+    read = lambda pid: wiki_storage.read_page(OWNER, REPO, RT, LANG, pid,
+                                              BRANCH)
+    assert read("architecture-overview") is None        # contained failure
+    assert read("api-reference")                        # later pages fine
+    assert read("business-flows")
+    assert read("data-aggregation-patterns")
+    assert len(calls) >= 4
+    # No poisoned state from the refused stub (codex): the failed page must
+    # not enter wiki_structure or the counters; the saved ones must.
+    ids = [p["id"] for p in job.wiki_structure["pages"]]
+    assert "architecture-overview" not in ids
+    assert {"api-reference", "business-flows",
+            "data-aggregation-patterns"} <= set(ids)
+    assert job.pages_total == job.pages_completed == 3
+    assert "architecture-overview" not in job.pages
+
+
+async def test_phase5_rate_limit_propagates(tmp_wiki_root, llm_stub,
+                                            monkeypatch, tmp_path):
+    from api import wiki_llm
+
+    async def limited(*a, **kw):
+        raise RateLimitError(provider="claude-code-subscription",
+                             message="quota")
+
+    monkeypatch.setattr(wiki_llm, "call_llm", limited)
+    job = _synth_job(tmp_wiki_root)
+    with pytest.raises(RateLimitError):
+        await wiki_llm.generate_cross_references(
+            "j-synth", job, analysis_report="", request=_Req(),
+            callgraph={}, page_catalog={}, repo_path=str(tmp_path))
+
+
+async def test_data_aggregation_rate_limit_propagates(tmp_wiki_root, llm_stub,
+                                                      monkeypatch, tmp_path):
+    """Regression: data-agg's containment used to swallow RateLimitError."""
+    from api import wiki_llm, wiki_storage
+    big = "# Done\n\n" + "existing synthesis content\n" * 200
+    for pid in ("architecture-overview", "api-reference"):
+        wiki_storage.save_page(OWNER, REPO, RT, LANG, page_id=pid,
+                               content=big, branch=BRANCH)
+
+    async def limited(*a, **kw):
+        raise RateLimitError(provider="claude-code-subscription",
+                             message="quota")
+
+    monkeypatch.setattr(wiki_llm, "call_llm", limited)
+    job = _synth_job(tmp_wiki_root)
+    with pytest.raises(RateLimitError):                 # was: swallowed
+        await wiki_llm.generate_cross_references(
+            "j-synth", job, analysis_report="", request=_Req(),
+            callgraph={}, page_catalog={}, repo_path=str(tmp_path))
+
+
+async def test_phase5_disk_write_failure_contained_no_poisoned_state(
+        tmp_wiki_root, llm_stub, monkeypatch, tmp_path):
+    """codex round-2: _save_page_md used to swallow wiki_storage.save_page
+    errors — every caller then recorded a completed page with nothing on
+    disk. It now re-raises; Phase 5 containment keeps it page-scoped."""
+    from api import wiki_llm, wiki_storage
+
+    async def fake(provider, model, prompt, cwd=None, **kw):
+        return "# Synth\n\n" + "long line of synthesis content\n" * 150
+
+    real_save = wiki_storage.save_page
+    def failing_save(*a, **kw):
+        if kw.get("page_id") == "architecture-overview":
+            raise OSError("disk full")
+        return real_save(*a, **kw)
+
+    monkeypatch.setattr(wiki_llm, "call_llm", fake)
+    monkeypatch.setattr(wiki_storage, "save_page", failing_save)
+    job = _synth_job(tmp_wiki_root)
+    await wiki_llm.generate_cross_references(     # must NOT raise
+        "j-synth", job, analysis_report="", request=_Req(),
+        callgraph={"pkg": {"calls": ["a"], "called_by": []}},
+        page_catalog={}, repo_path=str(tmp_path))
+
+    assert wiki_storage.read_page(OWNER, REPO, RT, LANG,
+                                  "architecture-overview", BRANCH) is None
+    assert wiki_storage.read_page(OWNER, REPO, RT, LANG,
+                                  "api-reference", BRANCH)
+    ids = [p["id"] for p in job.wiki_structure["pages"]]
+    assert "architecture-overview" not in ids     # no poisoned state
+    assert job.pages_total == job.pages_completed == 3
+
+
+async def test_phase5_skip_path_restores_orphaned_page_to_structure(
+        tmp_wiki_root, llm_stub, monkeypatch, tmp_path):
+    """codex round-4: page saved to disk but process crashed before the
+    manifest save → on resume the skip path must upsert wiki_structure and
+    cross-cutting membership, or the page stays orphaned from navigation."""
+    from api import wiki_llm, wiki_storage
+    big = "# Done\n\n" + "existing synthesis content\n" * 200
+    for pid in ("architecture-overview", "api-reference",
+                "business-flows", "data-aggregation-patterns"):
+        wiki_storage.save_page(OWNER, REPO, RT, LANG, page_id=pid,
+                               content=big, branch=BRANCH)
+
+    async def fake(provider, model, prompt, cwd=None, **kw):
+        return "# Synth\n\n" + "long line of synthesis content\n" * 150
+
+    monkeypatch.setattr(wiki_llm, "call_llm", fake)
+    job = _synth_job(tmp_wiki_root)          # wiki_structure starts EMPTY
+    await wiki_llm.generate_cross_references(
+        "j-synth", job, analysis_report="", request=_Req(),
+        callgraph={}, page_catalog={}, repo_path=str(tmp_path))
+
+    ids = [p["id"] for p in job.wiki_structure["pages"]]
+    # business-flows restores even though callgraph={} (empty) this pass.
+    for pid in ("architecture-overview", "api-reference",
+                "business-flows", "data-aggregation-patterns"):
+        assert pid in ids, pid                       # restored to structure
+        assert job.pages[pid].status == "completed"
+    cc = next(s for s in job.wiki_structure.get("sections") or []
+              if s["id"] == "section-cross-cutting")
+    assert "architecture-overview" in cc["pages"]

@@ -1313,11 +1313,14 @@ def list_all_wikis() -> List[Dict[str, Any]]:
 AUDIT_MIN_CHARS_BY_TIER = {"large": 3000, "medium": 800, "small": 400}
 AUDIT_MIN_PAGE_CHARS = 400
 
-# Large-tier wikis owe these Phase 5 synthesis pages. They are appended to
-# the manifest only WHEN generated, so a module that never reached Phase 5
-# would otherwise be invisible to the audit (user-reported blind spot).
-AUDIT_REQUIRED_SYNTHESIS = ("architecture-overview", "api-reference",
-                            "business-flows", "data-aggregation-patterns")
+# Large-tier wikis owe the UNCONDITIONAL Phase 5 synthesis pages. They are
+# appended to the manifest only WHEN generated, so a module that never
+# reached Phase 5 would otherwise be invisible to the audit (user-reported
+# blind spot). business-flows (gated on a non-empty callgraph) and
+# data-aggregation-patterns (best-effort, failure contained) can be
+# LEGITIMATELY absent — demanding them would spin futile backfills, so the
+# audit only requires the two the pipeline always attempts.
+AUDIT_REQUIRED_SYNTHESIS = ("architecture-overview", "api-reference")
 
 
 def audit_missing_pages(repo_key: str,

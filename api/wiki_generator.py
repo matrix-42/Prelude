@@ -318,7 +318,12 @@ def _save_page_md(job: WikiJob, page_id: str, content: str):
             subfolder=getattr(job, "subfolder", ""),
         )
     except Exception as e:
+        # Re-raise: a swallowed write failure here lets every caller record
+        # the page as completed while nothing landed on disk (codex round-2).
+        # All call sites have per-page containment; disk problems surface as
+        # failed pages that the completion audit retries.
         logger.error(f"Failed to save page {page_id}: {e}")
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -692,17 +697,30 @@ async def run_wiki_generation(job_id: str, request: WikiGenerateRequest):
                     # Phase 6 handle their own idempotency (missing synthesis
                     # pages and absent revised.marker files, respectively).
                     if completed_count >= total_pages:
-                        required_synthesis = {
-                            "architecture-overview", "api-reference",
-                            "business-flows", "data-aggregation-patterns",
-                        }
+                        # Only the UNCONDITIONAL Phase 5 pages are owed
+                        # (large tier): business-flows is gated on a
+                        # non-empty callgraph and data-aggregation is
+                        # best-effort — demanding them here forced complete
+                        # wikis with a legitimately-absent flows page to
+                        # re-enter Phase 5 on every resume. Mirrors
+                        # wiki_storage.AUDIT_REQUIRED_SYNTHESIS.
+                        required_synthesis = (
+                            {"architecture-overview", "api-reference"}
+                            if job.tier == "large" else set()
+                        )
                         present_ids = {p["id"] for p in wiki_structure.get("pages", [])}
                         missing_synth = required_synthesis - present_ids
                         # Also check whether Phase 6 has touched every
                         # non-synthesis page (presence of revised.marker).
+                        # Exclusion uses ALL synthesis ids (none of them get
+                        # revise markers) — not just the owed subset above.
+                        all_synthesis = {
+                            "architecture-overview", "api-reference",
+                            "business-flows", "data-aggregation-patterns",
+                        }
                         unmarked = [
                             p["id"] for p in wiki_structure.get("pages", [])
-                            if p["id"] not in required_synthesis
+                            if p["id"] not in all_synthesis
                             and not wiki_storage.has_revised_marker(
                                 job.owner, job.repo, job.repo_type, job.language, p["id"],
                                 getattr(job, "branch", None), getattr(job, "subfolder", ""),

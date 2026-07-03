@@ -601,6 +601,35 @@ async def deep_generate_page(
 CROSS_CUTTING_SECTION_ID = "section-cross-cutting"
 
 
+_SYNTH_TITLES = {
+    "architecture-overview": "Architecture Overview",
+    "api-reference": "API Reference",
+    "business-flows": "Business Flows",
+    "data-aggregation-patterns": "Data Aggregation Patterns",
+}
+
+
+def _upsert_structure_page(job, page_id: str, title: str, content: str,
+                           insert_first: bool = False) -> None:
+    """Insert the synthesis page into wiki_structure, or refresh the CONTENT
+    of an entry that already exists (stale from a prior failed pass) —
+    append-only left retried pages carrying their old stub in memory."""
+    for p in job.wiki_structure["pages"]:
+        if p["id"] == page_id:
+            p["content"] = content
+            return
+    entry = {
+        "id": page_id, "title": title, "content": content,
+        "filePaths": [], "importance": "high",
+        "relatedPages": ([p["id"] for p in job.wiki_structure["pages"][1:5]]
+                         if insert_first else []),
+    }
+    if insert_first:
+        job.wiki_structure["pages"].insert(0, entry)
+    else:
+        job.wiki_structure["pages"].append(entry)
+
+
 def _attach_to_cross_cutting(job, page_id: str) -> None:
     """Ensure the manifest has a 'Cross-cutting' section claiming this synthesis page.
 
@@ -646,17 +675,23 @@ async def generate_cross_references(
             getattr(job, "branch", None), getattr(job, "subfolder", ""),
         )
         if existing and len(existing) >= MIN_PAGE_CHARS:
-            # Ensure it's tracked in job state (in case this is a resume).
+            # Restore FULL state, not just job.pages: a crash between the
+            # page save and the manifest save leaves the page on disk but
+            # absent from wiki_structure — skipping without upserting would
+            # orphan it from navigation forever (codex round-4).
+            title = next(
+                (p.get("title", synth_id) for p in job.wiki_structure["pages"] if p["id"] == synth_id),
+                _SYNTH_TITLES.get(synth_id, synth_id),
+            )
+            _upsert_structure_page(
+                job, synth_id, title, existing,
+                insert_first=(synth_id == "architecture-overview"))
             if synth_id not in job.pages:
-                # Look up title from wiki_structure if present.
-                title = next(
-                    (p.get("title", synth_id) for p in job.wiki_structure["pages"] if p["id"] == synth_id),
-                    synth_id,
-                )
                 job.pages[synth_id] = PageStatus(
                     page_id=synth_id, title=title,
                     status="completed", content=existing,
                 )
+            _attach_to_cross_cutting(job, synth_id)
             logger.info(f"[{job_id}] Skipping already-present synthesis page: {synth_id}")
             return True
         return False
@@ -687,110 +722,130 @@ async def generate_cross_references(
     # Architecture Overview
     arch_page_id = "architecture-overview"
     if not _synth_already_done(arch_page_id):
-        job.current_step = "Generating Architecture Overview"
-        job.updated_at = __import__('time').time()
-        arch_template = wiki_prompts.load("arch_overview")
-        arch_prompt = arch_template.format(
-            project_title=job.wiki_structure["title"],
-            page_summaries='\n'.join(page_summaries),
-            callgraph_summary=callgraph_summary or "(No callgraph data)",
-            page_catalog=catalog_text or "(No page catalog)",
-            language_name=get_language_name(request.language),
-        )
-        arch_content = await call_llm(request.provider, request.model, append_guidance(arch_prompt, job.guidance), cwd=repo_path)
+        try:
+            job.current_step = "Generating Architecture Overview"
+            job.updated_at = __import__('time').time()
+            arch_template = wiki_prompts.load("arch_overview")
+            arch_prompt = arch_template.format(
+                project_title=job.wiki_structure["title"],
+                page_summaries='\n'.join(page_summaries),
+                callgraph_summary=callgraph_summary or "(No callgraph data)",
+                page_catalog=catalog_text or "(No page catalog)",
+                language_name=get_language_name(request.language),
+            )
+            arch_content = await call_llm(request.provider, request.model, append_guidance(arch_prompt, job.guidance), cwd=repo_path)
 
-        # Only append to wiki_structure if not already present.
-        if not any(p["id"] == arch_page_id for p in job.wiki_structure["pages"]):
-            job.wiki_structure["pages"].insert(0, {
-                "id": arch_page_id,
-                "title": "Architecture Overview",
-                "content": arch_content,
-                "filePaths": [],
-                "importance": "high",
-                "relatedPages": [p["id"] for p in job.wiki_structure["pages"][1:5]],
-            })
-        job.pages[arch_page_id] = PageStatus(
-            page_id=arch_page_id, title="Architecture Overview",
-            status="completed", content=arch_content
-        )
-        job.pages_total += 1
-        job.pages_completed += 1
-        _attach_to_cross_cutting(job, arch_page_id)
-        _save_page_md(job, arch_page_id, arch_content)
-        _save_manifest(job)
-        logger.info(f"[{job_id}] Architecture Overview generated: {len(arch_content)} chars")
+            # Save FIRST (floor-validates) — a refused stub must leave no
+            # trace in wiki_structure/pages/counters (codex: poisoned state).
+            _save_page_md(job, arch_page_id, arch_content)
+            _upsert_structure_page(job, arch_page_id, "Architecture Overview",
+                                   arch_content, insert_first=True)
+            job.pages[arch_page_id] = PageStatus(
+                page_id=arch_page_id, title="Architecture Overview",
+                status="completed", content=arch_content
+            )
+            job.pages_total += 1
+            job.pages_completed += 1
+            _attach_to_cross_cutting(job, arch_page_id)
+            _save_manifest(job)
+            logger.info(f"[{job_id}] Architecture Overview generated: {len(arch_content)} chars")
+        except (RateLimitError, RetryableError):
+            raise  # quota wall pauses the JOB — never costs a page
+        except Exception as e:
+            # Contained: one bad synthesis page must not abort the
+            # module and starve the pages after it (live finding:
+            # common lost business-flows + data-aggregation when
+            # api-reference came back below the size floor,
+            # 2026-07-02). The completion audit / next resume
+            # retries it.
+            logger.error(f"[{job_id}] synthesis page {arch_page_id} "
+                         f"failed; continuing: {e}")
 
     # API Reference
     api_page_id = "api-reference"
     if not _synth_already_done(api_page_id):
-        job.current_step = "Generating API Reference"
-        job.updated_at = __import__('time').time()
+        try:
+            job.current_step = "Generating API Reference"
+            job.updated_at = __import__('time').time()
 
-        endpoint_lines = [line.strip() for line in analysis_report.split('\n')
-                          if re.match(r'\s*(GET|POST|PUT|DELETE|PATCH|ANY)\s+/', line)]
-        endpoint_list = '\n'.join(endpoint_lines) if endpoint_lines else "No REST endpoints found in analysis."
+            endpoint_lines = [line.strip() for line in analysis_report.split('\n')
+                              if re.match(r'\s*(GET|POST|PUT|DELETE|PATCH|ANY)\s+/', line)]
+            endpoint_list = '\n'.join(endpoint_lines) if endpoint_lines else "No REST endpoints found in analysis."
 
-        api_template = wiki_prompts.load("api_reference")
-        api_prompt = api_template.format(
-            endpoint_list=endpoint_list,
-            language_name=get_language_name(request.language),
-        )
-        api_content = await call_llm(request.provider, request.model, append_guidance(api_prompt, job.guidance), cwd=repo_path)
+            api_template = wiki_prompts.load("api_reference")
+            api_prompt = api_template.format(
+                endpoint_list=endpoint_list,
+                language_name=get_language_name(request.language),
+            )
+            api_content = await call_llm(request.provider, request.model, append_guidance(api_prompt, job.guidance), cwd=repo_path)
 
-        if not any(p["id"] == api_page_id for p in job.wiki_structure["pages"]):
-            job.wiki_structure["pages"].append({
-                "id": api_page_id,
-                "title": "API Reference",
-                "content": api_content,
-                "filePaths": [],
-                "importance": "high",
-                "relatedPages": [],
-            })
-        job.pages[api_page_id] = PageStatus(
-            page_id=api_page_id, title="API Reference",
-            status="completed", content=api_content
-        )
-        job.pages_total += 1
-        job.pages_completed += 1
-        _attach_to_cross_cutting(job, api_page_id)
-        _save_page_md(job, api_page_id, api_content)
-        _save_manifest(job)
-        logger.info(f"[{job_id}] API Reference generated: {len(api_content)} chars")
+            _save_page_md(job, api_page_id, api_content)   # save-first
+            _upsert_structure_page(job, api_page_id, "API Reference",
+                                   api_content)
+            job.pages[api_page_id] = PageStatus(
+                page_id=api_page_id, title="API Reference",
+                status="completed", content=api_content
+            )
+            job.pages_total += 1
+            job.pages_completed += 1
+            _attach_to_cross_cutting(job, api_page_id)
+            _save_manifest(job)
+            logger.info(f"[{job_id}] API Reference generated: {len(api_content)} chars")
+        except (RateLimitError, RetryableError):
+            raise  # quota wall pauses the JOB — never costs a page
+        except Exception as e:
+            # Contained: one bad synthesis page must not abort the
+            # module and starve the pages after it (live finding:
+            # common lost business-flows + data-aggregation when
+            # api-reference came back below the size floor,
+            # 2026-07-02). The completion audit / next resume
+            # retries it.
+            logger.error(f"[{job_id}] synthesis page {api_page_id} "
+                         f"failed; continuing: {e}")
 
     # Business Flows
     flows_page_id = "business-flows"
-    if callgraph_summary and not _synth_already_done(flows_page_id):
-        job.current_step = "Generating Business Flows"
-        job.updated_at = __import__('time').time()
-        flows_template = wiki_prompts.load("business_flows")
-        flows_prompt = flows_template.format(
-            project_title=job.wiki_structure["title"],
-            page_summaries='\n'.join(page_summaries),
-            callgraph_summary=callgraph_summary,
-            page_catalog=catalog_text,
-            language_name=get_language_name(request.language),
-        )
-        flows_content = await call_llm(request.provider, request.model, append_guidance(flows_prompt, job.guidance), cwd=repo_path)
+    # Restore-check FIRST: _synth_already_done re-attaches a disk-present
+    # page to structure/navigation even when the callgraph is empty this
+    # pass (codex round-5 — the old order orphaned it); generation itself
+    # still requires a callgraph.
+    if not _synth_already_done(flows_page_id) and callgraph_summary:
+        try:
+            job.current_step = "Generating Business Flows"
+            job.updated_at = __import__('time').time()
+            flows_template = wiki_prompts.load("business_flows")
+            flows_prompt = flows_template.format(
+                project_title=job.wiki_structure["title"],
+                page_summaries='\n'.join(page_summaries),
+                callgraph_summary=callgraph_summary,
+                page_catalog=catalog_text,
+                language_name=get_language_name(request.language),
+            )
+            flows_content = await call_llm(request.provider, request.model, append_guidance(flows_prompt, job.guidance), cwd=repo_path)
 
-        if not any(p["id"] == flows_page_id for p in job.wiki_structure["pages"]):
-            job.wiki_structure["pages"].append({
-                "id": flows_page_id,
-                "title": "Business Flows",
-                "content": flows_content,
-                "filePaths": [],
-                "importance": "high",
-                "relatedPages": [],
-            })
-        job.pages[flows_page_id] = PageStatus(
-            page_id=flows_page_id, title="Business Flows",
-            status="completed", content=flows_content
-        )
-        job.pages_total += 1
-        job.pages_completed += 1
-        _attach_to_cross_cutting(job, flows_page_id)
-        _save_page_md(job, flows_page_id, flows_content)
-        _save_manifest(job)
-        logger.info(f"[{job_id}] Business Flows generated: {len(flows_content)} chars")
+            _save_page_md(job, flows_page_id, flows_content)   # save-first
+            _upsert_structure_page(job, flows_page_id, "Business Flows",
+                                   flows_content)
+            job.pages[flows_page_id] = PageStatus(
+                page_id=flows_page_id, title="Business Flows",
+                status="completed", content=flows_content
+            )
+            job.pages_total += 1
+            job.pages_completed += 1
+            _attach_to_cross_cutting(job, flows_page_id)
+            _save_manifest(job)
+            logger.info(f"[{job_id}] Business Flows generated: {len(flows_content)} chars")
+        except (RateLimitError, RetryableError):
+            raise  # quota wall pauses the JOB — never costs a page
+        except Exception as e:
+            # Contained: one bad synthesis page must not abort the
+            # module and starve the pages after it (live finding:
+            # common lost business-flows + data-aggregation when
+            # api-reference came back below the size floor,
+            # 2026-07-02). The completion audit / next resume
+            # retries it.
+            logger.error(f"[{job_id}] synthesis page {flows_page_id} "
+                         f"failed; continuing: {e}")
 
     # Data Aggregation Patterns page (Fix C)
     await _generate_data_aggregation_page(
@@ -845,11 +900,16 @@ async def _generate_data_aggregation_page(
         getattr(job, "branch", None), getattr(job, "subfolder", ""),
     )
     if existing and len(existing) >= MIN_PAGE_CHARS:
+        # Restore FULL state (structure + cross-cutting), mirroring
+        # _synth_already_done — see codex round-4 orphan scenario.
+        _upsert_structure_page(job, agg_page_id, "Data Aggregation Patterns",
+                               existing)
         if agg_page_id not in job.pages:
             job.pages[agg_page_id] = PageStatus(
                 page_id=agg_page_id, title="Data Aggregation Patterns",
                 status="completed", content=existing,
             )
+        _attach_to_cross_cutting(job, agg_page_id)
         logger.info(f"[{job_id}] Skipping already-present synthesis page: {agg_page_id}")
         return
 
@@ -885,19 +945,15 @@ async def _generate_data_aggregation_page(
 
     try:
         content = await call_llm(request.provider, request.model, append_guidance(prompt, job.guidance), cwd=repo_path)
+        _save_page_md(job, agg_page_id, content)   # save-first (floor guard)
+    except (RateLimitError, RetryableError):
+        raise  # quota wall pauses the JOB — never costs a page
     except Exception as e:
         logger.error(f"[{job_id}] Data Aggregation Patterns page generation failed: {e}")
         return
 
-    if not any(p["id"] == agg_page_id for p in job.wiki_structure["pages"]):
-        job.wiki_structure["pages"].append({
-            "id": agg_page_id,
-            "title": "Data Aggregation Patterns",
-            "content": content,
-            "filePaths": [],
-            "importance": "high",
-            "relatedPages": [],
-        })
+    _upsert_structure_page(job, agg_page_id, "Data Aggregation Patterns",
+                           content)
     job.pages[agg_page_id] = PageStatus(
         page_id=agg_page_id,
         title="Data Aggregation Patterns",
@@ -907,7 +963,6 @@ async def _generate_data_aggregation_page(
     job.pages_total += 1
     job.pages_completed += 1
     _attach_to_cross_cutting(job, agg_page_id)
-    _save_page_md(job, agg_page_id, content)
     _save_manifest(job)
     logger.info(f"[{job_id}] Data Aggregation Patterns page generated: {len(content)} chars")
 
@@ -969,6 +1024,8 @@ async def _revise_all_pages(
             key_facts[pid] = facts
             logger.info(f"[{job_id}] Extracted facts from {ps.title}: {len(facts)} chars")
             _round_cache_save(job, pid, "facts.md", facts)
+        except (RateLimitError, RetryableError):
+            raise  # quota wall pauses the JOB (resume re-enters Phase 6)
         except Exception as e:
             logger.warning(f"[{job_id}] Failed to extract facts from {ps.title}: {e}")
             key_facts[pid] = ""
@@ -1081,13 +1138,17 @@ async def _revise_all_pages(
         try:
             revised_content = await call_llm(request.provider, request.model, append_guidance(prompt, job.guidance), cwd=repo_path)
             if len(revised_content) > len(ps.content) * 0.8:  # Sanity check: revision shouldn't shrink page drastically
+                # Save FIRST — a write failure is contained below, and the
+                # in-memory page/manifest must keep the last SAVED content
+                # (codex round-3: mutating before save poisoned the manifest
+                # with an unsaved revision).
+                _save_page_md(job, pid, revised_content)
                 ps.content = revised_content
                 # Update in wiki_structure too
                 for p in job.wiki_structure["pages"]:
                     if p["id"] == pid:
                         p["content"] = revised_content
                         break
-                _save_page_md(job, pid, revised_content)
                 wiki_storage.touch_revised_marker(
                     job.owner, job.repo, job.repo_type, job.language, pid,
                     branch=getattr(job, "branch", None),
@@ -1097,6 +1158,8 @@ async def _revise_all_pages(
                 logger.info(f"[{job_id}] Revised {ps.title}: {len(revised_content)} chars (was {len(ps.content)})")
             else:
                 logger.warning(f"[{job_id}] Revision for {ps.title} was too short ({len(revised_content)} vs {len(ps.content)}), keeping original")
+        except (RateLimitError, RetryableError):
+            raise  # quota wall pauses the JOB (resume re-enters Phase 6)
         except Exception as e:
             logger.warning(f"[{job_id}] Failed to revise {ps.title}: {e}")
 
