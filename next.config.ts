@@ -60,23 +60,24 @@ const nextConfig: NextConfig = {
     return config;
   },
   async rewrites() {
+    // Single-ingress (docs/SINGLE_INGRESS_IMPL.md S1): the frontend is the
+    // one public origin; /api/* forwards to the backend.
+    //
+    // PRECEDENCE IS SUBTLE AND CONTRACTUAL (both failure modes observed
+    // live, 2026-07-03):
+    //  - plain rewrites (afterFiles tier) run AFTER static filesystem
+    //    routes but BEFORE dynamic routes. A naive /api/:path* here
+    //    hijacked the DYNAMIC token-injecting proxies
+    //    (/api/stats/[...path], /api/wiki/conflicts/[key]) -> UI 403s.
+    //  - a fallback-tier catch-all instead let the dynamic PAGE route
+    //    [owner]/[repo] swallow every 2-segment /api endpoint
+    //    (/api/quota, /api/jobs, ... rendered HTML).
+    // Resolution: keep the catch-all in the afterFiles tier so it beats
+    // dynamic pages, but EXCLUDE the two dynamic-proxy prefixes via
+    // path-to-regexp so their route handlers keep control. Static route
+    // handlers (audit, wiki/conflicts, wiki/filters, ...) win over this
+    // tier by filesystem precedence regardless.
     return [
-      {
-        source: '/api/wiki_cache/:path*',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki_cache/:path*`,
-      },
-      {
-        source: '/export/wiki/:path*',
-        destination: `${TARGET_SERVER_BASE_URL}/export/wiki/:path*`,
-      },
-      {
-        source: '/api/wiki_cache',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki_cache`,
-      },
-      {
-        source: '/local_repo/structure',
-        destination: `${TARGET_SERVER_BASE_URL}/local_repo/structure`,
-      },
       {
         source: '/api/auth/status',
         destination: `${TARGET_SERVER_BASE_URL}/auth/status`,
@@ -90,127 +91,18 @@ const nextConfig: NextConfig = {
         destination: `${TARGET_SERVER_BASE_URL}/lang/config`,
       },
       {
-        source: '/api/wiki/generate',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/generate`,
+        source: '/export/wiki/:path*',
+        destination: `${TARGET_SERVER_BASE_URL}/export/wiki/:path*`,
       },
       {
-        source: '/api/wiki/status/:job_id',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/status/:job_id`,
+        source: '/local_repo/structure',
+        destination: `${TARGET_SERVER_BASE_URL}/local_repo/structure`,
       },
       {
-        source: '/api/wiki/jobs/:job_id',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/jobs/:job_id`,
-      },
-      {
-        source: '/api/wiki/guidance',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/guidance`,
-      },
-      {
-        source: '/api/wiki/guidance/regenerate',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/guidance/regenerate`,
-      },
-      {
-        source: '/api/wiki/projects',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/projects`,
-      },
-      // Job-system endpoints (slices 8/12c/13a–14/15 from feat/job-system).
-      {
-        source: '/api/jobs',
-        destination: `${TARGET_SERVER_BASE_URL}/api/jobs`,
-      },
-      {
-        source: '/api/jobs/:job_id',
-        destination: `${TARGET_SERVER_BASE_URL}/api/jobs/:job_id`,
-      },
-      {
-        source: '/api/jobs/:job_id/events',
-        destination: `${TARGET_SERVER_BASE_URL}/api/jobs/:job_id/events`,
-      },
-      {
-        source: '/api/jobs/:job_id/cancel',
-        destination: `${TARGET_SERVER_BASE_URL}/api/jobs/:job_id/cancel`,
-      },
-      {
-        source: '/api/jobs/:job_id/resume',
-        destination: `${TARGET_SERVER_BASE_URL}/api/jobs/:job_id/resume`,
-      },
-      {
-        source: '/api/jobs/trigger/:job_type',
-        destination: `${TARGET_SERVER_BASE_URL}/api/jobs/trigger/:job_type`,
-      },
-      {
-        source: '/api/schedules',
-        destination: `${TARGET_SERVER_BASE_URL}/api/schedules`,
-      },
-      {
-        source: '/api/schedules/:job_type/:repo_key',
-        destination: `${TARGET_SERVER_BASE_URL}/api/schedules/:job_type/:repo_key`,
-      },
-      {
-        source: '/api/quota',
-        destination: `${TARGET_SERVER_BASE_URL}/api/quota`,
-      },
-      {
-        source: '/api/cron/preview',
-        destination: `${TARGET_SERVER_BASE_URL}/api/cron/preview`,
-      },
-      // Auto Correction toggle (conflict feedback loop). The SettingsMenu
-      // calls this GET/PUT from the browser; without a rewrite it would
-      // have to go cross-origin via backendHttpUrl(), which bakes the
-      // backend port into the client bundle and breaks whenever that port
-      // is stale (e.g. a test stack leaking into the shared .next cache).
-      {
-        source: '/api/settings/auto-correction',
-        destination: `${TARGET_SERVER_BASE_URL}/api/settings/auto-correction`,
-      },
-      // Phase 4 branch-as-identity endpoints. Without these the
-      // Next.js dev server returns 404 (it only handles the rewrite
-      // sources listed here), which surfaces in the FE as
-      // "Could not resolve the branch for this repository (status 404)"
-      // and similar opaque failures.
-      {
-        source: '/api/branch/canonical',
-        destination: `${TARGET_SERVER_BASE_URL}/api/branch/canonical`,
-      },
-      {
-        source: '/api/secrets/token',
-        destination: `${TARGET_SERVER_BASE_URL}/api/secrets/token`,
-      },
-      {
-        source: '/api/wiki/lookup/resolve',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/lookup/resolve`,
-      },
-      {
-        source: '/api/wiki/lookup/list',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/lookup/list`,
-      },
-      {
-        source: '/api/wiki/lookup/list/:key',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/lookup/list/:key`,
-      },
-      {
-        source: '/api/wiki/lookup/page/:key/:page_id',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/lookup/page/:key/:page_id`,
-      },
-      {
-        source: '/api/wiki/lookup/search/:key',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/lookup/search/:key`,
-      },
-      {
-        source: '/api/wiki/skill-package/:key',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/skill-package/:key`,
-      },
-      {
-        source: '/api/wiki/pages-zip/:key',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/pages-zip/:key`,
-      },
-      {
-        source: '/api/wiki/filters',
-        destination: `${TARGET_SERVER_BASE_URL}/api/wiki/filters`,
-      },
-      {
-        source: '/api/processed_projects',
-        destination: `${TARGET_SERVER_BASE_URL}/api/processed_projects`,
+        // Catch-all for every current AND future backend /api route,
+        // minus the dynamic app-router proxy prefixes (see above).
+        source: '/api/:path((?!stats/|stats$|wiki/conflicts/).*)',
+        destination: `${TARGET_SERVER_BASE_URL}/api/:path`,
       },
     ];
   },

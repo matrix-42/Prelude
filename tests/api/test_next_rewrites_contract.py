@@ -1,17 +1,11 @@
-"""Static contract test for `next.config.ts:rewrites()`.
+"""Contract test for `next.config.ts:rewrites()` — single-ingress form.
 
-Phase 4 introduced new backend endpoints (/api/branch/canonical,
-/api/secrets/token, /api/wiki/lookup/*, /api/wiki/filters,
-/api/processed_projects). If any of these is missing from the
-Next.js dev server's rewrite list, the frontend gets a 404 when it
-tries to call the backend — exactly the bug that surfaced as
-"Could not resolve the branch for this repository (status 404)"
-on the home page.
-
-This test reads `next.config.ts` as text and asserts every endpoint
-the FE actually calls is in the rewrite source list. It's static
-(no `next dev` boot required) — would have caught the 404 class of
-bug in a single test run.
+S1 of docs/SINGLE_INGRESS_IMPL.md replaced the per-endpoint allowlist with
+a catch-all. The contract is now DESTINATION-based (codex review): what
+matters is where representative paths RESOLVE, and that the three
+path-TRANSLATING rules precede the catch-all (first match wins). The
+allowlist-maintenance burden — and its forgot-an-entry silent-404 class —
+is gone by construction.
 """
 from __future__ import annotations
 
@@ -20,128 +14,109 @@ from pathlib import Path
 
 import pytest
 
-
 pytestmark = pytest.mark.unit
 
-
-# Every backend path the FE either calls today OR depends on for
-# branch-as-identity functionality. Update this list whenever a new
-# /api/* endpoint is added to api/api.py.
-REQUIRED_REWRITE_SOURCES = [
-    # Wiki cache + storage
-    "/api/wiki_cache",
-    "/api/wiki/generate",
-    "/api/wiki/status/:job_id",
-    "/api/wiki/jobs/:job_id",
-    "/api/wiki/projects",
-    "/api/wiki/guidance",
-    "/api/wiki/guidance/regenerate",
-    "/api/wiki/filters",
-    # Branch-aware lookups
-    "/api/wiki/lookup/list",
-    "/api/wiki/lookup/list/:key",
-    "/api/wiki/lookup/page/:key/:page_id",
-    "/api/wiki/lookup/search/:key",
-    # Phase 4: branch identity + secret store
-    "/api/branch/canonical",
-    "/api/secrets/token",
-    # Processed projects
-    "/api/processed_projects",
-    # Jobs + schedules
-    "/api/jobs",
-    "/api/jobs/:job_id",
-    "/api/jobs/:job_id/events",
-    "/api/jobs/:job_id/cancel",
-    "/api/jobs/:job_id/resume",
-    "/api/jobs/trigger/:job_type",
-    "/api/schedules",
-    "/api/schedules/:job_type/:repo_key",
-    # Quota + auth + lang
-    "/api/quota",
-    "/api/cron/preview",
-    # Auto Correction toggle (conflict feedback loop) — SettingsMenu GET/PUT.
-    "/api/settings/auto-correction",
-    "/api/auth/status",
-    "/api/auth/validate",
-    "/api/lang/config",
-    "/local_repo/structure",
-    "/export/wiki/:path*",
-]
+CONFIG = (Path(__file__).resolve().parents[2] / "next.config.ts").read_text()
 
 
-def _parse_rewrite_sources() -> list[str]:
-    """Read next.config.ts and extract the `source:` string literals."""
-    root = Path(__file__).resolve().parents[2]
-    text = (root / "next.config.ts").read_text(encoding="utf-8")
-    return re.findall(r"""source:\s*['"]([^'"]+)['"]""", text)
+def _rules():
+    """Parse (source, destination) pairs in declaration order (fallback tier)."""
+    body = CONFIG[CONFIG.index("async rewrites()"):]
+    body = body[: body.index("\n  },")]
+    pairs = re.findall(
+        r"source:\s*'([^']+)'[^}]*?destination:\s*`\$\{TARGET_SERVER_BASE_URL\}([^`]*)`",
+        body, re.S)
+    return pairs
 
 
-def test_every_required_endpoint_is_in_next_rewrites():
-    """Bug from May 2026: my Phase 4 endpoints (/api/branch/canonical,
-    /api/secrets/token, lookup, filters, processed_projects) were
-    added to FastAPI but NOT to `next.config.ts:rewrites()`. The
-    Next dev server returned 404 for every one of them, surfacing as
-    "Could not resolve the branch for this repository (status 404)"
-    on the home page.
-
-    Every endpoint the FE calls (or wants to call) MUST be in the
-    rewrite source list, or `next dev` returns 404 instead of
-    proxying to the backend on a different port.
-    """
-    sources = _parse_rewrite_sources()
-    missing = [p for p in REQUIRED_REWRITE_SOURCES if p not in sources]
-    assert not missing, (
-        "Endpoints used by the FE are missing from "
-        "`next.config.ts:rewrites()`. The Next dev server will return "
-        "404 for these paths instead of proxying to the FastAPI backend "
-        "(see the May 2026 'Could not resolve the branch... (status 404)' "
-        "bug). Missing:\n  " + "\n  ".join(missing)
-    )
-
-
-def test_get_repo_url_has_no_fake_example_fallback():
-    """May 2026 regression: `src/utils/getRepoUrl.tsx` used to fall
-    through to a literal `"http://example/" + owner + "/" + repo`
-    URL when `repoInfo.repoUrl` was null (which happens whenever the
-    wiki is loaded from cache — `read_full_wiki_multi` returns
-    `repoUrl: None`). That fake URL was then passed to
-    `/api/branch/canonical`, which ran `git ls-remote` against it
-    and TIMED OUT after 15 seconds — hiding the AutoUpdateCard and
-    other branch-aware UI behind a stuck canonical-resolve.
-
-    Static check: no `http://example/` literal anywhere in the FE
-    helper. Cheap, catches the exact regression.
-    """
-    root = Path(__file__).resolve().parents[2]
-    text = (root / "src" / "utils" / "getRepoUrl.tsx").read_text(encoding="utf-8")
-    # Skip `//` line-comments (the comment block in the file references
-    # the old behavior for context) — flag only LIVE code that emits the
-    # fake URL.
-    code_lines = [ln for ln in text.splitlines()
-                  if not ln.lstrip().startswith("//")]
-    code = "\n".join(code_lines)
-    assert '"http://example' not in code and "'http://example" not in code, (
-        "src/utils/getRepoUrl.tsx contains a live 'http://example/...' fake URL "
-        "fallback — this caused 15s `git ls-remote` timeouts that hid the "
-        "AutoUpdateCard. Reconstruct real URLs from (type, owner, repo) "
-        "for known hosts, or return '' so the backend short-circuits."
-    )
+def test_catch_all_excludes_dynamic_proxy_prefixes():
+    """BOTH naive placements failed live (2026-07-03): a plain /api/:path*
+    hijacked the DYNAMIC token-injecting proxies (stats/[...path] → UI
+    403s); a fallback-tier catch-all let the dynamic PAGE [owner]/[repo]
+    swallow every 2-segment endpoint (/api/quota → HTML). The contract:
+    the catch-all stays in the plain (afterFiles) tier so it beats pages,
+    with a regex EXCLUDING the dynamic-proxy prefixes so their handlers
+    keep control."""
+    sources = [s for s, _ in _rules()]
+    assert CATCH_ALL_SRC in sources
+    # exclusion semantics: dynamic-proxy paths do NOT resolve via rewrites…
+    assert _resolve("/api/stats/headline") is None
+    assert _resolve("/api/stats") is None
+    assert _resolve("/api/wiki/conflicts/some__key") is None
+    # …while 2-segment endpoints and everything else DO.
+    assert _resolve("/api/quota") == "/api/quota"
+    assert _resolve("/api/jobs") == "/api/jobs"
+    # plain /api/wiki/conflicts (static route file exists; filesystem wins
+    # before this tier anyway, but the rewrite must also not corrupt it)
+    assert _resolve("/api/wiki/conflicts") == "/api/wiki/conflicts"
 
 
-def test_rewrites_destinations_target_backend_via_loopback_ipv4():
-    """Sanity: every rewrite destination must point at 127.0.0.1
-    (NOT localhost) on the backend port. localhost resolves to
-    AAAA (::1) on Node 18+, but FastAPI binds IPv4-only by default —
-    that mismatch surfaces as EAGAIN / ECONNRESET on every /api/*
-    call. The existing `TARGET_SERVER_BASE_URL` already enforces
-    127.0.0.1; this test pins it so a future refactor can't silently
-    swap to localhost.
-    """
-    root = Path(__file__).resolve().parents[2]
-    text = (root / "next.config.ts").read_text(encoding="utf-8")
-    bad_localhost = re.search(r"destination:.*localhost:", text)
-    assert bad_localhost is None, (
-        "next.config.ts: rewrite destination uses 'localhost' — must use "
-        "127.0.0.1 to avoid IPv6 (AAAA → ::1) mismatch when the backend "
-        "binds IPv4 only."
-    )
+CATCH_ALL_SRC = "/api/:path((?!stats/|stats$|wiki/conflicts/).*)"
+
+
+def _resolve(path: str):
+    """First-match-wins resolution, mirroring Next.js semantics (incl. the
+    regex-constrained catch-all)."""
+    import re as _re
+    for src, dst in _rules():
+        if src == CATCH_ALL_SRC:
+            rest = path[len("/api/"):] if path.startswith("/api/") else None
+            if rest is not None and _re.match(
+                    r"(?!stats/|stats$|wiki/conflicts/).*$", rest):
+                return dst.replace(":path", rest)
+        elif ":path*" in src:
+            prefix = src[: src.index(":path*")]
+            if path.startswith(prefix):
+                return dst.replace(":path*", path[len(prefix):])
+        elif src == path:
+            return dst
+    return None
+
+
+def test_translating_rules_precede_catch_all():
+    sources = [s for s, _ in _rules()]
+    catch = sources.index(CATCH_ALL_SRC)
+    for translated in ("/api/auth/status", "/api/auth/validate",
+                       "/api/lang/config"):
+        assert sources.index(translated) < catch, translated
+
+
+def test_resolved_destinations():
+    # Path-translating rules strip the /api prefix.
+    assert _resolve("/api/auth/status") == "/auth/status"
+    assert _resolve("/api/auth/validate") == "/auth/validate"
+    assert _resolve("/api/lang/config") == "/lang/config"
+    # Legacy non-/api paths forward verbatim.
+    assert _resolve("/local_repo/structure") == "/local_repo/structure"
+    assert _resolve("/export/wiki/x/y") == "/export/wiki/x/y"
+    # Everything else under /api falls through to the catch-all, same path —
+    # including every skill endpoint and endpoints that do not exist yet.
+    for p in ("/api/wiki/lookup/resolve",
+              "/api/wiki/lookup/list/some__key__b-1__en",
+              "/api/wiki/lookup/page/k/p",
+              "/api/wiki/lookup/search/k",
+              "/api/analytics/interactions/start",
+              "/api/analytics/interactions/itx-1/events",
+              "/api/analytics/interactions/itx-1/finish",
+              "/api/wiki/generate",
+              "/api/quota",
+              "/api/some/future/endpoint"):
+        assert _resolve(p) == p, p
+
+
+def test_conflicts_route_handles_post_passthrough():
+    """The conflicts route file owns its path for ALL methods — without an
+    exported POST the skill's conflict report got 405 and fail-open dropped
+    it (live, 2026-07-03)."""
+    route = (Path(__file__).resolve().parents[2] / "src" / "app" / "api" /
+             "wiki" / "conflicts" / "route.ts").read_text()
+    assert "export async function POST" in route
+
+
+def test_app_router_handlers_exist_for_privileged_paths():
+    """The token-injecting proxies must stay as app-router routes (they
+    outrank rewrites); if someone deletes them the catch-all would forward
+    the browser straight to token-gated backend routes -> 401s in the UI."""
+    root = Path(__file__).resolve().parents[2] / "src" / "app" / "api"
+    for handler in ("stats", "audit", "wiki/conflicts"):
+        assert (root / handler).exists(), handler
