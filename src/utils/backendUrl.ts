@@ -20,11 +20,3 @@ export function backendHttpUrl(): string {
   return `${window.location.protocol}//${window.location.hostname}:${PORT}`;
 }
 
-export function backendWsUrl(path = '/ws/chat'): string {
-  if (typeof window === 'undefined') {
-    // WS isn't really used server-side, but give a sane loopback fallback.
-    return `ws://localhost:${PORT}${path}`;
-  }
-  const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${wsProto}//${window.location.hostname}:${PORT}${path}`;
-}
