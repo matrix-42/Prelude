@@ -91,7 +91,6 @@
     "home": "Главная",
     "errorTitle": "Ошибка",
     "errorMessageDefault": "Пожалуйста, убедитесь, что ваш репозиторий существует и является публичным. Допустимые форматы: \"owner/repo\", \"https://github.com/owner/repo\", \"https://gitlab.com/owner/repo\", \"https://bitbucket.org/owner/repo\" или локальные пути вроде \"C:\\\\path\\\\to\\\\folder\" или \"/path/to/folder\".",
-    "embeddingErrorDefault": "Ошибка связана с системой встраивания документов для анализа репозитория. Проверьте конфигурацию модели встраивания, API-ключи и повторите попытку. Если проблема сохраняется, попробуйте сменить поставщика модели в настройках.",
     "backToHome": "Назад на главную",
     "exportWiki": "Экспортировать Wiki",
     "exportAsMarkdown": "Экспорт в Markdown",

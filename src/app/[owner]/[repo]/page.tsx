@@ -507,7 +507,6 @@ export default function RepoWikiPage() {
       setHasStoredToken(false);
     }
   }, [effectiveRepoKey]);
-  const [embeddingError, setEmbeddingError] = useState(false);
   const [wikiExistsOnDisk, setWikiExistsOnDisk] = useState(false);
   // Live requested-branch intent — a latest-value ref mirror, read ONLY by
   // async branch-mismatch guards (never for render output). Assigned in the
@@ -1193,7 +1192,6 @@ export default function RepoWikiPage() {
     setCurrentPageId(undefined);
     setGeneratedPages({});
     setError(null);
-    setEmbeddingError(false);
 
     await startBackendGeneration(forceRebuild, filterOverrides, token);
   }, [effectiveRepoInfo, language, branch, branchOverride, subfolder, subfolderOverride,
@@ -1426,7 +1424,6 @@ export default function RepoWikiPage() {
               setGeneratedPages(cachedData.generated_pages);
               setCurrentPageId(cachedStructure.pages.length > 0 ? cachedStructure.pages[0].id : undefined);
               setIsLoading(false);
-              setEmbeddingError(false);
               setLoadingMessage(undefined);
               // The eager mount-time useEffect already opens the modal
               // when `?intent=generate` is in the URL — no extra work
@@ -1801,11 +1798,7 @@ export default function RepoWikiPage() {
             </div>
             <p className="text-[var(--foreground)] text-sm mb-3">{error}</p>
             <p className="text-[var(--muted)] text-xs">
-              {embeddingError ? (
-                messages.repoPage?.embeddingErrorDefault || 'This error is related to the document embedding system used for analyzing your repository. Please verify your embedding model configuration, API keys, and try again. If the issue persists, consider switching to a different embedding provider in the model settings.'
-              ) : (
-                messages.repoPage?.errorMessageDefault || 'Please check that your repository exists and is public. Valid formats are "owner/repo", "https://github.com/owner/repo", "https://gitlab.com/owner/repo", "https://bitbucket.org/owner/repo", or local folder paths like "C:\\path\\to\\folder" or "/path/to/folder".'
-              )}
+              {messages.repoPage?.errorMessageDefault || 'Please check that your repository exists and is public. Valid formats are "owner/repo", "https://github.com/owner/repo", "https://gitlab.com/owner/repo", "https://bitbucket.org/owner/repo", or local folder paths like "C:\\path\\to\\folder" or "/path/to/folder".'}
             </p>
             <div className="mt-5">
               <Link
