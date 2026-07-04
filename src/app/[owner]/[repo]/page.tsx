@@ -1908,7 +1908,13 @@ export default function RepoWikiPage() {
                 <div className="mb-5">
                   <button
                     onClick={() => {
-                      setSkillServerUrl(backendHttpUrl());
+                      // Single-ingress (docs/SINGLE_INGRESS_IMPL.md S4):
+                      // default to the origin the browser ALREADY reached —
+                      // always correct by construction. The old default
+                      // (hostname + build-time NEXT_PUBLIC_BACKEND_PORT)
+                      // produced a wrong address on any port-remapped
+                      // deployment (e.g. container 8200→8001).
+                      setSkillServerUrl(window.location.origin);
                       setSkillModalOpen(true);
                     }}
                     className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 border border-[var(--border-color)] transition-colors"
