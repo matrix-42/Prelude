@@ -676,11 +676,9 @@ async def audit_backfill_sweep(store) -> int:
     # concurrently would race the generator's own writes (codex regression
     # review C2). Repair only quiescent wikis; an active job's OWN
     # completion audit repairs it when it finishes.
-    from api.job_model import JobStatus as _JS
-    active_keys = set()
-    for _st in (_JS.RUNNING, _JS.PENDING, _JS.RATE_LIMITED):
-        for _j in await store.list_jobs(status=_st, limit=500):
-            active_keys.add(_j.repo_key)
+    # Unbounded distinct-key query (no LIMIT) so no active wiki is ever
+    # missed by a paginated list (codex regression review C2 follow-up).
+    active_keys = await store.active_repo_keys()
     for key in await asyncio.to_thread(_disk_keys):
         if key in active_keys:
             logger.info(f"hygiene sweep: skipping {key} (active job)")

@@ -719,6 +719,21 @@ class JobStore:
             ).fetchall()
         return [_row_to_job(r) for r in rows]
 
+    async def active_repo_keys(self) -> set:
+        """Distinct repo_keys with a non-terminal (active) job — unbounded,
+        for the no-lost-pages hygiene sweep to skip wikis under active
+        generation (avoids the repair-vs-generate write race). Single
+        indexed SELECT DISTINCT; no LIMIT so no active wiki is ever missed."""
+        return await self._run(self._active_repo_keys_sync)
+
+    def _active_repo_keys_sync(self) -> set:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT repo_key FROM jobs "
+                "WHERE status IN ('PENDING','RUNNING','RATE_LIMITED')"
+            ).fetchall()
+        return {r["repo_key"] for r in rows}
+
     async def list_events(self, job_id: str, *, limit: int = 100) -> list[JobEvent]:
         return await self._run(self._list_events_sync, job_id, limit)
 
