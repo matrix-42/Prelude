@@ -9,6 +9,7 @@ services:
       context: .
       args:
         NEXT_PUBLIC_BACKEND_PORT: "8001"
+      PRELUDE_BIND_HOST: "127.0.0.1"
     image: prelude:local
     restart: unless-stopped
 
@@ -22,13 +23,13 @@ services:
       TZ: ${TZ:-America/Los_Angeles}
       PRELUDE_TIMEZONE: ${PRELUDE_TIMEZONE:-America/Los_Angeles}
 
-    # Published ports bind to PRELUDE_BIND_ADDR (default loopback). Set it to the
-    # host's internal IP only behind a firewall / trusted subnet.
-    #   3000 = team UI ; 8001 = backend API (skills POST /api/wiki/conflicts,
-    #   browser WebSocket, /api/diagnostics).
+    # Single ingress (docs/SINGLE_INGRESS_IMPL.md S6): ONE published port.
+    # 3000 serves the UI AND proxies /api/* to the backend, which binds
+    # loopback inside the container. Skills and browsers both use :3000.
+    # Binds to PRELUDE_BIND_ADDR (default loopback); set it to the host's
+    # internal IP only behind a firewall / trusted subnet.
     ports:
       - "${PRELUDE_BIND_ADDR:-127.0.0.1}:3000:3000"
-      - "${PRELUDE_BIND_ADDR:-127.0.0.1}:8001:8001"
 
     # All durable state (wikicache, jobs.db, clones, secret.key) on one volume.
     volumes:

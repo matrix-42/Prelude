@@ -48,16 +48,21 @@ if __name__ == "__main__":
             "(both load .env), or restore .env from .env.example."
         )
     port = int(_port_env)
+    # Single-ingress (docs/SINGLE_INGRESS_IMPL.md S6): bind is env-tunable so
+    # the container can bind the backend to loopback only (the co-located
+    # Next proxy is the sole public ingress). Default stays 0.0.0.0 for the
+    # dev stack and any host that publishes the backend directly.
+    host = os.environ.get("PRELUDE_BIND_HOST", "0.0.0.0")
 
     # Import the app here to ensure environment variables are set first
     from api.api import app
 
-    logger.info(f"Starting Streaming API on port {port}")
+    logger.info(f"Starting Streaming API on {host}:{port}")
 
     # Run the FastAPI app with uvicorn
     uvicorn.run(
         "api.api:app",
-        host="0.0.0.0",
+        host=host,
         port=port,
         reload=is_development,
         reload_excludes=["**/logs/*", "**/__pycache__/*", "**/*.pyc"] if is_development else None,

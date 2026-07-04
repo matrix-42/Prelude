@@ -118,7 +118,7 @@ RUN ln -sf /app/deploy/supervisord.conf /etc/supervisord.conf \
  && chown -R prelude:prelude /app/api/logs /home/prelude /app/web
 
 USER prelude
-EXPOSE 3000 8001
+EXPOSE 3000
 VOLUME ["/home/prelude/.prelude"]
 
 # Liveness only (cheap; independent of job progress so a 3-5h generation is

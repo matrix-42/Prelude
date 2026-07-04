@@ -28,7 +28,6 @@ pipeline {
     string(name: 'VOLUME_NAME',    defaultValue: 'prelude-data',   description: 'Docker NAMED volume for durable state (DevOps-managed; never deleted by this job)')
     string(name: 'BIND_ADDR',      defaultValue: '127.0.0.1',      description: 'Host interface to publish on (loopback by default; set to an internal IP only behind a firewall)')
     string(name: 'HTTP_PORT',      defaultValue: '3000',           description: 'Host port → container 3000 (UI)')
-    string(name: 'API_PORT',       defaultValue: '8001',           description: 'Host port → container 8001 (backend API)')
     string(name: 'MEM_LIMIT',      defaultValue: '6g',             description: 'Container memory cap')
     string(name: 'STOP_GRACE',     defaultValue: '45',             description: 'Seconds to wait for graceful shutdown (must exceed PRELUDE_SHUTDOWN_GRACE_SECONDS)')
     booleanParam(name: 'FORCE_REDEPLOY', defaultValue: false,      description: 'Redeploy even if jobs are in-flight (bypasses the safe_to_redeploy gate)')
@@ -59,7 +58,7 @@ pipeline {
           set -eu
           # Build context is the workspace (no host-specific path). The browser's
           # backend port is the CONTAINER-INTERNAL port (always 8001), not the
-          # host-published API_PORT — the Next server proxies /api internally.
+          # host-published port — the Next server proxies /api internally (single ingress).
           docker build --build-arg NEXT_PUBLIC_BACKEND_PORT=8001 \
             -t "${IMAGE}:${IMAGE_TAG}" .
         '''
@@ -72,8 +71,13 @@ pipeline {
           set -eu
           if docker ps --format '{{.Names}}' | grep -qx "${CONTAINER_NAME}"; then
             echo "Existing container running — checking safe_to_redeploy…"
-            DIAG=$(curl -fsS -H "X-Prelude-Diag-Token: ${PRELUDE_DIAG_TOKEN}" \
-                     "http://127.0.0.1:${API_PORT}/api/diagnostics" || echo '{}')
+            # Read from the CONTAINER-INTERNAL backend via docker exec — no
+            # host API port needed, so this works whether the existing
+            # container is the old two-port build or a new single-port one
+            # (single-ingress S6 transition-safety).
+            DIAG=$(docker exec "${CONTAINER_NAME}" curl -fsS \
+                     -H "X-Prelude-Diag-Token: ${PRELUDE_DIAG_TOKEN}" \
+                     "http://127.0.0.1:8001/api/diagnostics" || echo '{}')
             echo "$DIAG" | tr ',' '\\n' | grep -iE 'safe_to_redeploy|running|pending|active_total' || true
             if echo "$DIAG" | grep -q '"safe_to_redeploy": *true'; then
               echo "safe_to_redeploy=true → OK to replace."
@@ -116,8 +120,8 @@ pipeline {
               -e PRELUDE_DIAG_TOKEN \
               ${SECRET_KEY_OPT:+-e PRELUDE_SECRET_KEY} \
               -e TZ="${TZ:-America/Los_Angeles}" \
+              -e PRELUDE_BIND_HOST=127.0.0.1 \
               -p "${BIND_ADDR}:${HTTP_PORT}:3000" \
-              -p "${BIND_ADDR}:${API_PORT}:8001" \
               -v "${VOLUME_NAME}:/home/prelude/.prelude" \
               --log-opt max-size=20m --log-opt max-file=5 \
               --security-opt no-new-privileges:true \
@@ -141,17 +145,26 @@ pipeline {
       steps {
         sh '''
           set -eu
-          echo "Waiting for /health…"
+          echo "Waiting for backend (container-internal /health)…"
           for i in $(seq 1 40); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${API_PORT}/health" || true)
+            code=$(docker exec "${CONTAINER_NAME}" curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8001/health" || true)
             [ "$code" = "200" ] && { echo "healthy"; break; }
             sleep 3
             [ "$i" = "40" ] && { echo "FAILED: backend never became healthy"; docker logs --tail 50 "${CONTAINER_NAME}"; exit 1; }
           done
 
-          echo "DIAGNOSTICS:"
+          # Diagnostics THROUGH THE FRONTEND host port — proves the single
+          # ingress forwards /api to the (now loopback-only) backend.
+          echo "DIAGNOSTICS (via frontend :${HTTP_PORT}):"
           curl -fsS -H "X-Prelude-Diag-Token: ${PRELUDE_DIAG_TOKEN}" \
-            "http://127.0.0.1:${API_PORT}/api/diagnostics" | tee diagnostics.json; echo
+            "http://127.0.0.1:${HTTP_PORT}/api/diagnostics" | tee diagnostics.json; echo
+
+          echo "Backend port is NOT published (single ingress):"
+          if curl -s -o /dev/null --max-time 3 "http://127.0.0.1:8001/health"; then
+            echo "  WARNING: backend reachable on host :8001 — expected refused"
+          else
+            echo "  OK: host :8001 refused (backend is loopback-only in-container)"
+          fi
 
           echo "Claude credential authenticates inside the deployed container:"
           docker exec "${CONTAINER_NAME}" sh -lc 'printf "reply with one word: pong" | claude -p --output-format json --model sonnet' > claude_auth.json 2>&1 || true
