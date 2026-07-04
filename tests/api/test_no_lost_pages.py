@@ -511,6 +511,33 @@ async def test_phase5_skip_path_restores_orphaned_page_to_structure(
 # not orphan the holes; the next startup re-audits and enqueues.
 # ---------------------------------------------------------------------------
 
+async def test_startup_sweep_skips_active_job_wikis(hygiene_wiki, gen_store,
+                                               monkeypatch):
+    """codex regression C2: a wiki with a RUNNING/PENDING/RATE_LIMITED job
+    must NOT be repaired by the startup sweep — the executor may have
+    restarted its generation and concurrent writes would race."""
+    from api.jobs import generate_wiki as gw
+    from api.job_model import JobType, TriggerType, Priority, JobStatus
+    key, root = hygiene_wiki
+    dirty = root / "modules" / "m1" / "pages" / "page-1.md"
+    before = dirty.read_text()
+    assert "Here is the generated" in before        # known dirt present
+    job = await gen_store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=key,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider="claude-code-subscription",
+        params={"owner": OWNER, "repo": REPO, "repo_type": RT,
+                "language": LANG, "branch": BRANCH})
+    await gen_store.transition(job.job_id, JobStatus.RUNNING)  # ACTIVE
+    calls = []
+    real = gw.repair_page_hygiene
+    monkeypatch.setattr(gw, "repair_page_hygiene",
+                        lambda k: calls.append(k) or real(k))
+    await gw.audit_backfill_sweep(gen_store)
+    assert key not in calls                          # skipped
+    assert dirty.read_text() == before               # untouched
+
+
 async def test_startup_sweep_repairs_wikis_without_job_history(
         hygiene_wiki, gen_store):
     """Live gap (T1a, 2026-07-03): a wiki generated before the job store
@@ -722,6 +749,19 @@ def test_hygiene_closer_matches_opener_length(hygiene_wiki):
         "# P7\n\n" + "content line\n" * 40 + "````mermaid\nerDiagram\n")
     repair_page_hygiene(key)
     assert (mdir / "page-7.md").read_text().rstrip().endswith("````")
+
+
+def test_hygiene_retag_regex_no_hyphen_false_positive():
+    """Regression: mermaid types are bare or space+args; a hyphenated fence
+    language (```graph-tool, ```pie-chart-lib) must NOT be retagged (the old
+    \\b matched at the hyphen)."""
+    from api.jobs.generate_wiki import _MERMAID_TYPE_RE as R
+    for bad in ("graphql", "graphviz", "graph-tool", "pie-chart-lib",
+                "flowchartjs", "stateDiagram-x"):
+        assert not R.match(bad), bad
+    for good in ("graph TD", "sequenceDiagram", "flowchart LR",
+                 "pie showData", "stateDiagram-v2", "erDiagram"):
+        assert R.match(good), good
 
 
 def test_hygiene_retags_mistyped_mermaid_fences(hygiene_wiki):

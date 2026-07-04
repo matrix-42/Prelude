@@ -459,8 +459,13 @@ _DIAGRAM_INFOS = ("mermaid", "plantuml", "dot", "graphviz")
 # for info == "mermaid", so mistyped blocks display as raw text. Word-bounded
 # so ```graphql etc. never match.
 _MERMAID_TYPE_RE = __import__("re").compile(
+    # A mermaid diagram type is either bare ("sequenceDiagram") or followed
+    # by a space + args ("graph TD"). Require whitespace-or-end after the
+    # keyword — NOT \b, which also matches a hyphen and would mis-retag
+    # real fence languages like ```graph-tool / ```pie-chart-lib.
     r"^(sequenceDiagram|flowchart|graph|stateDiagram(?:-v2)?|erDiagram"
-    r"|classDiagram|gantt|pie|journey|mindmap|timeline)\b", __import__("re").I)
+    r"|classDiagram|gantt|pie|journey|mindmap|timeline)(?=\s|$)",
+    __import__("re").I)
 
 
 def _retag_mermaid_fences(lines):
@@ -666,7 +671,20 @@ async def audit_backfill_sweep(store) -> int:
         except OSError:
             return []
 
+    # Skip any wiki with an ACTIVE job: the executor may have already
+    # restarted a rescued generation at boot, and repairing its pages
+    # concurrently would race the generator's own writes (codex regression
+    # review C2). Repair only quiescent wikis; an active job's OWN
+    # completion audit repairs it when it finishes.
+    from api.job_model import JobStatus as _JS
+    active_keys = set()
+    for _st in (_JS.RUNNING, _JS.PENDING, _JS.RATE_LIMITED):
+        for _j in await store.list_jobs(status=_st, limit=500):
+            active_keys.add(_j.repo_key)
     for key in await asyncio.to_thread(_disk_keys):
+        if key in active_keys:
+            logger.info(f"hygiene sweep: skipping {key} (active job)")
+            continue
         try:
             await asyncio.to_thread(repair_page_hygiene, key)
         except Exception:
