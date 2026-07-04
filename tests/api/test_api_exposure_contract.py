@@ -67,3 +67,25 @@ async def test_diag_token_routes_reject_unauthenticated(client, monkeypatch):
 async def test_analytics_intake_is_open_but_validated(client):
     r = await client.post("/api/analytics/interactions/start", json={})
     assert r.status_code == 422                   # validated, NOT auth-gated
+
+
+def test_rate_limit_key_trusts_xff_only_from_loopback():
+    """Single-ingress S3 (codex anti-spoofing): behind the co-located Next
+    proxy all socket peers are loopback → key on the first XFF hop; a
+    DIRECT client cannot choose its own key by forging the header."""
+    from api.api import _client_ip_for_rate_limit
+
+    class Req:
+        def __init__(self, peer, xff=None):
+            class C: host = peer
+            self.client = C()
+            self.headers = {"x-forwarded-for": xff} if xff else {}
+
+    # LAST hop = what the trusted proxy appended (the real client); forged
+    # prepended entries cannot select the key.
+    assert _client_ip_for_rate_limit(
+        Req("127.0.0.1", "forged1, forged2, 10.0.0.9")) == "10.0.0.9"
+    assert _client_ip_for_rate_limit(Req("127.0.0.1", "8.8.8.8")) == "8.8.8.8"
+    assert _client_ip_for_rate_limit(Req("127.0.0.1")) == "127.0.0.1"
+    assert _client_ip_for_rate_limit(Req("203.0.113.7", "9.9.9.9")) == "203.0.113.7"
+    assert _client_ip_for_rate_limit(Req("::1", "8.8.8.8")) == "8.8.8.8"

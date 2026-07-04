@@ -2423,6 +2423,30 @@ def _get_analytics_store():
 _analytics_rate: Dict[str, tuple] = {}
 
 
+def _client_ip_for_rate_limit(request: Request) -> str:
+    """Rate-limit key behind the single-ingress frontend proxy.
+
+    Behind the co-located Next proxy every request's socket peer is
+    loopback, which would collapse ALL clients into one shared budget.
+    Trust X-Forwarded-For ONLY when the socket peer is loopback (the
+    trusted in-container / same-host proxy) and take the LAST hop: the
+    trusted proxy APPENDS the address it actually received the request
+    from, so the last entry is the real client no matter how many forged
+    entries the client prepended. (First-hop would be attacker-chosen
+    under append-style proxies — codex anti-spoofing review,
+    docs/SINGLE_INGRESS_IMPL.md S3.) A client talking to the backend
+    directly cannot spoof either: its socket peer is not loopback, so
+    the header is ignored entirely."""
+    peer = request.client.host if request.client else "unknown"
+    if peer in ("127.0.0.1", "::1", "localhost"):
+        xff = request.headers.get("x-forwarded-for")
+        if xff:
+            last = xff.split(",")[-1].strip()
+            if last:
+                return last
+    return peer
+
+
 def _analytics_intake_gate(request: Request, cost: int = 1) -> None:
     """503 when disabled; 429 (+Retry-After) over the per-IP EVENT budget.
 
@@ -2441,7 +2465,7 @@ def _analytics_intake_gate(request: Request, cost: int = 1) -> None:
                                    "600"))
     except ValueError:
         limit = 600
-    ip = request.client.host if request.client else "unknown"
+    ip = _client_ip_for_rate_limit(request)
     import time as _time
     window = int(_time.time() // 60)
     prev_window, count = _analytics_rate.get(ip, (window, 0))
