@@ -26,7 +26,7 @@ from api.faq_store import (
 
 pytestmark = pytest.mark.unit
 
-NOW = datetime(2026, 7, 3, 12, 0, 0, tzinfo=timezone.utc)
+NOW = datetime.now(timezone.utc)  # dynamic: frozen date expired live-tombstone windows mid-session
 CFG = FaqConfig()
 RK = "github__acme__shop__b-0011223344556677__en"
 
@@ -705,3 +705,25 @@ def test_publication_clears_conflict_ids_compare_and_clear(store):
     _publish(store, cid, cleared=("conflict",), cleared_cids=(5,))
     row = run(store.get_cluster(cid))
     assert json.loads(row["pending_conflict_ids"]) == [6]     # 6 arrived later
+
+
+def test_route1_respects_failed_gen_cooldown(store):
+    """LIFE finding: a hot cluster that keeps failing the citation gate must
+    not re-enter the Route-1 admission plan within the cooldown window."""
+    hot_failed = _seed_cluster(
+        store, slug="hot-unanswerable", freshness=20.0, uniq=4,
+        last_gen_attempt_at=(NOW - timedelta(days=2)).isoformat())
+    conn = sqlite3.connect(store._db_path)
+    conn.execute("UPDATE clusters SET failed_regens=3 WHERE id=?", (hot_failed,))
+    conn.commit(); conn.close()
+    fresh_hot = _seed_cluster(store, slug="fresh-hot", freshness=15.0, uniq=3)
+    plan = _admissions(store)
+    ids = [c.cluster_id for c in plan]
+    assert hot_failed not in ids            # cooldown holds
+    assert fresh_hot in ids                 # untainted candidate unaffected
+    # After the cooldown expires it may retry.
+    conn = sqlite3.connect(store._db_path)
+    conn.execute("UPDATE clusters SET last_gen_attempt_at=? WHERE id=?",
+                 ((NOW - timedelta(days=8)).isoformat(), hot_failed))
+    conn.commit(); conn.close()
+    assert hot_failed in [c.cluster_id for c in _admissions(store)]

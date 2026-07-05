@@ -903,10 +903,15 @@ class FAQStore:
         cooldown_cutoff = (
             now - timedelta(days=cfg.topup_retry_cooldown_days)).isoformat()
 
-        # Route 1 — absolute gate.
+        # Route 1 — absolute gate. The failed-gen cooldown applies here too
+        # (LIFE finding: hot-but-unanswerable questions retried the gate every
+        # run — attempt 9 observed — burning 2 LLM calls each; topup already
+        # had the cooldown, Route 1 lacked it).
         route1 = [r for r in latent
                   if r["freshness"] >= cfg.min_freshness
-                  and r["uniq_sessions_100d"] >= cfg.min_uniq_sessions]
+                  and r["uniq_sessions_100d"] >= cfg.min_uniq_sessions
+                  and not (r["failed_regens"] and r["last_gen_attempt_at"]
+                           and r["last_gen_attempt_at"] > cooldown_cutoff)]
         free = cfg.served_limit - served_count
         for r in route1:
             if free > 0:
