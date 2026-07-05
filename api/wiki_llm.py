@@ -138,6 +138,7 @@ async def call_llm(
     prompt: str,
     cwd: Optional[str] = None,
     effort: Optional[str] = None,
+    allowed_tools: Optional[list] = None,
 ) -> str:
     """
     Call the `claude -p` subprocess and return its text response.
@@ -147,6 +148,15 @@ async def call_llm(
     `asyncio.CancelledError` (from JobExecutor.cancel) actually frees the
     underlying `claude` process — `CancelledError` only interrupts the
     Python `await`, not the OS subprocess.
+
+    Tool surface (`allowed_tools`):
+    - None (default): the read-only wiki set — Read, Grep, Glob.
+    - [] : NO tools at all (emits `--tools ""`). Used by the FAQ merge call,
+      which must be pure text-in/JSON-out with no filesystem access
+      (docs/FAQ_DESIGN.md §7.1). Merely omitting --allowedTools is NOT
+      equivalent: the CLI would keep its default tool set enabled.
+    - non-empty list: passed through as the --allowedTools allowlist.
+    Write tools are never granted on any path (design invariant).
 
     Failure classification:
     - Output / exit-code matches a rate-limit signal → `RateLimitError`
@@ -172,8 +182,13 @@ async def call_llm(
         "claude", "-p",
         "--model", cli_model,
         "--output-format", "json",
-        "--allowedTools", "Read", "Grep", "Glob",
     ]
+    if allowed_tools is None:
+        cli_cmd.extend(["--allowedTools", "Read", "Grep", "Glob"])
+    elif len(allowed_tools) == 0:
+        cli_cmd.extend(["--tools", ""])   # verified: "" disables all tools
+    else:
+        cli_cmd.extend(["--allowedTools", *allowed_tools])
     if effort:
         cli_cmd.extend(["--effort", effort])
 

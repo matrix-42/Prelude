@@ -51,7 +51,7 @@ class JobType(str, Enum):
     # Global singleton job that reconciles reported wiki<->source conflicts
     # (see docs/CONFLICT_FEEDBACK_DESIGN.md). Keyed by a sentinel repo_key.
     CONFLICT_RECONCILE = "CONFLICT_RECONCILE"
-    # Future: FAQ_UPDATE
+    FAQ_MAINTENANCE = "FAQ_MAINTENANCE"
 
 
 class JobStatus(str, Enum):
@@ -453,6 +453,9 @@ GENERATE_WIKI_RELEVANT: frozenset[str] = frozenset({
 
 _RELEVANT_BY_TYPE: dict[JobType, frozenset[str]] = {
     JobType.GENERATE_WIKI: GENERATE_WIKI_RELEVANT,
+    # Repo-less global singleton: no param is identity-relevant, so any two
+    # concurrent triggers idempotency-collapse to one job (FAQ_DESIGN §3.1).
+    JobType.FAQ_MAINTENANCE: frozenset(),
 }
 
 

@@ -21,6 +21,7 @@ Spec: docs/MULTI_MODULE_DESIGN.md §3-5, §7-8
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Optional
@@ -87,6 +88,9 @@ LLM_CALL_COST_USD = 0.04          # calibrated avg
 # ---- discovery -------------------------------------------------------------
 
 
+
+logger = logging.getLogger(__name__)
+
 def count_source_files(root: Path,
                        nested_excludes: list[str] = NESTED_EXCLUDES) -> int:
     """Count pure-source files under root, pruning nested_excludes and
@@ -137,8 +141,18 @@ def discover_modules(
         hd = has_build_descriptor(child)
         if fc < min_files and not hd:
             continue
+        # A source dir named like a reserved synthetic module would collide
+        # with that subsystem's output dir under modules/ (FAQ_DESIGN §3.5).
+        # Suffix its module NAME (output path); display/path stay truthful.
+        from api.wiki_storage import RESERVED_SYNTHETIC_MODULES
+        _name = child.name.lower()
+        if _name in RESERVED_SYNTHETIC_MODULES:
+            logger.warning(f"discover_modules: source dir {child.name!r} "
+                           f"collides with a reserved module name — output "
+                           f"renamed to {_name}-src")
+            _name = f"{_name}-src"
         modules.append({
-            "name": child.name.lower(),
+            "name": _name,
             "display_name": child.name,
             "path": child.name,
             "file_count": fc,
@@ -169,6 +183,13 @@ def ensure_modules(
     ne = nested_excludes if nested_excludes is not None else NESTED_EXCLUDES
     fc = count_source_files(repo_path, ne)
     slug = _re.sub(r"[^a-z0-9_-]", "-", repo_name.lower()).strip("-") or "root"
+    from api.wiki_storage import RESERVED_SYNTHETIC_MODULES
+    if slug in RESERVED_SYNTHETIC_MODULES:
+        # A repo literally named "prelude-faq" must not claim the FAQ
+        # subsystem's output dir (S4R #6 — the synthetic-root path).
+        logger.warning(f"ensure_modules: repo slug {slug!r} is reserved — "
+                       f"using {slug}-src")
+        slug = f"{slug}-src"
     return [{
         "name": slug,
         "display_name": repo_name,

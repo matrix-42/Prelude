@@ -327,7 +327,8 @@ class JobScheduler:
         # (e.g. local_path for local repos) that the schedule row doesn't carry.
         # The global CONFLICT_RECONCILE job is repo-less (sentinel repo_key), so
         # skip enrichment — it derives each wiki's context per-conflict.
-        if sched.job_type.value != "CONFLICT_RECONCILE":
+        if sched.job_type.value not in ("CONFLICT_RECONCILE",
+                                        "FAQ_MAINTENANCE"):
             params = _enrich_scheduled_params(sched.repo_key, params)
 
         try:

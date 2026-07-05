@@ -63,6 +63,15 @@ Always proceed to step 3 as long as `pages/index.md` exists.
 
 ### 3. Read the index, then the matched pages in full
 
+**FAQ fast path (check FIRST).** If `pages/prelude-faq/index.md` exists, read
+it before walking the atlas: it lists real questions previously asked about
+this repo with source-verified answers. If one matches the user's question,
+open that FAQ page (`pages/prelude-faq/<slug>.md`), then VERIFY its
+`file:line` citations directly against the source before answering — FAQ
+answers cite source files only, never wiki pages. Report the page as
+`prelude-faq__<slug>` in step 4 like any other page. If nothing matches, fall
+through to the normal atlas walk below.
+
 `pages/index.md` is the cross-module atlas — scan it first to identify the
 relevant module(s). `pages/architecture-overview.md` gives the how-things-
 relate story and a Mermaid module-dependency diagram. Each module has its own

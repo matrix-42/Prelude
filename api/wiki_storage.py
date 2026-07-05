@@ -28,6 +28,13 @@ from typing import Dict, List, Optional, Any
 logger = logging.getLogger(__name__)
 
 
+# Synthetic modules OWNED BY SUBSYSTEMS, not generated from source. Every
+# scanner that treats modules/* as wiki content must skip these; the serving
+# layer (read_manifest / page endpoints / zips) deliberately does NOT — they
+# ship to skills like any other module. (docs/FAQ_DESIGN.md §3.5, codex O1.)
+RESERVED_SYNTHETIC_MODULES = frozenset({"prelude-faq"})
+
+
 def get_prelude_root() -> str:
     return os.path.expanduser(os.path.join("~", ".prelude"))
 
@@ -730,10 +737,16 @@ def read_manifest(
 
     repo_name = gen.get("init", {}).get("repo", owner)
     generated_at = (gen.get("git") or {}).get("generated_at")
+    # Combined sync signature (FAQ_DESIGN §3.6, codex A9): FAQ-only changes
+    # must move the signature or skills never re-sync FAQ artifacts. Kept
+    # SEPARATE from generated_at, which drives home-card freshness semantics.
+    faq_rev = (gen.get("faq") or {}).get("revision")
+    revision = f"{generated_at or ''}+faq:{faq_rev}" if faq_rev else generated_at
     return {
         "wiki_structure": {"id": repo_name, "title": repo_name, "pages": pages},
         "multi_module": True,
         "generated_at": generated_at,
+        "revision": revision,
     }
 
 
@@ -864,6 +877,8 @@ def read_page_sources(
     modules_dir = os.path.join(storage_dir, "modules")
     if os.path.isdir(modules_dir):
         for mod in sorted(os.listdir(modules_dir)):
+            if mod in RESERVED_SYNTHETIC_MODULES:
+                continue  # FAQ pages are never source-bearing (FAQ_DESIGN §3.5)
             mod_manifest = os.path.join(modules_dir, mod, "manifest.json")
             if not os.path.isfile(mod_manifest):
                 continue
@@ -972,6 +987,8 @@ def read_full_wiki_multi(
     record_modules = {m["name"]: m for m in gen.get("record", {}).get("modules", [])}
     if os.path.isdir(modules_dir):
         for mod_dir in sorted(os.listdir(modules_dir)):
+            if mod_dir in RESERVED_SYNTHETIC_MODULES:
+                continue  # FAQ renders via its own /faq view, not as a module
             mod_path = os.path.join(modules_dir, mod_dir)
             if not os.path.isdir(mod_path):
                 continue
@@ -1343,6 +1360,11 @@ def audit_missing_pages(repo_key: str,
         modules_root = os.path.join(root, "modules")
         if os.path.isdir(modules_root):
             for mod in sorted(os.listdir(modules_root)):
+                if mod in RESERVED_SYNTHETIC_MODULES:
+                    # FAQ pages are short by design and owned by FAQ_MAINTENANCE;
+                    # auditing them here would flag them as stubs and spawn
+                    # generate-wiki backfills (FAQ_DESIGN §3.5 Trap A, codex A7).
+                    continue
                 mdir = os.path.join(modules_root, mod)
                 if os.path.isdir(mdir):
                     manifest_dirs.append((mod, mdir))

@@ -51,7 +51,7 @@ if [ -f "$CONFIG_FILE" ]; then
 fi
 
 PRELUDE_SOURCE="${PRELUDE_SOURCE:-http://localhost:8001}"
-PRELUDE_SKILL_VERSION="${PRELUDE_SKILL_VERSION:-2.0.0}"
+PRELUDE_SKILL_VERSION="${PRELUDE_SKILL_VERSION:-2.1.0}"
 PRELUDE_ANALYTICS_ENABLED="${_ENV_ANALYTICS_ENABLED:-${PRELUDE_ANALYTICS_ENABLED:-1}}"
 PRELUDE_ANALYTICS_CONNECT_TIMEOUT_SECONDS="${PRELUDE_ANALYTICS_CONNECT_TIMEOUT_SECONDS:-1}"
 PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS="${PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS:-2}"
@@ -752,6 +752,7 @@ pull_file_source() {
     if [ -f "$SYNC_STATE_FILE" ]; then
         last_sig="$(awk -F'"' '/"source_sig"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
     fi
+    SYNC_SIG="$src_sig"   # visible to telemetry even on the no-change path
     if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && have_usable_cache; then
         log "up to date (source unchanged: $src_sig)"
         SYNC_OUTCOME="no_change"
@@ -837,11 +838,14 @@ pull_api_source() {
         return $?
     }
     local src_sig
+    # Sync signature: prefer the combined `revision` (generated_at +
+    # faq.revision — FAQ-only publications must move the signature or FAQ
+    # pages would never re-sync); fall back to generated_at for old servers.
     src_sig="$(python3 -c "
 import json, sys
 with open(sys.argv[1]) as f:
     m = json.load(f)
-print(m.get('generated_at') or '')
+print(m.get('revision') or m.get('generated_at') or '')
 " "$staging/manifest.json" 2>/dev/null || echo '')"
     if [ -z "$src_sig" ]; then
         if command -v shasum >/dev/null 2>&1; then
@@ -857,8 +861,9 @@ print(m.get('generated_at') or '')
     if [ -f "$SYNC_STATE_FILE" ]; then
         last_sig="$(awk -F'"' '/"source_sig"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
     fi
+    SYNC_SIG="$src_sig"   # visible to telemetry even on the no-change path
     if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && have_usable_cache; then
-        log "up to date (generated_at unchanged: $src_sig)"
+        log "up to date (sync signature (revision) unchanged: $src_sig)"
         SYNC_OUTCOME="no_change"
         return 0
     fi
@@ -950,6 +955,7 @@ pull_http_source() {
     if [ -f "$SYNC_STATE_FILE" ]; then
         last_sig="$(awk -F'"' '/"source_sig"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
     fi
+    SYNC_SIG="$src_sig"   # visible to telemetry even on the no-change path
     if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && have_usable_cache; then
         log "up to date (server signature unchanged: $src_sig)"
         SYNC_OUTCOME="no_change"

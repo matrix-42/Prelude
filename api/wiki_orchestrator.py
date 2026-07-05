@@ -96,6 +96,15 @@ def _write_repo_index(wiki_root: Path, results: list[dict],
     if skipped_names:
         lines += ["", f"_Not generated: {', '.join(skipped_names)}_"]
     lines += ["", "See `architecture-overview.md` for the cross-module narrative."]
+    # FAQ-aware atlas (FAQ_DESIGN §3.5, codex A8): the atlas is rewritten from
+    # source modules on every generation, so the FAQ link must be emitted HERE
+    # (an externally-patched line would be clobbered). Rendered only when the
+    # FAQ module exists on disk.
+    faq_index = wiki_root / "modules" / "prelude-faq" / "pages" / "index.md"
+    if faq_index.is_file():
+        lines += ["", "**FAQ**: real questions asked about this repo, with "
+                      "source-verified answers — see "
+                      "[FAQ Index](../modules/prelude-faq/pages/index.md)."]
 
     for r in generated:
         m = r["module"]

@@ -258,11 +258,17 @@ def _purge_repo_artifacts_by_key(repo_key: str) -> None:
     import os
     import shutil
     from api import wiki_storage
+    from api.faq_config import wiki_artifact_lock
     storage_dir = wiki_storage.get_storage_dir_by_key(repo_key)
-    if os.path.isdir(storage_dir):
-        shutil.rmtree(storage_dir, ignore_errors=False)
-        logger.info(f"force_rebuild: purged {storage_dir}")
-    os.makedirs(storage_dir, exist_ok=True)
+    # Per-wiki artifact lock (FAQ_DESIGN §3.8): FAQ_MAINTENANCE runs under the
+    # sentinel repo_key, so the active-job guard above cannot see it — the
+    # flock (in a stable root OUTSIDE this dir) serializes purge vs an
+    # in-flight FAQ publication on the same wiki.
+    with wiki_artifact_lock(repo_key):
+        if os.path.isdir(storage_dir):
+            shutil.rmtree(storage_dir, ignore_errors=False)
+            logger.info(f"force_rebuild: purged {storage_dir}")
+        os.makedirs(storage_dir, exist_ok=True)
 
 
 async def handle_generate_wiki(job: PreludeJob, store) -> None:
@@ -597,6 +603,13 @@ def repair_page_hygiene(repo_key: str) -> list:
         candidates = (glob.glob(os.path.join(root, "pages", "*.md"))
                       + glob.glob(os.path.join(root, "modules", "*", "pages",
                                                "*.md")))
+        # Reserved synthetic modules are owned by their subsystem — hygiene
+        # must not rewrite FAQ pages (FAQ_DESIGN §3.5, codex A8).
+        sep = os.sep
+        candidates = [
+            c for c in candidates
+            if not any(f"{sep}modules{sep}{m}{sep}" in c
+                       for m in wiki_storage.RESERVED_SYNTHETIC_MODULES)]
         for path in candidates:
             try:
                 with open(path, encoding="utf-8") as f:

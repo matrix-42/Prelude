@@ -240,6 +240,9 @@ RETRY_MAX       = _env_int("PRELUDE_RETRY_MAX", 3)
 # the (job_type, repo_key) idempotency check yields at most one job at a time.
 SENTINEL_CONFLICT_REPO_KEY = "__global__"
 DEFAULT_CONFLICT_CRON = os.environ.get("PRELUDE_CONFLICT_CRON", "30 3 * * *")
+# FAQ maintenance shares the sentinel pattern; staggered from the conflict
+# cron so one LLM job never starves the other for a whole night.
+DEFAULT_FAQ_CRON = os.environ.get("PRELUDE_FAQ_CRON", "20 2 * * *")
 
 
 # ---------------------------------------------------------------------------

@@ -46,6 +46,7 @@ async def lifespan(_app: "FastAPI"):
     import api.jobs.generate_wiki  # noqa: F401  side-effect: register handler
     import api.jobs.stale_update    # noqa: F401  side-effect: register handler
     import api.jobs.conflict_reconcile  # noqa: F401  side-effect: register handler
+    import api.jobs.faq_maintenance  # noqa: F401  side-effect: register handler
 
     # Test-only stub override. Loaded ONLY when PRELUDE_TEST_HANDLER is
     # non-empty. Replaces the GENERATE_WIKI handler with a canned stub
@@ -128,6 +129,21 @@ async def lifespan(_app: "FastAPI"):
         )
     except Exception as e:
         logger.error(f"conflict schedule seed failed: {e}", exc_info=True)
+
+    # Seed the global FAQ maintenance schedule (same sentinel pattern; default
+    # ON; INSERT OR IGNORE so an operator's toggle survives restarts).
+    try:
+        from api.job_model import JobType as _JT2
+        from api.job_store import (
+            SENTINEL_CONFLICT_REPO_KEY as _FAQ_KEY,
+            DEFAULT_FAQ_CRON as _FAQ_CRON_SEED,
+        )
+        await store.ensure_schedule_exists(
+            job_type=_JT2.FAQ_MAINTENANCE, repo_key=_FAQ_KEY,
+            cron=_FAQ_CRON_SEED, enabled=True,
+        )
+    except Exception as e:
+        logger.error(f"faq schedule seed failed: {e}", exc_info=True)
 
     executor = JobExecutor(store)
     scheduler = JobScheduler(store)
@@ -737,7 +753,10 @@ async def wiki_generate(request: WikiGenerateRequest, http_request: Request):
         from api.jobs.generate_wiki import _purge_repo_artifacts_by_key
         # Purge the dir resolved straight from repo_key (already folds in branch
         # + subfolder) — scoped wikis purge their own dir, never a sibling's.
-        _purge_repo_artifacts_by_key(repo_key)
+        # OFF the event loop (S5R #2): the purge takes the per-wiki flock,
+        # which an in-flight FAQ publication may hold across awaits — blocking
+        # here would deadlock the loop that must run to release it.
+        await asyncio.to_thread(_purge_repo_artifacts_by_key, repo_key)
 
     # T1: never persist the raw token in jobs.db params. If a token was
     # supplied, encrypt it via the secret store and save under repo_key;
@@ -1210,6 +1229,7 @@ async def trigger_job(job_type: str, body: _TriggerBody, http_request: Request =
     # Side-effect-import any handler the trigger may dispatch + the registry.
     import api.jobs.generate_wiki  # noqa: F401
     import api.jobs.stale_update   # noqa: F401
+    import api.jobs.faq_maintenance  # noqa: F401
     from api.jobs import JOB_HANDLERS
 
     try:
@@ -1437,7 +1457,8 @@ async def trigger_job(job_type: str, body: _TriggerBody, http_request: Request =
             # Purge the dir resolved straight from the effective 5-part key, so
             # a scoped wiki purges its OWN dir and can never mis-scope (the
             # subfolder is hashed into the key — no re-derivation needed).
-            _purge_repo_artifacts_by_key(effective_repo_key)
+            await asyncio.to_thread(_purge_repo_artifacts_by_key,
+                                     effective_repo_key)
         except Exception:
             pass  # malformed repo_key — let the handler surface the error
 
@@ -1516,10 +1537,11 @@ async def list_schedules():
             "last_fired": s.last_fired,
         }
         for s in rows
-        # The global Auto Correction schedule is a repo-less system schedule
-        # (sentinel key) surfaced via /api/settings/auto-correction, not here —
-        # excluded so the UI's per-repo schedule list stays wiki-shaped.
-        if s.job_type.value != "CONFLICT_RECONCILE"
+        # Repo-less system schedules (sentinel key) are surfaced via their
+        # dedicated settings endpoints (/api/settings/auto-correction,
+        # /api/settings/faq), not here — excluded so the UI's per-repo
+        # schedule list stays wiki-shaped.
+        if s.job_type.value not in ("CONFLICT_RECONCILE", "FAQ_MAINTENANCE")
     ]
 
 
@@ -2829,6 +2851,166 @@ async def set_auto_correction(body: _AutoCorrectionBody, request: Request = None
     return {"enabled": body.enabled, "schedule_id": s.id}
 
 
+# ---------------------------------------------------------------------------
+# FAQ (docs/FAQ_DESIGN.md §10): settings toggle (= sentinel schedule.enabled,
+# the auto-correction pattern), a sentinel-compatible run-now (the generic
+# trigger endpoint requires a 5-part key — codex A2), and the read/pin surface
+# for the UI. Artifact serving needs nothing here: FAQ pages ride the normal
+# lookup/zip/skill paths.
+# ---------------------------------------------------------------------------
+
+async def _find_faq_schedule(store):
+    from api.job_model import JobType as _JT
+    for sch in await store.list_schedules():
+        if sch.job_type == _JT.FAQ_MAINTENANCE and sch.repo_key == _AC_SENTINEL:
+            return sch
+    return None
+
+
+@app.get("/api/settings/faq")
+async def get_faq_settings():
+    from api.job_store import DEFAULT_FAQ_CRON
+    store = _get_store()
+    s2 = await _find_faq_schedule(store)
+    return {
+        "enabled": bool(s2.enabled) if s2 else False,
+        "schedule_id": s2.id if s2 else None,
+        "cron": s2.cron if s2 else DEFAULT_FAQ_CRON,
+        "description": ("Nightly FAQ maintenance: cluster asked questions, "
+                        "publish source-verified FAQ pages, refresh rankings."),
+    }
+
+
+class _FaqToggleBody(BaseModel):
+    enabled: bool
+
+
+@app.put("/api/settings/faq")
+async def set_faq_settings(body: _FaqToggleBody, request: Request = None):
+    from api.job_model import JobType as _JT
+    from api.job_store import DEFAULT_FAQ_CRON
+    store = _get_store()
+    s2 = await _find_faq_schedule(store)
+    if s2 is None:
+        s2 = await store.ensure_schedule_exists(
+            job_type=_JT.FAQ_MAINTENANCE, repo_key=_AC_SENTINEL,
+            cron=DEFAULT_FAQ_CRON, enabled=body.enabled)
+    await store.update_schedule(s2.id, enabled=body.enabled)
+    await audit.record(store, action=audit.A.FAQ_TOGGLE, request=request,
+                       target=str(s2.id), detail={"enabled": body.enabled})
+    return {"enabled": body.enabled, "schedule_id": s2.id}
+
+
+@app.post("/api/settings/faq/run-now")
+async def faq_run_now(request: Request = None):
+    """Sentinel-compatible manual trigger (codex A2: the generic
+    /api/jobs/trigger endpoint rejects the repo-less sentinel key)."""
+    import api.jobs.faq_maintenance  # noqa: F401  register handler
+    from api.job_model import (IdempotencyConflict, JobType as _JT,
+                               Priority as _Prio, TriggerType as _Trig)
+    store = _get_store()
+    provider = os.environ.get("PRELUDE_DEFAULT_PROVIDER",
+                              "claude-code-subscription")
+    try:
+        job = await store.create_job(
+            job_type=_JT.FAQ_MAINTENANCE, repo_key=_AC_SENTINEL,
+            trigger=_Trig.MANUAL, priority=_Prio.HIGH, provider=provider,
+            params={})
+    except IdempotencyConflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    attached = bool(getattr(job, "attached_existing", False))
+    await audit.record(store, action=audit.A.FAQ_RUN_NOW, request=request,
+                       target=job.job_id, detail={"attached": attached})
+    return {"job_id": job.job_id, "status": job.status,
+            "attached_existing": attached}
+
+
+def _cluster_public(row) -> dict:
+    import json as _j
+    return {
+        "cluster_id": row["id"], "slug": row["slug"],
+        "canonical": row["canonical"], "status": row["status"],
+        "pinned": bool(row["pinned"]),
+        "freshness": round(row["freshness"], 2),
+        "uniq_sessions_100d": row["uniq_sessions_100d"],
+        "rank_7d": row["rank_7d"], "rank_30d": row["rank_30d"],
+        "rank_100d": row["rank_100d"],
+        "score_7d": row["score_7d"], "score_30d": row["score_30d"],
+        "score_100d": row["score_100d"],
+        "answer_source": row["answer_source"],
+        "cited_files": _j.loads(row["cited_files"] or "[]"),
+        "regen_reasons": _j.loads(row["regen_reasons"] or "[]"),
+        "page_written_at": row["page_written_at"],
+        "last_seen": row["last_seen"],
+        "page_id": f"prelude-faq__{row['slug']}"
+                   if row["status"] == "served" else None,
+    }
+
+
+@app.get("/api/faq/{key}/rankings")
+async def faq_rankings(key: str):
+    from api.faq_store import FAQStore, FaqConfig, faq_db_exists
+    if not faq_db_exists():
+        return {"windows": {}, "repo_key": key}
+    fstore = FAQStore()
+    rows = await fstore.list_clusters(key)
+    # Per-repo policy applies to the LIVE API exactly as to rendered artifacts
+    # (HR #6: include_latent opt-out + ignored_patterns are privacy controls).
+    from api.faq_config import load_faq_config
+    from api.faq_intake import _matches_ignored
+    from api.job_model import parse_repo_key as _prk2
+    try:
+        _rt, _ow, _rp, _lg = _prk2(key)
+        cfg = load_faq_config(_rt, _ow, _rp)
+    except Exception:  # noqa: BLE001 — unparseable key → defaults
+        cfg = FaqConfig()
+    pool = [r for r in rows
+            if (r["status"] == "served"
+                or (cfg.ranking_include_latent and r["status"] == "latent"))
+            and not _matches_ignored(r["canonical"], cfg.ignored_patterns)]
+    windows = {}
+    for wk, col in (("7d", "score_7d"), ("30d", "score_30d"),
+                    ("100d", "score_100d")):
+        limit = cfg.ranking_windows[wk]["limit"]
+        ranked = sorted((r for r in pool if (r[col] or 0) > 0),
+                        key=lambda r: (-(r[col] or 0), r["id"]))[:limit]
+        windows[wk] = [_cluster_public(r) for r in ranked]
+    return {"repo_key": key, "windows": windows}
+
+
+class _FaqPinBody(BaseModel):
+    cluster_id: str
+    pinned: bool
+
+
+@app.post("/api/faq/{key}/pin")
+async def faq_pin(key: str, body: _FaqPinBody, request: Request = None):
+    from api.faq_store import FAQStore, faq_db_exists
+    if not faq_db_exists():
+        raise HTTPException(status_code=404, detail="FAQ store absent")
+    fstore = FAQStore()
+    row = await fstore.get_cluster(body.cluster_id)
+    if row is None or row["repo_key"] != key:
+        raise HTTPException(status_code=404, detail="unknown cluster for key")
+    await fstore.set_pinned(body.cluster_id, body.pinned)
+    await audit.record(_get_store(), action=audit.A.FAQ_PIN, request=request,
+                       target=body.cluster_id,
+                       detail={"pinned": body.pinned, "repo_key": key})
+    return {"cluster_id": body.cluster_id, "pinned": body.pinned}
+
+
+@app.get("/api/faq/{key}")
+async def faq_clusters(key: str):
+    from api.faq_store import FAQStore, faq_db_exists
+    if not faq_db_exists():
+        return {"repo_key": key, "clusters": []}
+    fstore = FAQStore()
+    rows = await fstore.list_clusters(key)
+    return {"repo_key": key,
+            "clusters": [_cluster_public(r) for r in rows
+                         if r["status"] != "archived"]}
+
+
 _SKILL_TEMPLATE_DIR = os.path.join(os.path.dirname(__file__), "skill_template")
 
 
@@ -3037,8 +3219,15 @@ async def save_wiki_cache(data: WikiCacheRequest) -> bool:
             updates={"init": init_block},
         )
 
-        # Use repo name as the module name (single synthetic-root convention)
-        mod_dir = os.path.join(storage_dir, "modules", repo)
+        # Use repo name as the module name (single synthetic-root convention).
+        # A repo named like a reserved synthetic module (e.g. "prelude-faq")
+        # must not collide with that subsystem's directory (FAQ_DESIGN §3.5).
+        _mod_name = repo
+        if _mod_name.lower() in wiki_storage.RESERVED_SYNTHETIC_MODULES:
+            _mod_name = f"{repo}-src"
+            logger.warning(f"legacy save: repo name {repo!r} is reserved — "
+                           f"writing module dir {_mod_name!r} instead")
+        mod_dir = os.path.join(storage_dir, "modules", _mod_name)
         os.makedirs(os.path.join(mod_dir, "pages"), exist_ok=True)
 
         struct = data.wiki_structure.model_dump()

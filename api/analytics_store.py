@@ -117,6 +117,10 @@ CREATE INDEX IF NOT EXISTS idx_ae_actor
     ON analytics_events(actor_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_ae_expires
     ON analytics_events(expires_at);
+-- FAQ intake discovery scans by (event_type, received_at) — S2R #5. IF NOT
+-- EXISTS in the executescript'd schema retrofits existing databases on boot.
+CREATE INDEX IF NOT EXISTS idx_ae_type_received
+    ON analytics_events(event_type, received_at, id);
 CREATE INDEX IF NOT EXISTS idx_ae_job
     ON analytics_events(job_id, occurred_at, id) WHERE job_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_ae_conflict
@@ -1322,3 +1326,138 @@ class AnalyticsStore:
                 f" ORDER BY occurred_at DESC, id DESC LIMIT {limit}",
                 params).fetchall()
             return [dict(r) for r in rows]
+
+    # -- FAQ feature: READ-ONLY query surface (docs/FAQ_DESIGN.md §3.4) ------
+    #
+    # The FAQ pipeline consumes analytics as its sole input but must respect
+    # this store's exclusive ownership of analytics.db — so it gets these
+    # read-only methods instead of opening the database itself (codex O2).
+    # None of them writes.
+
+    async def faq_scan_started(self, since_received_at: Optional[str],
+                               limit: int = 2000,
+                               after_id: Optional[int] = None) -> tuple:
+        return await self._run(self._faq_scan_started_sync,
+                               since_received_at, limit, after_id)
+
+    def _faq_scan_started_sync(self, since_received_at: Optional[str],
+                               limit: int, after_id: Optional[int]) -> tuple:
+        """New interaction.started events for FAQ intake staging.
+
+        Discovery is by `received_at` (server intake time) with the caller
+        passing `scan_hwm - overlap`; identity/dedup is the stable client
+        `event_id` (anti-joined against the FAQ intake ledger by the caller).
+        NEVER keyed on rowid: INTEGER PRIMARY KEY ids can be reused after
+        pruning (FAQ_DESIGN §3.4 / codex A4). Returns (rows, max_received_at).
+        """
+        limit = max(1, min(int(limit), 10000))
+        conds = ["event_type = 'interaction.started'", "repo_key IS NOT NULL"]
+        params: list = []
+        if since_received_at and after_id is not None:
+            # Tie-breaker pagination (FAQ HR #3): >limit events sharing ONE
+            # received_at would otherwise return the same LIMIT prefix forever.
+            conds.append("(received_at > ? OR (received_at = ? AND id > ?))")
+            params.extend([since_received_at, since_received_at, after_id])
+        elif since_received_at:
+            conds.append("received_at >= ?")
+            params.append(since_received_at)
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT id, event_id, interaction_id, repo_key, session_id,"
+                f" occurred_at, received_at,"
+                f" json_extract(detail, '$.question') AS question"
+                f" FROM analytics_events WHERE {' AND '.join(conds)}"
+                f" ORDER BY received_at ASC, id ASC LIMIT {limit}",
+                params).fetchall()
+        out = [dict(r) for r in rows if (r["question"] or "").strip()]
+        max_recv = rows[-1]["received_at"] if rows else since_received_at
+        last_id = rows[-1]["id"] if rows else after_id
+        return out, max_recv, last_id
+
+    async def faq_window_interactions(self, since_iso: str,
+                                      repo_key: Optional[str] = None,
+                                      until_iso: Optional[str] = None,
+                                      limit: Optional[int] = None) -> list:
+        return await self._run(self._faq_window_interactions_sync,
+                               since_iso, repo_key, until_iso, limit)
+
+    def _faq_window_interactions_sync(self, since_iso: str,
+                                      repo_key: Optional[str],
+                                      until_iso: Optional[str],
+                                      limit: Optional[int]) -> list:
+        """One snapshot read of the scoring window (FAQ_DESIGN §5, codex B7):
+        minimal columns only — (repo_key, question, session_id, started_at).
+
+        `until_iso` bounds the window from above (S2R #3: analytics accepts
+        timestamps up to the skew guard in the FUTURE; those must not score).
+        `limit` bounds the DATABASE work (S2R #4): newest rows win — the query
+        orders started_at DESC and the caller reverses. Callers pass
+        recompute_max_rows + 1 to detect truncation."""
+        conds = ["started_at >= ?", "question IS NOT NULL", "question != ''",
+                 "repo_key IS NOT NULL"]
+        params: list = [since_iso]
+        if until_iso:
+            conds.append("started_at <= ?")
+            params.append(until_iso)
+        if repo_key:
+            conds.append("repo_key = ?")
+            params.append(repo_key)
+        lim = f" ORDER BY started_at DESC LIMIT {max(1, int(limit))}" \
+            if limit else ""
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT repo_key, question, session_id, started_at"
+                f" FROM analytics_interactions WHERE {' AND '.join(conds)}{lim}",
+                params).fetchall()
+            out = [dict(r) for r in rows]
+            if limit:
+                out.reverse()  # back to ascending for the caller
+            return out
+
+    async def faq_page_ids_for(self, interaction_ids: list) -> dict:
+        return await self._run(self._faq_page_ids_for_sync, interaction_ids)
+
+    def _faq_page_ids_for_sync(self, interaction_ids: list) -> dict:
+        """Recover WHICH pages a bounded set of interactions touched, from
+        context.used detail.page_ids + search.performed detail.selected_page_ids
+        (FAQ_DESIGN §3.4 — an UNTRUSTED hint the FAQ layer re-validates against
+        the real corpus page list before storing)."""
+        out: dict = {}
+        ids = [i for i in interaction_ids if i][:500]
+        if not ids:
+            return out
+        with self._conn() as conn:
+            for chunk_start in range(0, len(ids), 100):
+                chunk = ids[chunk_start:chunk_start + 100]
+                ph = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT interaction_id, event_type, detail"
+                    f" FROM analytics_events"
+                    f" WHERE interaction_id IN ({ph})"
+                    f" AND event_type IN ('context.used', 'search.performed')",
+                    chunk).fetchall()
+                for r in rows:
+                    try:
+                        detail = json.loads(r["detail"] or "{}")
+                    except ValueError:
+                        continue
+                    pids = (detail.get("page_ids") or
+                            detail.get("selected_page_ids") or [])
+                    if pids:
+                        bucket = out.setdefault(r["interaction_id"], [])
+                        for p in pids:
+                            if isinstance(p, str) and p not in bucket:
+                                bucket.append(p)
+        return out
+
+    async def faq_oldest_started_at(self) -> Optional[str]:
+        return await self._run(self._faq_oldest_started_at_sync)
+
+    def _faq_oldest_started_at_sync(self) -> Optional[str]:
+        """Actual retention coverage, not configuration (FAQ_DESIGN §3.4, codex
+        A5): the FAQ scoring window shrinks to what is really retained."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT MIN(occurred_at) AS oldest FROM analytics_events"
+                " WHERE event_type = 'interaction.started'").fetchone()
+            return row["oldest"] if row else None
