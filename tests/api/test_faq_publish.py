@@ -698,3 +698,160 @@ def test_publish_strips_preamble_and_places_variants_before_footer():
     assert "why is X configured this way?" in block
     final = _insert_before_footer(stripped, block)
     assert final.index("## Also asked") < final.index("> Verified")
+
+
+# ---------------------------------------------------------------------------
+# Step 6.5 — deterministic Also-asked refresh below the rewrite threshold
+# (user rule: a phrasing merged into a served cluster appears on its page at
+# the NEXT nightly run; the LLM answer rewrite still waits for
+# min_new_variants_for_rewrite)
+# ---------------------------------------------------------------------------
+
+_PAGE = ("# How is tax computed?\n\n## Answer\n\nBody (src/a.py:1).\n\n"
+         "## Sources\n\n- `src/a.py:1` — thing\n\n"
+         "> Verified against source at `abc`. The source code is the truth —\n"
+         "> re-verify before relying on this answer.\n")
+
+
+def _add_variant_row(fstore, cid, text, count=1, first_seen=None, rk=RK):
+    import hashlib
+    ts = (first_seen or NOW).isoformat()
+    conn = sqlite3.connect(fstore._db_path)
+    conn.execute(
+        "INSERT INTO variants (repo_key, text_hash, norm_text, cluster_id,"
+        " question, count, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?)",
+        (rk, hashlib.sha256(text.encode()).hexdigest(), text.lower(), cid,
+         text, count, ts, ts))
+    conn.commit(); conn.close()
+
+
+def test_replace_also_asked_swap_insert_remove():
+    from api.faq_publish import _also_asked_block, _replace_also_asked
+    block = _also_asked_block("How is tax computed?", ["Is tax table-driven?"])
+    # insert when absent — lands before the footer
+    with_block = _replace_also_asked(_PAGE, block)
+    assert "- Is tax table-driven?" in with_block
+    assert with_block.index("## Also asked") < with_block.index("> Verified")
+    # swap: a new variant set REPLACES the old section (no duplication)
+    block2 = _also_asked_block("How is tax computed?",
+                               ["Is tax table-driven?", "Who sets the rate?"])
+    swapped = _replace_also_asked(with_block, block2)
+    assert swapped.count("## Also asked") == 1
+    assert "- Who sets the rate?" in swapped
+    # remove: empty block drops the section, footer intact
+    removed = _replace_also_asked(swapped, "")
+    assert "## Also asked" not in removed
+    assert "> Verified" in removed
+    # idempotent
+    assert _replace_also_asked(swapped, block2) == swapped
+
+
+async def test_refresh_new_variant_appears_below_threshold(tmp_path, fstore):
+    """USER SCENARIO: a later similar question is merged into an old served
+    cluster (real attach_variant path) → the page shows it on the next run,
+    WITHOUT an LLM rewrite and WITHOUT consuming the rewrite trigger."""
+    from api.faq_publish import refresh_variant_blocks
+    sd = str(tmp_path / "wiki")
+    cid = _seed(fstore, "how-tax")
+    conn = sqlite3.connect(fstore._db_path)
+    conn.execute("UPDATE clusters SET variants_at_write = 1,"
+                 " canonical = 'How is tax computed?' WHERE id = ?", (cid,))
+    conn.commit(); conn.close()
+    _add_variant_row(fstore, cid, "How is tax computed?", count=3)
+    os.makedirs(faq_pages_dir(sd), exist_ok=True)
+    with open(os.path.join(faq_pages_dir(sd), "how-tax.md"), "w") as f:
+        f.write(_PAGE)
+    # the merge decision path: LLM said merge_into_existing_cluster
+    await fstore.attach_variant(cid, RK, "Is the tax rate table-driven?",
+                                event_id=None, run_id="r1",
+                                now_iso=NOW.isoformat())
+    n = await refresh_variant_blocks(fstore, RK, sd, CFG)
+    assert n == 1
+    body = open(os.path.join(faq_pages_dir(sd), "how-tax.md")).read()
+    assert "- Is the tax rate table-driven?" in body
+    assert body.index("## Also asked") < body.index("> Verified")
+    row = await fstore.get_cluster(cid)
+    import hashlib
+    assert row["page_content_hash"] == \
+        hashlib.sha256(body.encode()).hexdigest()   # staged protocol held
+    assert row["variants_at_write"] == 1            # rewrite trigger intact
+    # second run: content identical → no-op (no hash churn)
+    assert await refresh_variant_blocks(fstore, RK, sd, CFG) == 0
+
+
+async def test_refresh_respects_demotion_race(tmp_path, fstore, monkeypatch):
+    """update_page_hash revalidates served in-txn: a concurrent demotion
+    discards the staged file and leaves the final page untouched."""
+    from api import faq_publish as fp
+    sd = str(tmp_path / "wiki")
+    cid = _seed(fstore, "how-tax")
+    _add_variant_row(fstore, cid, "Is the tax rate table-driven?")
+    os.makedirs(faq_pages_dir(sd), exist_ok=True)
+    with open(os.path.join(faq_pages_dir(sd), "how-tax.md"), "w") as f:
+        f.write(_PAGE)
+
+    async def _demoted(cluster_id, page_content_hash):
+        return False
+    monkeypatch.setattr(fstore, "update_page_hash", _demoted)
+    n = await fp.refresh_variant_blocks(fstore, RK, sd, CFG)
+    assert n == 0
+    assert open(os.path.join(faq_pages_dir(sd), "how-tax.md")).read() == _PAGE
+    assert not os.path.exists(
+        os.path.join(faq_pages_dir(sd), "how-tax.md.staged"))
+
+
+async def test_refresh_skips_missing_and_unserved(tmp_path, fstore):
+    from api.faq_publish import refresh_variant_blocks
+    sd = str(tmp_path / "wiki")
+    cid_l = _seed(fstore, "latent-q", status="latent")
+    _add_variant_row(fstore, cid_l, "some new phrasing")
+    _seed(fstore, "no-file")           # served but page missing → regen path
+    os.makedirs(faq_pages_dir(sd), exist_ok=True)
+    assert await refresh_variant_blocks(fstore, RK, sd, CFG) == 0
+
+
+async def test_variant_texts_deterministic_order(fstore):
+    """Count ties break on (first_seen, text_hash) — otherwise the refresh
+    would reorder the block between runs and thrash page_content_hash."""
+    from datetime import timedelta
+    cid = _seed(fstore, "how-tax")
+    _add_variant_row(fstore, cid, "b variant", count=2,
+                     first_seen=NOW + timedelta(seconds=2))
+    _add_variant_row(fstore, cid, "a variant", count=2, first_seen=NOW)
+    _add_variant_row(fstore, cid, "top variant", count=5)
+    got = await fstore.variant_texts(cid)
+    assert got == ["top variant", "a variant", "b variant"]
+    assert got == await fstore.variant_texts(cid)   # stable
+
+
+async def test_refresh_does_not_consume_rewrite_trigger(tmp_path, fstore):
+    """Interplay: the deterministic refresh must NOT satisfy the LLM-rewrite
+    trigger — once new variants reach min_new_variants_for_rewrite, the page
+    is still selected with kind='variants' even after a refresh ran."""
+    from types import SimpleNamespace
+    from api.faq_publish import refresh_variant_blocks
+    from api.jobs.faq_maintenance import _select_pages
+    sd = str(tmp_path / "wiki")
+    cid = _seed(fstore, "how-tax")
+    conn = sqlite3.connect(fstore._db_path)
+    conn.execute("UPDATE clusters SET variants_at_write = 1 WHERE id = ?",
+                 (cid,))
+    conn.commit(); conn.close()
+    os.makedirs(faq_pages_dir(sd), exist_ok=True)
+    with open(os.path.join(faq_pages_dir(sd), "how-tax.md"), "w") as f:
+        f.write(_PAGE)
+    _add_variant_row(fstore, cid, "How is tax computed?", count=3)
+    sm = SimpleNamespace(admissions=[])
+    rec = {"missing_served": []}
+    # 1 new variant: refresh fires, LLM rewrite does not (below threshold 3)
+    _add_variant_row(fstore, cid, "Is the tax rate table-driven?")
+    assert await refresh_variant_blocks(fstore, RK, sd, CFG) == 1
+    assert [s for s in await _select_pages(fstore, RK, sm, rec, CFG)
+            if s["kind"] == "variants"] == []
+    # 3 new variants total: rewrite trigger fires DESPITE the earlier refresh
+    _add_variant_row(fstore, cid, "Where does the tax rate come from?")
+    _add_variant_row(fstore, cid, "Who computes tax at checkout?")
+    assert await refresh_variant_blocks(fstore, RK, sd, CFG) == 1
+    sel = await _select_pages(fstore, RK, sm, rec, CFG)
+    assert {"cluster_id": cid, "kind": "variants", "route": 1,
+            "victim_id": None} in sel

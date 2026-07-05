@@ -45,6 +45,7 @@ from api.faq_publish import (
     generate_faq_answer,
     publish_page,
     reconcile_artifacts,
+    refresh_variant_blocks,
     render_artifacts,
     validate_citations,
 )
@@ -181,8 +182,14 @@ async def _process_repo(job, store, fstore: FAQStore, astore, rk: str,
         await _generate_one(job, store, fstore, rk, item, storage_dir,
                             repo_path, subfolder, cfg, stats, ckpt)
 
+    # Step 6.5: zero-LLM Also-asked refresh for served pages whose variant
+    # set changed below the rewrite threshold (user rule: merged phrasings
+    # appear on the page at the next run, not months later).
     # Step 7: render artifacts (cheap; also clears rerender_needed).
     async with async_wiki_artifact_lock(rk):
+        n = await refresh_variant_blocks(fstore, rk, storage_dir, cfg)
+        if n:
+            stats["variants_refreshed"] = stats.get("variants_refreshed", 0) + n
         await render_artifacts(fstore, rk, storage_dir, cfg)
 
 
@@ -399,20 +406,7 @@ async def _resolve_conflicts(store, job_id: str, conflict_ids: list,
 
 
 async def _variant_texts(fstore: FAQStore, rk: str, cluster_id: str) -> list:
-    vmap = await fstore.variant_map(rk)  # hash→cluster; texts need a query
-    # Small helper query via the store's sync core:
-    def _q():
-        import sqlite3
-        conn = sqlite3.connect(fstore._db_path)
-        conn.row_factory = sqlite3.Row
-        try:
-            return [r["question"] for r in conn.execute(
-                "SELECT question FROM variants WHERE cluster_id = ?"
-                " AND question IS NOT NULL ORDER BY count DESC LIMIT 10",
-                (cluster_id,)).fetchall()]
-        finally:
-            conn.close()
-    return await asyncio.to_thread(_q)
+    return await fstore.variant_texts(cluster_id)
 
 
 register(JobType.FAQ_MAINTENANCE, handle_faq_maintenance)

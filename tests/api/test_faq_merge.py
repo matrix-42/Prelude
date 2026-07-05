@@ -62,10 +62,10 @@ def _fake_llm(decisions):
 # ---------------------------------------------------------------------------
 
 def test_build_prompt_bounded_defers_overflow():
-    # NB: the template alone is ~2k chars; the cap must exceed it for anything
-    # to fit (an install misconfiguring the cap below template size simply
-    # defers everything — bounded, never over-cap).
-    cfg = FaqConfig(max_merge_prompt_chars=3200)
+    # NB: the template alone renders ~3.0k chars (grew at cc06aa7); the cap
+    # must exceed it for anything to fit (an install misconfiguring the cap
+    # below template size simply defers everything — bounded, never over-cap).
+    cfg = FaqConfig(max_merge_prompt_chars=4500)
     questions = [_row(f"e{i}", f"question number {i} " + "x" * 200)
                  for i in range(10)]
     prompt, included, oversized = _build_prompt(RK, questions, [], cfg)
@@ -324,3 +324,80 @@ async def test_apply_duplicate_question_id_applies_once(fstore):
     assert stats["applied"] == 1 and stats["skipped"] == 1
     v = await fstore.lookup_variant(RK, question_hash("asked twice in decisions?"))
     assert v["count"] == 1                                   # no double count
+
+# ---------------------------------------------------------------------------
+# English-only archive HARD guard (codex report-review #6): prompt-level
+# question_en is no longer the only line of defense.
+# ---------------------------------------------------------------------------
+
+async def test_store_guard_rejects_cjk_display(fstore):
+    from api.job_model import now_aware
+    with pytest.raises(ValueError, match="English-only"):
+        await fstore.create_cluster(
+            RK, "过期怎么检查?", question="过期怎么检查?",
+            event_id=None, run_id="seed", now_iso=now_aware().isoformat())
+    cid = await fstore.create_cluster(
+        RK, "How is expiry checked?", question="How is expiry checked?",
+        event_id=None, run_id="seed", now_iso=now_aware().isoformat())
+    with pytest.raises(ValueError, match="English-only"):
+        await fstore.attach_variant(cid, RK, "登录时检查吗?", event_id=None,
+                                    run_id="r1",
+                                    now_iso=now_aware().isoformat())
+    # English display for a raw-CJK phrasing is the SUPPORTED path
+    await fstore.attach_variant(cid, RK, "登录时检查吗?", event_id=None,
+                                run_id="r1", now_iso=now_aware().isoformat(),
+                                display_question="Is it checked at login?")
+    assert "Is it checked at login?" in await fstore.variant_texts(cid)
+
+
+async def test_apply_cjk_without_question_en_stays_pending(fstore):
+    """LLM broke the question_en contract on a Chinese question → decision
+    lands in the containment path: no cluster, ledger stays pending, and the
+    question is re-judged by a fresh LLM call next run."""
+    rows = [_row("e1", "访客账号过期是登录时检查还是定时任务?")]
+    await _stage(fstore, rows)
+    rid = await fstore.open_run(None, "{}")
+    await fstore.save_decisions(rid, RK, [
+        {"action": "create_new_cluster", "question_id": "e1",
+         "canonical_question": "访客账号过期是登录时检查还是定时任务?"},
+    ])
+    stats = await apply_decisions(fstore, RK, rid, rows, CFG)
+    assert stats["applied"] == 0 and stats["skipped"] == 1
+    assert await fstore.list_clusters(RK) == []
+    assert [r["event_id"] for r in await fstore.pending_rows()] == ["e1"]
+
+
+async def test_apply_prefers_english_candidate_for_canonical(fstore):
+    """A Chinese canonical_question with a good question_en must not fail the
+    decision — the English candidate wins for canonical AND display."""
+    rows = [_row("e1", "访客账号过期是怎么执行的?")]
+    await _stage(fstore, rows)
+    rid = await fstore.open_run(None, "{}")
+    await fstore.save_decisions(rid, RK, [
+        {"action": "create_new_cluster", "question_id": "e1",
+         "canonical_question": "访客账号过期是怎么执行的?",
+         "question_en": "How is guest account expiration enforced?"},
+    ])
+    stats = await apply_decisions(fstore, RK, rid, rows, CFG)
+    assert stats["applied"] == 1
+    clusters = await fstore.list_clusters(RK)
+    assert [c["canonical"] for c in clusters] == \
+        ["How is guest account expiration enforced?"]
+    assert clusters[0]["slug"].startswith("how-is-guest")   # no "question N"
+    texts = await fstore.variant_texts(clusters[0]["id"])
+    assert texts == ["How is guest account expiration enforced?"]
+
+
+async def test_apply_english_raw_without_question_en_still_applies(fstore):
+    """Regression: English questions predate the question_en contract —
+    missing question_en on an English raw must keep working."""
+    rows = [_row("e1", "Where are refunds handled?")]
+    await _stage(fstore, rows)
+    rid = await fstore.open_run(None, "{}")
+    await fstore.save_decisions(rid, RK, [
+        {"action": "create_new_cluster", "question_id": "e1"},
+    ])
+    stats = await apply_decisions(fstore, RK, rid, rows, CFG)
+    assert stats["applied"] == 1
+    assert [c["canonical"] for c in await fstore.list_clusters(RK)] == \
+        ["Where are refunds handled?"]

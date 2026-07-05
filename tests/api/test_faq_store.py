@@ -85,6 +85,22 @@ def test_freshness_window_and_decay():
     assert got == pytest.approx(9.0 + 8.0 * 0.5)
 
 
+def test_freshness_boundary_matches_window_sum():
+    """codex report-review #1: both readings share the half-open window —
+    age == lookback_days is OUT, and future-dated days (clock skew) are OUT
+    for both, never counted at decay_weight's clamped full weight."""
+    at_edge = [(day(CFG.lookback_days), 50.0)]
+    assert freshness_from_signals(at_edge, NOW, CFG) == 0.0
+    assert window_sum(at_edge, NOW, CFG.lookback_days) == 0.0
+    future = [(day(-2), 50.0)]
+    assert freshness_from_signals(future, NOW, CFG) == 0.0
+    assert window_sum(future, NOW, CFG.lookback_days) == 0.0
+    inside = [(day(CFG.lookback_days - 1), 10.0)]
+    assert freshness_from_signals(inside, NOW, CFG) == pytest.approx(
+        10.0 * 0.5 ** ((CFG.lookback_days - 1) / CFG.half_life_days))
+    assert window_sum(inside, NOW, CFG.lookback_days) == 10.0
+
+
 def test_window_sum_plain_no_decay():
     signals = [(day(1), 3.0), (day(6), 4.0), (day(8), 5.0)]
     assert window_sum(signals, NOW, 7) == pytest.approx(7.0)    # day 8 excluded
@@ -727,3 +743,40 @@ def test_route1_respects_failed_gen_cooldown(store):
                  ((NOW - timedelta(days=2)).isoformat(), hot_failed))
     conn.commit(); conn.close()
     assert hot_failed in [c.cluster_id for c in _admissions(store)]
+
+
+def test_cap_shrink_demotes_weakest_first_in_order(store):
+    """codex report-review #10: the D3.4 cap-shrink fix must be pinned on
+    IDENTITY and ORDER, not just the final count — weakest freshness demoted
+    first (last_seen tie-break), pinned and in-grace members protected even
+    when that leaves a logged overage."""
+    from datetime import timedelta
+    cfg = FaqConfig(served_limit=2, topup_enabled=False)
+    weakest = _seed_cluster(store, slug="w1", status="served", freshness=1.0)
+    weak2 = _seed_cluster(store, slug="w2", status="served", freshness=2.0)
+    mid = _seed_cluster(store, slug="m", status="served", freshness=5.0)
+    strong = _seed_cluster(store, slug="s", status="served", freshness=9.0)
+    protected_pin = _seed_cluster(store, slug="p", status="served",
+                                  freshness=0.5, pinned=1)
+    protected_grace = _seed_cluster(
+        store, slug="g", status="served", freshness=0.1,
+        grace_until=(NOW + timedelta(days=7)).isoformat())
+    res = run(store.run_state_machine(RK, cfg, NOW))
+    # 6 served, limit 2 → excess 4; only 4 evictable → all demoted,
+    # weakest-first ORDER recorded in cap_evicted.
+    assert res.cap_evicted == [weakest, weak2, mid, strong]
+    conn = sqlite3.connect(store._db_path)
+    conn.row_factory = sqlite3.Row
+    statuses = {r["id"]: r["status"] for r in
+                conn.execute("SELECT id, status FROM clusters").fetchall()}
+    tombs = {r["page_path"] for r in
+             conn.execute("SELECT page_path FROM tombstones").fetchall()}
+    conn.close()
+    # protected members survive over-cap (2 pinned/grace remain served)
+    assert statuses[protected_pin] == statuses[protected_grace] == "served"
+    for cid in (weakest, weak2, mid, strong):
+        assert statuses[cid] == "latent"
+    assert {"modules/prelude-faq/pages/w1.md",
+            "modules/prelude-faq/pages/w2.md",
+            "modules/prelude-faq/pages/m.md",
+            "modules/prelude-faq/pages/s.md"} <= tombs

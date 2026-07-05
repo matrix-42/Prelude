@@ -293,6 +293,23 @@ def question_hash(text: str) -> str:
     return hashlib.sha256(normalize_question(text).encode("utf-8")).hexdigest()
 
 
+# CJK unified (+ext A) / kana / Hangul / CJK punctuation / fullwidth forms.
+_CJK_RE = re.compile(r"[　-ヿ㐀-䶿一-鿿"
+                     r"가-힯豈-﫿＀-￯]")
+
+
+def _assert_english_display(text: str, what: str) -> None:
+    """HARD guard for the English-only archive (codex report-review #6: the
+    prompt-level rule alone lets a missing question_en fall back to raw CJK
+    text). Raises so the merge decision stays unapplied/pending and is
+    re-judged next run instead of poisoning display fields. Hashing/dedup are
+    unaffected — they run on the raw text."""
+    if text and _CJK_RE.search(text):
+        raise ValueError(
+            f"English-only archive: {what} contains CJK text — "
+            f"question_en missing or invalid: {text[:80]!r}")
+
+
 def daily_signal(q_count: int, uniq_sessions: int, cfg: FaqConfig) -> float:
     """signal(c,d) = min(q_count, CAP) * 1 + uniq_sessions * WEIGHT.
 
@@ -324,7 +341,10 @@ def freshness_from_signals(
         except ValueError:
             continue
         age = (today - d).days
-        if age > cfg.lookback_days:
+        # Same half-open window as window_sum (codex report-review #1);
+        # future-dated days (clock skew) are excluded, not counted at full
+        # weight via decay_weight's negative-age clamp.
+        if not 0 <= age < cfg.lookback_days:
             continue
         total += sig * decay_weight(float(age), cfg.half_life_days)
     return total
@@ -558,6 +578,8 @@ class FAQStore:
         norm = normalize_question(question)
         th = question_hash(question)
         shown = display_question or question   # English-only archive display
+        _assert_english_display(canonical, "canonical")
+        _assert_english_display(shown, "variant display")
         base_slug = make_slug(canonical)
         conn = self._conn()
         try:
@@ -639,6 +661,7 @@ class FAQStore:
                             "applying to owner", owner["cluster_id"], cluster_id)
                 target = owner["cluster_id"]
             shown = display_question or question
+            _assert_english_display(shown, "variant display")
             conn.execute(
                 "INSERT INTO variants (repo_key, text_hash, norm_text, cluster_id,"
                 " question, count, first_seen, last_seen)"
@@ -1345,6 +1368,57 @@ class FAQStore:
 
     async def variant_count(self, cluster_id: str) -> int:
         return await self._run(self._variant_count_sync, cluster_id)
+
+    def _variant_texts_sync(self, cluster_id: str, limit: int) -> List[str]:
+        # Fully deterministic order: count ties would otherwise reorder the
+        # page's Also-asked block between runs and thrash page_content_hash.
+        conn = self._conn()
+        try:
+            return [r["question"] for r in conn.execute(
+                "SELECT question FROM variants WHERE cluster_id = ?"
+                " AND question IS NOT NULL"
+                " ORDER BY count DESC, first_seen ASC, text_hash ASC LIMIT ?",
+                (cluster_id, limit)).fetchall()]
+        finally:
+            conn.close()
+
+    async def variant_texts(self, cluster_id: str, limit: int = 10) -> List[str]:
+        return await self._run(self._variant_texts_sync, cluster_id, limit)
+
+    def _update_page_hash_sync(self, cluster_id: str,
+                               page_content_hash: str) -> bool:
+        """Deterministic Also-asked refresh commit (step 6.5): move ONLY
+        page_content_hash. variants_at_write is deliberately untouched so the
+        min_new_variants_for_rewrite trigger still fires. Revalidates in-txn
+        that the cluster is still served — a concurrent demotion wins and the
+        caller must discard its staged file."""
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT status FROM clusters WHERE id = ?",
+                               (cluster_id,)).fetchone()
+            if row is None or row["status"] != "served":
+                conn.execute("ROLLBACK")
+                return False
+            conn.execute(
+                "UPDATE clusters SET page_content_hash = ?, updated_at = ?"
+                " WHERE id = ?",
+                (page_content_hash, utc_now_iso(), cluster_id))
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    async def update_page_hash(self, cluster_id: str,
+                               page_content_hash: str) -> bool:
+        return await self._run(self._update_page_hash_sync, cluster_id,
+                               page_content_hash)
 
     def _set_pinned_sync(self, cluster_id: str, pinned: bool) -> None:
         conn = self._conn()

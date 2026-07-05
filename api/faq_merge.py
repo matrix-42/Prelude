@@ -14,8 +14,9 @@ Contract: docs/FAQ_DESIGN.md §6 steps 2-3 and §7.1. Per repo:
      flag in ONE faq.db transaction (S1R #1 / r3 #3).
 
 Merging is conservative by prompt (§7.1) and non-destructive by construction:
-the raw phrasing is always retained as a variant, so a bad merge can be split
-later. A malformed or unknown decision is skipped WITHOUT consuming its
+the raw phrasing is always retained as a variant, so a bad merge stays
+manually repairable (there is no automated split operation yet — codex
+report-review #8). A malformed or unknown decision is skipped WITHOUT consuming its
 question (the ledger row stays pending → retried next run); a decision whose
 question_id does not exist in the ledger is marked applied as a no-op so a
 hallucinated id cannot retry forever.
@@ -41,6 +42,18 @@ _VALID_ACTIONS = {"merge_into_existing_cluster", "create_new_cluster",
 
 _MAX_CANONICAL_CHARS = 160   # index entries are context, not content
 _MAX_INDEX_CLUSTERS = 400    # freshness-ordered head; the tail merges next runs
+
+
+def _english_candidate(*cands: Optional[str]) -> Optional[str]:
+    """First non-empty CJK-free candidate — e.g. a Chinese canonical_question
+    with a good question_en still yields an English canonical instead of
+    failing the whole decision at the store guard."""
+    from api.faq_store import _CJK_RE
+    for c in cands:
+        c = (c or "").strip()
+        if c and not _CJK_RE.search(c):
+            return c
+    return None
 
 
 async def build_cluster_index(fstore: FAQStore, repo_key: str) -> List[Dict[str, Any]]:
@@ -219,8 +232,14 @@ async def apply_decisions(fstore: FAQStore, repo_key: str, run_id: str,
         action = d["action"]
         # English-only archive (user rule): the merge output carries
         # question_en — the stored variant display text. Hashing/dedup stays
-        # on the RAW text; only display fields are English.
-        q_en = (d.get("question_en") or "").strip() or src["question"]
+        # on the RAW text; only display fields are English. The store hard-
+        # rejects CJK display fields (codex report-review #6): such a decision
+        # lands in the containment path below — ledger stays pending, the
+        # question is re-judged by a fresh LLM call next run.
+        q_en = _english_candidate(d.get("question_en"), src["question"]) \
+            or src["question"]
+        canonical = _english_candidate(d.get("canonical_question"), q_en) \
+            or d.get("canonical_question") or q_en
         try:
             if action == "discard":
                 # Not a real question (test strings, "question 3", meta):
@@ -256,7 +275,7 @@ async def apply_decisions(fstore: FAQStore, repo_key: str, run_id: str,
                         display_question=q_en)
             elif action == "create_new_cluster":
                 created_by_qid[qid] = await fstore.create_cluster(
-                    repo_key, d.get("canonical_question") or q_en,
+                    repo_key, canonical,
                     question=src["question"], event_id=src["event_id"],
                     run_id=run_id, now_iso=now_iso,
                     pinned_slugs=cfg.pinned_clusters,
@@ -264,7 +283,7 @@ async def apply_decisions(fstore: FAQStore, repo_key: str, run_id: str,
                     display_question=q_en)
             else:  # related_not_duplicate
                 new_id = created_by_qid[qid] = await fstore.create_cluster(
-                    repo_key, d.get("canonical_question") or q_en,
+                    repo_key, canonical,
                     question=src["question"], event_id=src["event_id"],
                     run_id=run_id, now_iso=now_iso,
                     pinned_slugs=cfg.pinned_clusters,

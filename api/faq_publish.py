@@ -251,6 +251,63 @@ def _also_asked_block(canonical: str, variants: List[str]) -> str:
             + "\n".join(f"- {v}" for v in uniq[:8]) + "\n")
 
 
+def _replace_also_asked(md: str, block: str) -> str:
+    """Deterministically swap the '## Also asked' section for `block` (which
+    may be empty → section removed). Never touches any other content."""
+    lines = (md or "").splitlines()
+    out, i = [], 0
+    while i < len(lines):
+        if lines[i].strip() == "## Also asked":
+            i += 1
+            while i < len(lines) and not (lines[i].startswith("#")
+                                          or lines[i].startswith("> Verified")):
+                i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    base = "\n".join(out).rstrip() + "\n"
+    return _insert_before_footer(base, block)
+
+
+async def refresh_variant_blocks(fstore: FAQStore, repo_key: str,
+                                 storage_dir: str, cfg: FaqConfig) -> int:
+    """Step 6.5 — zero-LLM Also-asked refresh (user rule: a phrasing merged
+    into a served cluster appears on its page at the NEXT nightly run, not
+    only once min_new_variants_for_rewrite accumulates). variants_at_write is
+    NOT touched here, so the LLM answer-rewrite trigger fires on schedule.
+
+    Follows the staged protocol per page: staged write → update_page_hash
+    (revalidates served in-txn; a concurrent demotion discards the staged
+    file) → os.replace. Content-compared, so untouched pages are no-ops and
+    pages regenerated earlier this run (already carrying the fresh block)
+    are skipped naturally. Returns the number of pages refreshed."""
+    pages_dir = faq_pages_dir(storage_dir)
+    refreshed = 0
+    for row in await fstore.list_clusters(repo_key):
+        if row["status"] != "served":
+            continue
+        path = os.path.join(pages_dir, f"{row['slug']}.md")
+        if not os.path.isfile(path):
+            continue          # missing served pages are the regen path's job
+        with open(path, encoding="utf-8") as f:
+            current = f.read()
+        variants = await fstore.variant_texts(row["id"])
+        updated = _replace_also_asked(
+            current, _also_asked_block(row["canonical"], variants))
+        if updated == current:
+            continue
+        content_hash = write_staged(storage_dir, row["slug"], updated)
+        if await fstore.update_page_hash(row["id"], content_hash):
+            promote_staged(storage_dir, row["slug"])
+            refreshed += 1
+        else:
+            try:
+                os.remove(os.path.join(pages_dir, f"{row['slug']}.md.staged"))
+            except FileNotFoundError:
+                pass
+    return refreshed
+
+
 async def publish_page(fstore: FAQStore, *, storage_dir: str, cluster_row,
                        content: str, route: int, victim_id: Optional[str],
                        wiki_commit: str, cited_files: List[str],
