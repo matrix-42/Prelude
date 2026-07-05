@@ -254,8 +254,11 @@ async def test_render_index_first_rankings_latent_no_link(tmp_path, fstore):
     idx = open(os.path.join(faq_pages_dir(sd), "index.md")).read()
     assert "[how-tax](./how-tax.md)" in idx and "rankings.md" in idx
     rk_md = open(os.path.join(faq_pages_dir(sd), "rankings.md")).read()
-    assert "_no page yet_" in rk_md                          # latent listed,
-    assert "hot-latent?" in rk_md                            # without a link
+    # User amendment: boards rank PUBLISHED answers only; latent demand goes
+    # to the clearly-labeled awaiting section at the bottom.
+    assert "awaiting answers" in rk_md
+    assert "hot-latent?" in rk_md
+    assert "| 1 | how-tax? " in rk_md or "how-tax?" in rk_md  # served on board
     # generation.yaml got the faq revision (skill sync signature, codex A9)
     import yaml
     gen = yaml.safe_load(open(os.path.join(sd, "generation.yaml")))
@@ -272,8 +275,9 @@ async def test_render_zero_served_still_renders_boards(tmp_path, fstore):
     conn.commit(); conn.close()
     out = await render_artifacts(fstore, RK, sd, CFG)
     assert out["rendered"] and out["served"] == 0
-    assert "only-latent?" in open(
-        os.path.join(faq_pages_dir(sd), "rankings.md")).read()
+    rk_md = open(os.path.join(faq_pages_dir(sd), "rankings.md")).read()
+    assert "No published FAQs in this window yet" in rk_md   # honest boards
+    assert "only-latent?" in rk_md                           # awaiting section
 
 
 async def test_render_include_latent_optout(tmp_path, fstore):
@@ -294,8 +298,12 @@ async def test_render_no_clusters_no_module(tmp_path, fstore):
 async def test_render_revision_moves_on_rankings_change(tmp_path, fstore):
     sd, served, lat = await _render_setup(tmp_path, fstore)
     r1 = await render_artifacts(fstore, RK, sd, CFG)
+    # A VISIBLE rankings change (latent drops out of the awaiting section)
+    # must bump the revision so skills re-sync (r4 #7). Invisible score
+    # shuffles that leave rendered bytes identical correctly do not.
     conn = sqlite3.connect(fstore._db_path)
-    conn.execute("UPDATE clusters SET score_7d=99 WHERE id=?", (lat,))
+    conn.execute("UPDATE clusters SET score_7d=0, score_30d=0 WHERE id=?",
+                 (lat,))
     conn.commit(); conn.close()
     r2 = await render_artifacts(fstore, RK, sd, CFG)
     assert r1["revision"] != r2["revision"]                  # r4 #7

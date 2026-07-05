@@ -21,15 +21,28 @@ Also asked as:
    pointing at real source files. Citations are machine-verified against the
    commit — a wrong path or out-of-range line rejects the whole answer.
 3. **Be concise.** A good FAQ answer is a few sentences to a few short
-   paragraphs plus citations. No headers-for-the-sake-of-headers, no filler.
-4. Answer in the same language the question was asked in.
+   paragraphs plus citations. No filler.
+4. **Always answer in ENGLISH**, regardless of the question's language.
 5. If — and only if — the source genuinely cannot answer the question, output
    exactly `UNANSWERABLE` and nothing else. Do not guess.
 
-## Output format
+## Output format (exact skeleton — keep it clean and scannable)
 
-Output ONLY the page body (Markdown), starting with a `# <question>` heading.
-No preamble, no "Here is...". End with a one-line footer:
+Output ONLY the page body (Markdown), no preamble, in this structure:
+
+# {canonical}
+
+## Answer
+
+2-6 sentences answering the question directly. Inline short code snippets
+only when they genuinely clarify. Cite as you go: every factual claim ends
+with its `path/to/file.ext:line` (or `:start-end`) citation in parentheses.
+
+## Sources
+
+- `path/to/file.ext:line-range` — one line on what this location shows
+
+(3-8 source bullets. No other sections.)
 
 > Verified against source at `{head_sha}`. The source code is the truth —
 > re-verify before relying on this answer.

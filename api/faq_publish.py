@@ -206,11 +206,31 @@ def promote_staged(storage_dir: str, slug: str) -> None:
                os.path.join(pages, f"{slug}.md"))
 
 
+def _also_asked_block(canonical: str, variants: List[str]) -> str:
+    """Deterministic variants section (user rule: the phrasings people
+    actually used must appear on the page — injected by the orchestrator, not
+    left to the LLM)."""
+    import re as _re
+    def _norm(x):
+        return _re.sub(r"\s+", " ", x.strip().lower())
+    seen = {_norm(canonical)}
+    uniq = []
+    for v in variants:
+        if v and _norm(v) not in seen:
+            seen.add(_norm(v))
+            uniq.append(v.strip())
+    if not uniq:
+        return ""
+    return ("\n\n## Also asked\n\n"
+            + "\n".join(f"- {v}" for v in uniq[:8]) + "\n")
+
+
 async def publish_page(fstore: FAQStore, *, storage_dir: str, cluster_row,
                        content: str, route: int, victim_id: Optional[str],
                        wiki_commit: str, cited_files: List[str],
                        cleared_reasons: List[str],
-                       cleared_conflict_ids: List[int], cfg: FaqConfig) -> None:
+                       cleared_conflict_ids: List[int], cfg: FaqConfig,
+                       variants: Optional[List[str]] = None) -> None:
     """The full §6 step-6 protocol for one page: staged write → ONE faq.db
     transaction (promote/refresh + victim demotion + tombstones + metadata,
     revalidated in-txn) → os.replace. The caller re-renders artifacts after
@@ -220,6 +240,9 @@ async def publish_page(fstore: FAQStore, *, storage_dir: str, cluster_row,
     refresh trigger channel (STALE_UPDATE intersects its changed-file list
     with these; wiki pages play no part, per the source-only rule)."""
     slug = cluster_row["slug"]
+    if variants:
+        content = content.rstrip() + _also_asked_block(
+            cluster_row["canonical"], variants)
     content_hash = write_staged(storage_dir, slug, content)
     variants_count = await fstore.variant_count(cluster_row["id"])
     await fstore.commit_publication(
@@ -283,7 +306,12 @@ async def render_artifacts(fstore: FAQStore, repo_key: str, storage_dir: str,
         return os.path.isfile(os.path.join(pages_dir, f"{r['slug']}.md"))
     on_disk = [r for r in served if _exists(r)]
 
-    rankings_md = _render_rankings(rows, cfg)
+    # Boards may only reference pages that EXIST on disk (codex intent C1):
+    # a served row whose file vanished must not become a dead board link.
+    _disk_ok = {r["id"] for r in on_disk}
+    rows_for_boards = [r for r in rows
+                       if r["status"] != "served" or r["id"] in _disk_ok]
+    rankings_md = _render_rankings(rows_for_boards, cfg)
     index_md = _render_index(on_disk)
     # Last-moment existence recheck (S4R #4): a purge racing this render must
     # not leave manifest entries for vanished pages. (The per-wiki flock in
@@ -345,39 +373,49 @@ def _render_index(served_on_disk: list) -> str:
 
 
 def _render_rankings(rows: list, cfg: FaqConfig) -> str:
-    """7/30/100-day boards over ALL non-archived clusters (latent included
-    unless ranking_include_latent is off) — never empty while there is usage
-    (user requirement / r4 #2-crit)."""
+    """7/30/100-day boards over SERVED clusters only (user amendment: a board
+    full of unclickable 'no page yet' rows is useless to readers). Latent
+    demand is surfaced separately in one clearly-labeled 'awaiting answers'
+    tail section — so the page is never empty while there is usage, but every
+    board row is a clickable answer."""
     from api.faq_intake import _matches_ignored
     include_latent = cfg.ranking_include_latent
-    pool = [r for r in rows
-            if (r["status"] == "served"
-                or (include_latent and r["status"] == "latent"))
-            # Render-side pattern re-check: a pattern added AFTER a question
-            # was clustered still suppresses it from the boards.
-            and not _matches_ignored(r["canonical"], cfg.ignored_patterns)]
+    visible = [r for r in rows
+               if not _matches_ignored(r["canonical"], cfg.ignored_patterns)]
+    served = [r for r in visible if r["status"] == "served"]
+    latent = [r for r in visible if r["status"] == "latent"] \
+        if include_latent else []
     out = ["# FAQ Rankings", "",
-           "What agents asked most, per rolling window. Entries without a",
-           "page link have not (yet) earned a published answer.", ""]
+           "The most-asked questions with PUBLISHED answers, per rolling",
+           "window. Questions still awaiting an answer are listed at the",
+           "bottom.", ""]
     windows = [("Last 7 days", "score_7d", cfg.ranking_windows["7d"]["limit"]),
                ("Last 30 days", "score_30d", cfg.ranking_windows["30d"]["limit"]),
                ("Last 100 days", "score_100d", cfg.ranking_windows["100d"]["limit"])]
     for title, col, limit in windows:
-        ranked = sorted((r for r in pool if (r[col] or 0) > 0),
+        ranked = sorted((r for r in served if (r[col] or 0) > 0),
                         key=lambda r: (-(r[col] or 0), r["id"]))[:limit]
         out += [f"## {title}", ""]
         if not ranked:
-            out += ["_No questions in this window._", ""]
+            out += ["_No published FAQs in this window yet._", ""]
             continue
         out += ["| # | Question | Score | Page |", "|---|---|---:|---|"]
         for i, r in enumerate(ranked, 1):
             q = r["canonical"].replace("|", "\\|")
-            page = (f"[{r['slug']}](./{r['slug']}.md)"
-                    if r["status"] == "served" else "_no page yet_")
-            out.append(f"| {i} | {q} | {round(r[col], 1)} | {page} |")
+            out.append(f"| {i} | {q} | {round(r[col], 1)} | "
+                       f"[{r['slug']}](./{r['slug']}.md) |")
+        out.append("")
+    hot_latent = sorted((r for r in latent if (r["score_7d"] or 0) > 0
+                         or (r["score_30d"] or 0) > 0),
+                        key=lambda r: (-(r["score_30d"] or 0), r["id"]))[:10]
+    if hot_latent:
+        out += ["## Hot questions awaiting answers", "",
+                "Frequently asked, not yet published (answers are generated "
+                "nightly when they qualify):", ""]
+        for r in hot_latent:
+            out.append(f"- {r['canonical']}")
         out.append("")
     return "\n".join(out) + "\n"
-
 
 def _atomic_write(path: str, content: str) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)

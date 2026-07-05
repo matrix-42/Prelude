@@ -230,15 +230,15 @@ class FaqConfig:
     admission_margin_ratio: float = 1.10
     admission_margin_abs: float = 1.0
     grace_days: int = 14
-    max_page_updates_per_run: int = 20
+    max_page_updates_per_run: int = 30
     max_conflict_regens_per_run: int = 5
     demote_after_failed_regens: int = 2
     # publish — Route 2 (relative top-up)
     topup_enabled: bool = True
     topup_floor_freshness: float = 3.0
     topup_floor_uniq_sessions: int = 1
-    topup_max_per_run: int = 5
-    topup_retry_cooldown_days: int = 7
+    topup_max_per_run: int = 15
+    topup_retry_cooldown_days: int = 1
     # intake
     max_new_per_repo_per_run: int = 200
     max_new_global_per_run: int = 2000
@@ -544,6 +544,7 @@ class FAQStore:
         relevant_pages: Optional[List[Dict[str, Any]]] = None,
         pinned_slugs: Sequence[str] = (),
         decision: Optional[Tuple[str, str, int]] = None,
+        display_question: Optional[str] = None,
     ) -> str:
         """Create a latent cluster + its first variant + ledger flip + decision
         applied — ONE transaction. Slug collisions get a numeric suffix. Pins
@@ -556,6 +557,7 @@ class FAQStore:
         """
         norm = normalize_question(question)
         th = question_hash(question)
+        shown = display_question or question   # English-only archive display
         base_slug = make_slug(canonical)
         conn = self._conn()
         try:
@@ -594,7 +596,7 @@ class FAQStore:
                 "INSERT INTO variants (repo_key, text_hash, norm_text,"
                 " cluster_id, question, count, first_seen, last_seen)"
                 " VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-                (repo_key, th, norm, cid, question, now_iso, now_iso))
+                (repo_key, th, norm, cid, shown, now_iso, now_iso))
             self._finish_intake_txn(conn, event_id=event_id, run_id=run_id,
                                     decision=decision)
             conn.execute("COMMIT")
@@ -615,7 +617,8 @@ class FAQStore:
     def _attach_variant_sync(self, cluster_id: str, repo_key: str, question: str,
                              *, event_id: Optional[str], run_id: str,
                              now_iso: str,
-                             decision: Optional[Tuple[str, str, int]] = None) -> str:
+                             decision: Optional[Tuple[str, str, int]] = None,
+                             display_question: Optional[str] = None) -> str:
         """Merge decision: attach a phrasing to a cluster + ledger flip +
         decision applied — ONE transaction (S1R #1).
 
@@ -635,13 +638,14 @@ class FAQStore:
                 logger.info("faq attach_variant: hash owned by %s, not %s — "
                             "applying to owner", owner["cluster_id"], cluster_id)
                 target = owner["cluster_id"]
+            shown = display_question or question
             conn.execute(
                 "INSERT INTO variants (repo_key, text_hash, norm_text, cluster_id,"
                 " question, count, first_seen, last_seen)"
                 " VALUES (?, ?, ?, ?, ?, 1, ?, ?)"
                 " ON CONFLICT(repo_key, text_hash) DO UPDATE SET"
                 " count = count + 1, last_seen = excluded.last_seen",
-                (repo_key, th, norm, target, question, now_iso, now_iso))
+                (repo_key, th, norm, target, shown, now_iso, now_iso))
             conn.execute(
                 "UPDATE clusters SET last_seen = ?, updated_at = ? WHERE id = ?",
                 (now_iso, now_iso, target))

@@ -2964,18 +2964,25 @@ async def faq_rankings(key: str):
         cfg = load_faq_config(_rt, _ow, _rp)
     except Exception:  # noqa: BLE001 — unparseable key → defaults
         cfg = FaqConfig()
-    pool = [r for r in rows
-            if (r["status"] == "served"
-                or (cfg.ranking_include_latent and r["status"] == "latent"))
-            and not _matches_ignored(r["canonical"], cfg.ignored_patterns)]
+    visible = [r for r in rows
+               if not _matches_ignored(r["canonical"], cfg.ignored_patterns)]
+    served = [r for r in visible if r["status"] == "served"]
+    latent = [r for r in visible if r["status"] == "latent"] \
+        if cfg.ranking_include_latent else []
     windows = {}
     for wk, col in (("7d", "score_7d"), ("30d", "score_30d"),
                     ("100d", "score_100d")):
         limit = cfg.ranking_windows[wk]["limit"]
-        ranked = sorted((r for r in pool if (r[col] or 0) > 0),
+        # Boards rank PUBLISHED answers only (user amendment: unclickable
+        # rows are useless to readers); latent demand goes to `unanswered`.
+        ranked = sorted((r for r in served if (r[col] or 0) > 0),
                         key=lambda r: (-(r[col] or 0), r["id"]))[:limit]
         windows[wk] = [_cluster_public(r) for r in ranked]
-    return {"repo_key": key, "windows": windows}
+    unanswered = sorted((r for r in latent if (r["score_7d"] or 0) > 0
+                         or (r["score_30d"] or 0) > 0),
+                        key=lambda r: (-(r["score_30d"] or 0), r["id"]))[:10]
+    return {"repo_key": key, "windows": windows,
+            "unanswered": [_cluster_public(r) for r in unanswered]}
 
 
 class _FaqPinBody(BaseModel):

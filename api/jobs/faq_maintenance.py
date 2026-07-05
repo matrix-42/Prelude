@@ -263,7 +263,7 @@ async def _generate_one(job, store, fstore: FAQStore, rk: str, item: dict,
                     victim_id=item.get("victim_id"), wiki_commit=head,
                     cited_files=gate.cited_paths,
                     cleared_reasons=reasons_at_start,
-                    cleared_conflict_ids=[], cfg=cfg)
+                    cleared_conflict_ids=[], cfg=cfg, variants=variants)
         except PublicationConflict as e:
             logger.warning(f"[{job.job_id}] faq publish skipped (stale plan): {e}")
             return

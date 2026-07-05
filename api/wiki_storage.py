@@ -1021,8 +1021,9 @@ def read_full_wiki_multi(
                     if p.get("id") not in ("index", "rankings")]
         _on_disk = {f[:-3] for f in os.listdir(_faq_pages_dir)
                     if f.endswith(".md")} - {"index", "rankings"}
+        # manifest ∩ disk ONLY (codex intent C4): disk leftovers that fell out
+        # of the manifest are not published content and must not render.
         _order = [p["id"] for p in _ordered if p.get("id") in _on_disk]
-        _order += sorted(_on_disk - set(_order))   # manifest-less leftovers
         _titles = {p["id"]: p.get("title") for p in _ordered}
         faq_section_pages: list[str] = []
         for _stem in _order:

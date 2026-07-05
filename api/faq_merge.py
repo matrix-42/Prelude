@@ -36,7 +36,7 @@ from api.wiki_llm import call_llm
 logger = logging.getLogger(__name__)
 
 _VALID_ACTIONS = {"merge_into_existing_cluster", "create_new_cluster",
-                  "related_not_duplicate"}
+                  "related_not_duplicate", "discard"}
 
 
 _MAX_CANONICAL_CHARS = 160   # index entries are context, not content
@@ -217,7 +217,20 @@ async def apply_decisions(fstore: FAQStore, repo_key: str, run_id: str,
                     and row["status"] != "archived")
 
         action = d["action"]
+        # English-only archive (user rule): the merge output carries
+        # question_en — the stored variant display text. Hashing/dedup stays
+        # on the RAW text; only display fields are English.
+        q_en = (d.get("question_en") or "").strip() or src["question"]
         try:
+            if action == "discard":
+                # Not a real question (test strings, "question 3", meta):
+                # consume the ledger row, never create a cluster (user #4).
+                await fstore.mark_ledger_done(src["event_id"], run_id,
+                                              note="discarded")
+                await fstore.mark_decision_applied(run_id, repo_key, seq)
+                consumed.add(qid)
+                stats["applied"] += 1
+                continue
             if action == "merge_into_existing_cluster":
                 target = d.get("cluster_id")
                 if isinstance(target, str) and target.startswith("same_as:"):
@@ -228,31 +241,35 @@ async def apply_decisions(fstore: FAQStore, repo_key: str, run_id: str,
                     await fstore.attach_variant(
                         target, repo_key, src["question"],
                         event_id=src["event_id"], run_id=run_id,
-                        now_iso=now_iso, decision=(run_id, repo_key, seq))
+                        now_iso=now_iso, decision=(run_id, repo_key, seq),
+                        display_question=q_en)
                 else:
                     # Unknown/foreign/archived target: degrade to create
                     # (logged) rather than dropping the question (S3R #2).
                     logger.warning("faq merge %s: invalid merge target %r — "
                                    "creating instead", repo_key, target)
                     await fstore.create_cluster(
-                        repo_key, src["question"], question=src["question"],
+                        repo_key, q_en, question=src["question"],
                         event_id=src["event_id"], run_id=run_id,
                         now_iso=now_iso, pinned_slugs=cfg.pinned_clusters,
-                        decision=(run_id, repo_key, seq))
+                        decision=(run_id, repo_key, seq),
+                        display_question=q_en)
             elif action == "create_new_cluster":
                 created_by_qid[qid] = await fstore.create_cluster(
-                    repo_key, d.get("canonical_question") or src["question"],
+                    repo_key, d.get("canonical_question") or q_en,
                     question=src["question"], event_id=src["event_id"],
                     run_id=run_id, now_iso=now_iso,
                     pinned_slugs=cfg.pinned_clusters,
-                    decision=(run_id, repo_key, seq))
+                    decision=(run_id, repo_key, seq),
+                    display_question=q_en)
             else:  # related_not_duplicate
                 new_id = created_by_qid[qid] = await fstore.create_cluster(
-                    repo_key, d.get("canonical_question") or src["question"],
+                    repo_key, d.get("canonical_question") or q_en,
                     question=src["question"], event_id=src["event_id"],
                     run_id=run_id, now_iso=now_iso,
                     pinned_slugs=cfg.pinned_clusters,
-                    decision=(run_id, repo_key, seq))
+                    decision=(run_id, repo_key, seq),
+                    display_question=q_en)
                 related = d.get("cluster_id")
                 if related and new_id != related and await _valid_target(related):
                     # Best-effort symmetric metadata; not part of any gate.

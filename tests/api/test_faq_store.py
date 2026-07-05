@@ -264,7 +264,7 @@ def test_route2_respects_cooldown_and_cap(store):
     cfg = FaqConfig(served_limit=10, topup_max_per_run=2)
     recently_failed = _seed_cluster(
         store, slug="failed", freshness=6.0, uniq=1,
-        last_gen_attempt_at=(NOW - timedelta(days=2)).isoformat())
+        last_gen_attempt_at=(NOW - timedelta(hours=6)).isoformat())
     ok1 = _seed_cluster(store, slug="ok1", freshness=5.0, uniq=1)
     ok2 = _seed_cluster(store, slug="ok2", freshness=4.0, uniq=1)
     ok3 = _seed_cluster(store, slug="ok3", freshness=3.5, uniq=1)
@@ -712,7 +712,7 @@ def test_route1_respects_failed_gen_cooldown(store):
     not re-enter the Route-1 admission plan within the cooldown window."""
     hot_failed = _seed_cluster(
         store, slug="hot-unanswerable", freshness=20.0, uniq=4,
-        last_gen_attempt_at=(NOW - timedelta(days=2)).isoformat())
+        last_gen_attempt_at=(NOW - timedelta(hours=6)).isoformat())
     conn = sqlite3.connect(store._db_path)
     conn.execute("UPDATE clusters SET failed_regens=3 WHERE id=?", (hot_failed,))
     conn.commit(); conn.close()
@@ -724,6 +724,6 @@ def test_route1_respects_failed_gen_cooldown(store):
     # After the cooldown expires it may retry.
     conn = sqlite3.connect(store._db_path)
     conn.execute("UPDATE clusters SET last_gen_attempt_at=? WHERE id=?",
-                 ((NOW - timedelta(days=8)).isoformat(), hot_failed))
+                 ((NOW - timedelta(days=2)).isoformat(), hot_failed))
     conn.commit(); conn.close()
     assert hot_failed in [c.cluster_id for c in _admissions(store)]

@@ -24,6 +24,7 @@ export default function FaqPage({ params }: { params: Promise<{ key: string }> }
   const { key } = use(params);
   const [clusters, setClusters] = useState<Cluster[]>([]);
   const [windows, setWindows] = useState<Record<string, Cluster[]>>({});
+  const [unanswered, setUnanswered] = useState<Cluster[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -38,6 +39,7 @@ export default function FaqPage({ params }: { params: Promise<{ key: string }> }
       ]);
       setClusters(c.clusters ?? []);
       setWindows(r.windows ?? {});
+      setUnanswered(r.unanswered ?? []);
       setError(null);
     } catch (e) {
       setError(String(e));
@@ -69,15 +71,17 @@ export default function FaqPage({ params }: { params: Promise<{ key: string }> }
           <div key={wk} className="rounded border border-gray-300 p-3 dark:border-gray-700">
             <h2 className="mb-2 font-semibold">{title}</h2>
             {(windows[wk] ?? []).length === 0 ? (
-              <div className="text-sm opacity-60">No questions in this window.</div>
+              <div className="text-sm opacity-60">No published FAQs in this window yet.</div>
             ) : (
               <ol className="list-decimal pl-5 text-sm">
                 {(windows[wk] ?? []).map((c) => (
                   <li key={c.cluster_id} className="mb-1">
-                    {c.canonical}
-                    {c.status !== "served" && (
-                      <span className="ml-1 opacity-50">(no page yet)</span>
-                    )}
+                    {c.page_id ? (
+                      <a className="underline" target="_blank"
+                         href={`/api/wiki/lookup/page/${encodeURIComponent(key)}/${c.page_id}`}>
+                        {c.canonical}
+                      </a>
+                    ) : c.canonical}
                   </li>
                 ))}
               </ol>
@@ -85,6 +89,17 @@ export default function FaqPage({ params }: { params: Promise<{ key: string }> }
           </div>
         ))}
       </div>
+
+      {unanswered.length > 0 && (
+        <div className="mb-8 rounded border border-dashed border-gray-300 p-3 dark:border-gray-700">
+          <h2 className="mb-2 font-semibold">Hot questions awaiting answers</h2>
+          <ul className="list-disc pl-5 text-sm opacity-80">
+            {unanswered.map((c) => (
+              <li key={c.cluster_id}>{c.canonical}</li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <h2 className="mb-2 text-xl font-semibold">All clusters</h2>
       <div className="overflow-x-auto">
@@ -98,9 +113,20 @@ export default function FaqPage({ params }: { params: Promise<{ key: string }> }
             </tr>
           </thead>
           <tbody>
-            {clusters.map((c) => (
+            {[...clusters].sort((a, b) => {
+              const ap = a.status === "served" ? 0 : 1;
+              const bp = b.status === "served" ? 0 : 1;
+              return ap - bp || b.freshness - a.freshness;   // pages first
+            }).map((c) => (
               <tr key={c.cluster_id} className="border-b align-top">
-                <td className="p-2">{c.canonical}</td>
+                <td className="p-2">
+                  {c.page_id ? (
+                    <a className="underline" target="_blank"
+                       href={`/api/wiki/lookup/page/${encodeURIComponent(key)}/${c.page_id}`}>
+                      {c.canonical}
+                    </a>
+                  ) : c.canonical}
+                </td>
                 <td className="p-2">{c.status}{c.pinned ? " 📌" : ""}</td>
                 <td className="p-2 text-right">{c.freshness.toFixed(1)}</td>
                 <td className="p-2 text-right">
