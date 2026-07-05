@@ -59,18 +59,17 @@ def setup_arms():
 
 
 def questions():
-    """12 covered (real served canonicals, non-synthetic) + 4 uncovered."""
+    """5 total (user decision 2026-07-05: '5 个题就可以了'):
+    3 covered (real served canonicals, non-synthetic) + 2 uncovered."""
     import urllib.request
     d = json.load(urllib.request.urlopen(
         f"http://localhost:8001/api/faq/{RK}"))
     covered = [c["canonical"] for c in d["clusters"]
                if c["status"] == "served"
-               and not c["slug"].startswith("synthetic-")][:12]
+               and not c["slug"].startswith("synthetic-")][:3]
     uncovered = [
-        "What is the exact JVM version check done at installer startup?",
         "How are database backup rotations scheduled and pruned?",
         "启动脚本里内存参数是怎么根据机器规格自动计算的?",
-        "Where does the product write its crash dumps on Linux?",
     ]
     return covered, uncovered
 
