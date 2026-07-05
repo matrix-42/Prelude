@@ -679,3 +679,22 @@ def test_ui_faq_only_wiki_no_arch(tmp_path, monkeypatch):
     assert secs["__repo__"]["pages"] == ["prelude-faq__rankings"]
     assert secs["prelude-faq"]["pages"] == [
         "prelude-faq__how-auth", "prelude-faq__how-tax"]
+
+
+def test_publish_strips_preamble_and_places_variants_before_footer():
+    from api.faq_publish import (_also_asked_block, _insert_before_footer,
+                                 _strip_faq_preamble)
+    md = ("Now I have everything verified to write the FAQ answer.\n\n"
+          "# How does X work?\n\n## Answer\n\nBody (src/a.py:1).\n\n"
+          "## Sources\n\n- `src/a.py:1` — thing\n\n"
+          "> Verified against source at `abc`. The source code is the truth —\n"
+          "> re-verify before relying on this answer.\n")
+    stripped = _strip_faq_preamble(md)
+    assert stripped.startswith("# How does X work?")        # narration gone
+    assert _strip_faq_preamble(stripped) == stripped        # idempotent
+    block = _also_asked_block("How does X work?",
+                              ["how does x work?",          # canonical dup
+                               "why is X configured this way?"])
+    assert "why is X configured this way?" in block
+    final = _insert_before_footer(stripped, block)
+    assert final.index("## Also asked") < final.index("> Verified")

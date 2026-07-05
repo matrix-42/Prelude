@@ -206,6 +206,32 @@ def promote_staged(storage_dir: str, slug: str) -> None:
                os.path.join(pages, f"{slug}.md"))
 
 
+def _strip_faq_preamble(md: str) -> str:
+    """Deterministically drop any LLM narration before the first `# ` heading
+    (the skeleton REQUIRES the page to start with it; observed leak: "Now I
+    have everything verified to write the FAQ answer."). If no heading exists
+    in the first 15 lines, leave content untouched (the gate already vetted
+    it)."""
+    lines = (md or "").splitlines()
+    for i, ln in enumerate(lines[:15]):
+        if ln.startswith("# "):
+            return "\n".join(lines[i:]).strip() + "\n"
+    return md
+
+
+def _insert_before_footer(md: str, block: str) -> str:
+    """Place a section before the trailing `> Verified...` footer when
+    present, else append."""
+    if not block:
+        return md
+    lines = md.rstrip().splitlines()
+    for i in range(len(lines) - 1, max(len(lines) - 4, -1), -1):
+        if lines[i].startswith("> Verified"):
+            return "\n".join(lines[:i]).rstrip() + block + "\n" + \
+                "\n".join(lines[i:]) + "\n"
+    return md.rstrip() + block
+
+
 def _also_asked_block(canonical: str, variants: List[str]) -> str:
     """Deterministic variants section (user rule: the phrasings people
     actually used must appear on the page — injected by the orchestrator, not
@@ -240,9 +266,10 @@ async def publish_page(fstore: FAQStore, *, storage_dir: str, cluster_row,
     refresh trigger channel (STALE_UPDATE intersects its changed-file list
     with these; wiki pages play no part, per the source-only rule)."""
     slug = cluster_row["slug"]
+    content = _strip_faq_preamble(content)
     if variants:
-        content = content.rstrip() + _also_asked_block(
-            cluster_row["canonical"], variants)
+        content = _insert_before_footer(content, _also_asked_block(
+            cluster_row["canonical"], variants))
     content_hash = write_staged(storage_dir, slug, content)
     variants_count = await fstore.variant_count(cluster_row["id"])
     await fstore.commit_publication(
