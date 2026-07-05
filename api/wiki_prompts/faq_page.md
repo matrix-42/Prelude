@@ -20,6 +20,12 @@ Also asked as:
 2. **Every factual claim carries a `file:line` or `file:start-end` citation**
    pointing at real source files. Citations are machine-verified against the
    commit — a wrong path or out-of-range line rejects the whole answer.
+   The path MUST be the full repository-relative path from the repo root,
+   exactly as Glob/Grep print it (e.g.
+   `common/src/main/java/com/bsc/api/Foo.java:42`). A bare filename like
+   `Foo.java:42` is ALWAYS invalid and rejects the whole answer — before
+   writing any citation, confirm its full path with Glob and copy it
+   verbatim.
 3. **Be concise.** A good FAQ answer is a few sentences to a few short
    paragraphs plus citations. No filler.
 4. **Always answer in ENGLISH**, regardless of the question's language.
