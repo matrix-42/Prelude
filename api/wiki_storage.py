@@ -974,6 +974,20 @@ def read_full_wiki_multi(
             all_pages.append({"id": pid, "title": title, "content": content, "filePaths": [], "importance": "high", "relatedPages": []})
             generated_pages[pid] = {"id": pid, "title": title, "content": content, "filePaths": [], "importance": "high", "relatedPages": []}
             repo_section_pages.append(pid)
+    # FAQ rankings sits ADJACENT, directly below Architecture Overview (user
+    # requirement; codex consult: sibling page, not a one-page section). The
+    # id keeps the module namespace so conflict routing/page lookup still
+    # resolve to modules/prelude-faq/pages/rankings.md.
+    _faq_rankings_md = os.path.join(modules_dir, "prelude-faq", "pages",
+                                    "rankings.md")
+    if os.path.isfile(_faq_rankings_md):
+        pid = "prelude-faq__rankings"
+        content = open(_faq_rankings_md, encoding="utf-8").read()
+        entry = {"id": pid, "title": "FAQ Rankings", "content": content,
+                 "filePaths": [], "importance": "medium", "relatedPages": []}
+        all_pages.append(entry)
+        generated_pages[pid] = entry
+        repo_section_pages.append(pid)
 
     if repo_section_pages:
         sections.append({"id": "__repo__", "title": repo_name, "pages": repo_section_pages})
@@ -985,10 +999,56 @@ def read_full_wiki_multi(
     # fragility fix). A module manifest value still fills in if gen lacks it.
     guidance_used: Optional[str] = gen.get("guidance_used")
     record_modules = {m["name"]: m for m in gen.get("record", {}).get("modules", [])}
+
+    # --- FAQ section (above all module sections; user requirement) ---
+    # Placement/OWNERSHIP: content comes from FAQ_MAINTENANCE artifacts; this
+    # is display only. index.md hidden (like every module); rankings.md lives
+    # under Architecture Overview above. Manifest order = freshness order;
+    # titles = canonical question (manifest) with H1 fallback (codex AMEND).
+    _faq_dir = os.path.join(modules_dir, "prelude-faq")
+    _faq_pages_dir = os.path.join(_faq_dir, "pages")
+    if os.path.isdir(_faq_pages_dir):
+        import json as _json
+        _faq_manifest: Dict[str, Any] = {}
+        _mpath = os.path.join(_faq_dir, "manifest.json")
+        if os.path.isfile(_mpath):
+            try:
+                _faq_manifest = _json.load(open(_mpath, encoding="utf-8"))
+            except Exception:
+                _faq_manifest = {}
+        _ordered = [p for p in (_faq_manifest.get("wiki_structure") or {})
+                    .get("pages", [])
+                    if p.get("id") not in ("index", "rankings")]
+        _on_disk = {f[:-3] for f in os.listdir(_faq_pages_dir)
+                    if f.endswith(".md")} - {"index", "rankings"}
+        _order = [p["id"] for p in _ordered if p.get("id") in _on_disk]
+        _order += sorted(_on_disk - set(_order))   # manifest-less leftovers
+        _titles = {p["id"]: p.get("title") for p in _ordered}
+        faq_section_pages: list[str] = []
+        for _stem in _order:
+            _fp = os.path.join(_faq_pages_dir, f"{_stem}.md")
+            try:
+                _content = open(_fp, encoding="utf-8").read()
+            except OSError:
+                continue
+            _title = _titles.get(_stem) or _extract_h1(_fp) or \
+                _stem.replace("-", " ").title()
+            _pid = f"prelude-faq__{_stem}"
+            _entry = {"id": _pid, "title": _title, "content": _content,
+                      "filePaths": [], "importance": "medium",
+                      "relatedPages": []}
+            all_pages.append(_entry)
+            generated_pages[_pid] = _entry
+            faq_section_pages.append(_pid)
+        if faq_section_pages:
+            sections.append({"id": "prelude-faq", "title": "FAQ",
+                             "pages": faq_section_pages})
+            root_sections.append("prelude-faq")
+
     if os.path.isdir(modules_dir):
         for mod_dir in sorted(os.listdir(modules_dir)):
             if mod_dir in RESERVED_SYNTHETIC_MODULES:
-                continue  # FAQ renders via its own /faq view, not as a module
+                continue  # FAQ rendered above as its own section (+ rankings under the arch overview); generic module loop skips it
             mod_path = os.path.join(modules_dir, mod_dir)
             if not os.path.isdir(mod_path):
                 continue

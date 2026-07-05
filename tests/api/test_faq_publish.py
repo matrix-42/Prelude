@@ -583,3 +583,91 @@ def test_s4r6_synthetic_root_reserved_repo_name(tmp_path):
     mods = ensure_modules(tmp_path, [], "prelude-faq")
     assert mods[0]["name"] == "prelude-faq-src"
     assert mods[0].get("synthetic_root")
+
+
+# ---------------------------------------------------------------------------
+# UI-FAQ (task #51) — wiki-view placement (codex-consulted design)
+# ---------------------------------------------------------------------------
+
+def _ui_wiki(tmp_path, monkeypatch, *, with_arch=True, with_rankings=True,
+             with_faq_pages=True, with_module=True):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from api import wiki_storage
+    from api.job_model import make_repo_key
+    rk = make_repo_key("github", "acme", "shop", "en", "main")
+    sd = wiki_storage.get_storage_dir_by_key(rk)
+    os.makedirs(os.path.join(sd, "pages"), exist_ok=True)
+    with open(os.path.join(sd, "generation.yaml"), "w") as f:
+        f.write("init:\n  repo: shop\n  branch: main\n")
+    if with_arch:
+        with open(os.path.join(sd, "pages", "architecture-overview.md"), "w") as f:
+            f.write("# Arch\nbody")
+    faq = os.path.join(sd, "modules", "prelude-faq", "pages")
+    if with_rankings or with_faq_pages:
+        os.makedirs(faq, exist_ok=True)
+        with open(os.path.join(faq, "index.md"), "w") as f:
+            f.write("# FAQ Index\n")
+    if with_rankings:
+        with open(os.path.join(faq, "rankings.md"), "w") as f:
+            f.write("# FAQ Rankings\nboards")
+    if with_faq_pages:
+        for slug, canon in (("how-tax", "How is tax computed?"),
+                            ("how-auth", "How does auth work?")):
+            with open(os.path.join(faq, f"{slug}.md"), "w") as f:
+                f.write(f"# {canon}\nanswer body")
+        json.dump({"wiki_structure": {"pages": [
+            {"id": "index", "title": "FAQ Index"},
+            {"id": "rankings", "title": "FAQ Rankings"},
+            {"id": "how-auth", "title": "How does auth work?"},
+            {"id": "how-tax", "title": "How is tax computed?"}]}},
+            open(os.path.join(sd, "modules", "prelude-faq",
+                              "manifest.json"), "w"))
+    if with_module:
+        core = os.path.join(sd, "modules", "core", "pages")
+        os.makedirs(core, exist_ok=True)
+        with open(os.path.join(core, "page-1.md"), "w") as f:
+            f.write("# Core P1\nbody")
+    from api.wiki_storage import read_full_wiki_multi
+    return read_full_wiki_multi("acme", "shop", "github", "en", branch="main")
+
+
+def test_ui_faq_section_order_and_exclusions(tmp_path, monkeypatch):
+    w = _ui_wiki(tmp_path, monkeypatch)
+    ws = w["wiki_structure"]
+    roots = ws["rootSections"]
+    # Order: repo section first, FAQ second (above modules), modules after.
+    assert roots[0] == "__repo__" and roots[1] == "prelude-faq"
+    assert any(r not in ("__repo__", "prelude-faq") for r in roots)
+    secs = {s["id"]: s for s in ws["sections"]}
+    # Rankings sits ADJACENT below Architecture Overview in the repo section.
+    assert secs["__repo__"]["pages"] == [
+        "__repo__architecture-overview", "prelude-faq__rankings"]
+    # FAQ section: manifest order, canonical titles, index+rankings excluded.
+    assert secs["prelude-faq"]["title"] == "FAQ"
+    assert secs["prelude-faq"]["pages"] == [
+        "prelude-faq__how-auth", "prelude-faq__how-tax"]
+    titles = {p["id"]: p["title"] for p in ws["pages"]}
+    assert titles["prelude-faq__how-tax"] == "How is tax computed?"
+    ids = [p["id"] for p in ws["pages"]]
+    assert len(ids) == len(set(ids))            # no duplicate page ids
+    assert "prelude-faq__index" not in ids      # index hidden like modules
+
+
+def test_ui_faq_absent_when_no_faq_module(tmp_path, monkeypatch):
+    w = _ui_wiki(tmp_path, monkeypatch, with_rankings=False,
+                 with_faq_pages=False)
+    ws = w["wiki_structure"]
+    assert "prelude-faq" not in ws["rootSections"]
+    assert all("prelude-faq" not in p["id"] for p in ws["pages"])
+
+
+def test_ui_faq_only_wiki_no_arch(tmp_path, monkeypatch):
+    # Edge (codex checklist): FAQ exists but no architecture page and no
+    # other modules — FAQ section still renders; no crash; rankings entry
+    # rides the repo section which then contains only the rankings page.
+    w = _ui_wiki(tmp_path, monkeypatch, with_arch=False, with_module=False)
+    ws = w["wiki_structure"]
+    secs = {s["id"]: s for s in ws["sections"]}
+    assert secs["__repo__"]["pages"] == ["prelude-faq__rankings"]
+    assert secs["prelude-faq"]["pages"] == [
+        "prelude-faq__how-auth", "prelude-faq__how-tax"]
