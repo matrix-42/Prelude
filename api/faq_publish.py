@@ -232,13 +232,15 @@ def _insert_before_footer(md: str, block: str) -> str:
     return md.rstrip() + block
 
 
+def _norm_q(x: str) -> str:
+    return re.sub(r"\s+", " ", (x or "").strip().lower())
+
+
 def _also_asked_block(canonical: str, variants: List[str]) -> str:
     """Deterministic variants section (user rule: the phrasings people
     actually used must appear on the page — injected by the orchestrator, not
     left to the LLM)."""
-    import re as _re
-    def _norm(x):
-        return _re.sub(r"\s+", " ", x.strip().lower())
+    _norm = _norm_q
     seen = {_norm(canonical)}
     uniq = []
     for v in variants:
@@ -396,12 +398,26 @@ async def render_artifacts(fstore: FAQStore, repo_key: str, storage_dir: str,
     rows_for_boards = [r for r in rows
                        if r["status"] != "served" or r["id"] in _disk_ok]
     rankings_md = _render_rankings(rows_for_boards, cfg)
-    index_md = _render_index(on_disk)
+    # Alternate phrasings per served cluster for the index (≤3, canonical-
+    # deduped) — a variant-only phrasing must be findable index-first.
+    variants_map: Dict[str, List[str]] = {}
+    for r in on_disk:
+        seen = {_norm_q(r["canonical"])}
+        alts: List[str] = []
+        for v in await fstore.variant_texts(r["id"]):
+            if v and _norm_q(v) not in seen:
+                seen.add(_norm_q(v))
+                alts.append(v.strip())
+            if len(alts) >= 3:
+                break
+        if alts:
+            variants_map[r["id"]] = alts
+    index_md = _render_index(on_disk, variants_map)
     # Last-moment existence recheck (S4R #4): a purge racing this render must
     # not leave manifest entries for vanished pages. (The per-wiki flock in
     # the maintenance job is the primary serialization; this is the belt.)
     on_disk = [r for r in on_disk if _exists(r)]
-    index_md = _render_index(on_disk)
+    index_md = _render_index(on_disk, variants_map)
     manifest = {
         "wiki_structure": {
             "id": FAQ_MODULE,
@@ -435,24 +451,33 @@ async def render_artifacts(fstore: FAQStore, repo_key: str, storage_dir: str,
     return {"rendered": True, "revision": revision, "served": len(on_disk)}
 
 
-def _render_index(served_on_disk: list) -> str:
+def _render_index(served_on_disk: list,
+                  variants_map: Optional[Dict[str, List[str]]] = None) -> str:
+    """The skill's entry point. Each row carries the canonical question AND
+    up to 3 alternate phrasings (user gap report: a later-merged variant that
+    shares no keywords with the canonical was unfindable index-first — the
+    variants lived only on the page body)."""
     lines = [
         "# FAQ Index",
         "",
         "Questions agents actually asked about this repository, with verified",
-        "source-`file:line`-cited answers. **Read this index first**; open a",
-        "matching FAQ page, then verify its cited SOURCE FILES directly.",
-        "Hot-question boards: [FAQ Rankings](./rankings.md).",
+        "source-`file:line`-cited answers. **Read this index first**; match",
+        "the user's question against BOTH the Question and the Also-asked",
+        "columns, open the matching FAQ page, then verify its cited SOURCE",
+        "FILES directly. Hot-question boards: [FAQ Rankings](./rankings.md).",
         "",
-        "| Question | Page |",
-        "|---|---|",
+        "| Question | Also asked | Page |",
+        "|---|---|---|",
     ]
     for r in served_on_disk:
         q = r["canonical"].replace("|", "\\|")
-        lines.append(f"| {q} | [{r['slug']}](./{r['slug']}.md) |")
+        alts = " · ".join(
+            a[:90].replace("|", "\\|")
+            for a in (variants_map or {}).get(r["id"], []))
+        lines.append(f"| {q} | {alts} | [{r['slug']}](./{r['slug']}.md) |")
     if not served_on_disk:
         lines.append("| _No FAQ pages published yet — see the rankings for "
-                     "what is being asked._ | — |")
+                     "what is being asked._ | | — |")
     return "\n".join(lines) + "\n"
 
 

@@ -150,6 +150,7 @@ SYNTH_TOPICS = ["legacy VLAN mapping matrix", "deprecated CLI flag %d",
 def p2inject():
     """Phase 2 injection: synthetic served clusters + pages up to 100."""
     import hashlib, sqlite3
+    m.RK, m.BRANCH = RK, "main"   # BEFORE wiki_dir() — it reads m.RK
     _wait_terminal()
     st = led()
     cs = m.http("GET", f"{m.BACKEND}/api/faq/{RK}")[1]["clusters"]

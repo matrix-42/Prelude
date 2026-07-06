@@ -855,3 +855,37 @@ async def test_refresh_does_not_consume_rewrite_trigger(tmp_path, fstore):
     sel = await _select_pages(fstore, RK, sm, rec, CFG)
     assert {"cluster_id": cid, "kind": "variants", "route": 1,
             "victim_id": None} in sel
+
+
+async def test_render_index_lists_variants_for_findability(tmp_path, fstore):
+    """USER GAP REPORT: a later-merged phrasing sharing no keywords with the
+    canonical must be findable from the index (skill fast path matches the
+    index, not page bodies). Index rows carry up to 3 canonical-deduped
+    alternate phrasings."""
+    from api.faq_publish import _render_index
+    sd = str(tmp_path / "wiki")
+    cid = _seed(fstore, "how-tax")
+    conn = sqlite3.connect(fstore._db_path)
+    conn.execute("UPDATE clusters SET canonical = 'How is tax computed?',"
+                 " page_content_hash = ? WHERE id = ?",
+                 (__import__('hashlib').sha256(b'body').hexdigest(), cid))
+    conn.commit(); conn.close()
+    os.makedirs(faq_pages_dir(sd), exist_ok=True)
+    with open(os.path.join(faq_pages_dir(sd), "how-tax.md"), "w") as f:
+        f.write("body")
+    _add_variant_row(fstore, cid, "How is tax computed?", count=9)  # = canonical
+    _add_variant_row(fstore, cid, "Where does the levy percentage come from?",
+                     count=5)                        # no shared keywords!
+    _add_variant_row(fstore, cid, "Is the rate table-driven?", count=4)
+    _add_variant_row(fstore, cid, "Who sets checkout charges?", count=3)
+    _add_variant_row(fstore, cid, "fifth phrasing over the cap?", count=1)
+    out = await render_artifacts(fstore, RK, sd, CFG)
+    assert out["rendered"]
+    idx = open(os.path.join(faq_pages_dir(sd), "index.md")).read()
+    assert "| Question | Also asked | Page |" in idx
+    row = next(ln for ln in idx.splitlines() if "how-tax" in ln)
+    assert "Where does the levy percentage come from?" in row
+    assert "Is the rate table-driven?" in row
+    assert "Who sets checkout charges?" in row
+    assert row.count("How is tax computed?") == 1     # canonical not repeated
+    assert "fifth phrasing" not in row                # cap 3
