@@ -51,7 +51,7 @@ if [ -f "$CONFIG_FILE" ]; then
 fi
 
 PRELUDE_SOURCE="${PRELUDE_SOURCE:-http://localhost:8001}"
-PRELUDE_SKILL_VERSION="${PRELUDE_SKILL_VERSION:-2.1.2}"
+PRELUDE_SKILL_VERSION="${PRELUDE_SKILL_VERSION:-2.1.3}"
 PRELUDE_ANALYTICS_ENABLED="${_ENV_ANALYTICS_ENABLED:-${PRELUDE_ANALYTICS_ENABLED:-1}}"
 PRELUDE_ANALYTICS_CONNECT_TIMEOUT_SECONDS="${PRELUDE_ANALYTICS_CONNECT_TIMEOUT_SECONDS:-1}"
 PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS="${PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS:-2}"
@@ -1065,6 +1065,10 @@ cmd_sync() {
                 ;;
         esac
     fi
+    # FAQ-first banner (LIFE P3 finding: agents that skip SKILL.md step 3a
+    # still read the atlas — put the redirect on their unavoidable path).
+    # Injected idempotently into the LOCAL copy only; server files stay pure.
+    inject_faq_banner
     if [ -n "$iid" ] && telemetry_enabled; then
         local dur=$(( ($(date +%s) - t0) * 1000 ))
         local detail="{\"sync_outcome\": $(json_str "${SYNC_OUTCOME:-failed_no_cache}"), \"pages_downloaded\": $SYNC_PAGES, \"pages_failed\": $SYNC_PAGES_FAILED, \"pages_available\": $SYNC_PAGES_AVAILABLE, \"source_signature\": $(json_str "$SYNC_SIG")}"
@@ -1073,6 +1077,29 @@ cmd_sync() {
             "$(build_envelope sync.finished "$iid" "$detail" "$extra")"
     fi
     return $rc
+}
+
+inject_faq_banner() {
+    local idx="$LOCAL_PAGES/index.md"
+    local faq_idx="$LOCAL_PAGES/prelude-faq/index.md"
+    [ -f "$idx" ] || return 0
+    # Always drop a previously injected banner first (idempotent re-sync).
+    if grep -q '<!-- prelude-faq-first -->' "$idx" 2>/dev/null; then
+        awk '/<!-- prelude-faq-first -->/{skip=1; next}
+             /<!-- \/prelude-faq-first -->/{skip=0; next}
+             !skip' "$idx" > "$idx.tmp" && mv "$idx.tmp" "$idx"
+    fi
+    [ -f "$faq_idx" ] || return 0
+    { printf '%s\n' \
+        '<!-- prelude-faq-first -->' \
+        '> **STOP — FAQ first.** Before using this atlas, read' \
+        '> [`prelude-faq/index.md`](./prelude-faq/index.md): previously' \
+        '> asked questions with source-verified answers. Only walk the' \
+        '> atlas below when no FAQ entry matches the question.' \
+        '<!-- /prelude-faq-first -->' \
+        ''
+      cat "$idx"; } > "$idx.tmp" && mv "$idx.tmp" "$idx"
+    return 0
 }
 
 # ---------------------------------------------------------------------------
