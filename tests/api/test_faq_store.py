@@ -806,3 +806,35 @@ def test_init_sweeps_fk_orphans(tmp_path):
     assert conn.execute(
         "SELECT COUNT(*) FROM daily_signals").fetchone()[0] == 0
     conn.close()
+
+
+def test_dual_margin_ratio_and_absolute_bite_independently(store):
+    """codex P2-report review #4: at victim=10 both thresholds coincide at 11,
+    so the old test never proved the margins are INDEPENDENT. High-freshness
+    victim → the ×1.10 ratio is the binding constraint; low-freshness victim
+    → the +1.0 absolute margin is. Each must reject on its own."""
+    cfg = FaqConfig(served_limit=1, topup_enabled=False)
+    # RATIO bites: victim 20 → ratio needs ≥22, absolute needs ≥21.
+    victim = _seed_cluster(store, slug="strong-victim", status="served",
+                           freshness=20.0)
+    cand = _seed_cluster(store, slug="cand-a", freshness=21.5, uniq=2)
+    assert _admissions(store, cfg) == []          # 21.5 ≥ 21 but < 22 → ratio rejects
+    conn = sqlite3.connect(store._db_path)
+    conn.execute("UPDATE clusters SET freshness = 22.0 WHERE id = ?", (cand,))
+    conn.commit(); conn.close()
+    plan = _admissions(store, cfg)
+    assert len(plan) == 1 and plan[0].victim_id == victim
+    # ABSOLUTE bites: victim 2 → ratio needs ≥2.2, absolute needs ≥3.0.
+    # (Route-1 gate needs candidate freshness ≥ 8 anyway, so exercise the
+    # margin arithmetic with gate-passing numbers via a weak victim: victim 8
+    # → ratio 8.8, absolute 9.0 → 8.9 rejected ONLY by the absolute margin.)
+    conn = sqlite3.connect(store._db_path)
+    conn.execute("UPDATE clusters SET freshness = 8.0 WHERE id = ?", (victim,))
+    conn.execute("UPDATE clusters SET freshness = 8.9 WHERE id = ?", (cand,))
+    conn.commit(); conn.close()
+    assert _admissions(store, cfg) == []          # 8.9 ≥ 8.8 but < 9.0 → absolute rejects
+    conn = sqlite3.connect(store._db_path)
+    conn.execute("UPDATE clusters SET freshness = 9.05 WHERE id = ?", (cand,))
+    conn.commit(); conn.close()
+    plan = _admissions(store, cfg)
+    assert len(plan) == 1 and plan[0].victim_id == victim
