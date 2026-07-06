@@ -663,6 +663,30 @@ def _read_resume(job: PreludeJob) -> dict:
 # Handler
 # ---------------------------------------------------------------------------
 
+async def _flag_faq_citing(job, changed) -> None:
+    """FAQ refresh hook (FAQ_DESIGN §11, source-only rule): served FAQ
+    clusters whose gate-validated SOURCE citations intersect this update's
+    changed files get flagged for regeneration by the next FAQ_MAINTENANCE
+    run. Best-effort by contract: never creates faq.db, never fails
+    STALE_UPDATE. Called on EVERY baseline-advance path that has changed
+    files — six-point P3 found the empty-selection return skipped it, so a
+    commit touching only FAQ-cited files (no wiki page selected) advanced
+    the baseline and permanently lost the flag window."""
+    try:
+        from api.faq_store import FAQStore, faq_db_exists
+        if changed and faq_db_exists():
+            # Store construction opens sqlite + runs the schema (10s busy
+            # timeout) — keep it OFF the event loop (S4R #7).
+            _fstore = await asyncio.to_thread(FAQStore)
+            _n_flagged = await _fstore.flag_citing_clusters(
+                job.repo_key, list(changed), "stale")
+            if _n_flagged:
+                logger.info(f"[{job.job_id}] flagged {_n_flagged} FAQ "
+                            f"cluster(s) for regen (changed source files)")
+    except Exception as _faq_e:  # noqa: BLE001 — advisory channel only
+        logger.warning(f"[{job.job_id}] FAQ flag hook failed (ignored): {_faq_e}")
+
+
 async def _emit_baseline_advanced(store, job, since_sha, head, pages_updated):
     """One audit row per run when the baseline advances (see
     docs/AUDIT_LOG_DESIGN.md §4.3). actor from the job's trigger."""
@@ -1029,6 +1053,9 @@ async def _handle_stale_update_impl(job: PreludeJob, store) -> None:
         _record_stale_run(repo_type, owner, repo, language, head, expected_branch,
                           subfolder, repo_path=clone_root)
         await _emit_baseline_advanced(store, job, since_sha, head, 0)
+        # Six-point P3: FAQ-cited files may have changed even when no WIKI
+        # page needs work — the flag hook must fire on this path too.
+        await _flag_faq_citing(job, changed)
         await analytics.record(
             event_type=analytics.E.COMMITS_INCORPORATED, source="worker",
             job_id=job.job_id, repo_key=job.repo_key, commit_sha=head,
@@ -1246,23 +1273,7 @@ async def _handle_stale_update_impl(job: PreludeJob, store) -> None:
     _record_stale_run(repo_type, owner, repo, language, head, expected_branch,
                       subfolder, repo_path=clone_root)
     await _emit_baseline_advanced(store, job, since_sha, head, all_completed)
-    # FAQ refresh hook (FAQ_DESIGN §11, source-only rule): served FAQ clusters
-    # whose gate-validated SOURCE citations intersect this update's changed
-    # files get flagged for regeneration by the next FAQ_MAINTENANCE run.
-    # Best-effort by contract: never create faq.db, never fail STALE_UPDATE.
-    try:
-        from api.faq_store import FAQStore, faq_db_exists
-        if changed and faq_db_exists():
-            # Store construction opens sqlite + runs the schema (10s busy
-            # timeout) — keep it OFF the event loop (S4R #7).
-            _fstore = await asyncio.to_thread(FAQStore)
-            _n_flagged = await _fstore.flag_citing_clusters(
-                job.repo_key, list(changed), "stale")
-            if _n_flagged:
-                logger.info(f"[{job.job_id}] flagged {_n_flagged} FAQ "
-                            f"cluster(s) for regen (changed source files)")
-    except Exception as _faq_e:  # noqa: BLE001 — advisory channel only
-        logger.warning(f"[{job.job_id}] FAQ flag hook failed (ignored): {_faq_e}")
+    await _flag_faq_citing(job, changed)
     # Incorporated ONLY here — after the baseline durably advanced.
     await analytics.record(
         event_type=analytics.E.COMMITS_INCORPORATED, source="worker",
