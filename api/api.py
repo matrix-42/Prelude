@@ -2329,6 +2329,32 @@ async def report_wiki_conflict(body: _ConflictReport, request: Request):
                      conflict_id=conflict.id,
                      detail={"was_new": bool(was_new)})
 
+    # Six-point P2 (codex verdict A>B>C): FAQ-targeted conflicts mark their
+    # cluster AT REPORT TIME — the nightly 02:20 FAQ run then fixes them
+    # within ~24h instead of waiting for the 03:30 reconcile handoff first
+    # (worst case was ~46h). Best-effort + idempotent; runs for DUPLICATE
+    # reports too so a prior FAQ-side failure gets retried (codex). The
+    # reconcile job keeps the same handoff as repair/backfill and owns all
+    # terminal resolutions.
+    if body.page_id.startswith("prelude-faq__"):
+        try:
+            from api.faq_store import FAQStore as _FS
+            from api.faq_store import faq_db_exists as _fde
+            if _fde():
+                _slug = body.page_id[len("prelude-faq__"):]
+                _fs = await asyncio.to_thread(_FS)
+                if _slug in ("index", "rankings"):
+                    await _fs.set_rerender_needed(resolved_key, True)
+                else:
+                    _cl = await _fs.get_cluster_by_slug(resolved_key, _slug)
+                    if _cl is not None and conflict.id not in json.loads(
+                            _cl["pending_conflict_ids"] or "[]"):
+                        await _fs.add_regen_reason(_cl["id"], "conflict",
+                                                   conflict_id=conflict.id)
+        except Exception as _faq_e:  # noqa: BLE001 — reconcile backfills
+            logger.warning(f"report-time FAQ conflict handoff failed "
+                           f"(#{conflict.id}, reconcile will backfill): {_faq_e}")
+
     # Audit only NEW conflicts — duplicate reports are deduped/capped at intake
     # and would otherwise dominate the ledger (external skill clients).
     if was_new:
