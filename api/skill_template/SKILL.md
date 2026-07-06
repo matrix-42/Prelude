@@ -61,22 +61,24 @@ skipped. Semantics:
 
 Always proceed to step 3 as long as `pages/index.md` exists.
 
-### 3. Read the index, then the matched pages in full
+### 3. FAQ index FIRST, then the atlas
 
-**FAQ fast path (check FIRST).** If `pages/prelude-faq/index.md` exists, read
-it before walking the atlas: it lists real questions previously asked about
-this repo with source-verified answers. Match the user's question against
-BOTH the Question column and the Also-asked column (alternate phrasings of
-the same question). If one matches, open that FAQ page
-(`pages/prelude-faq/<slug>.md`), then VERIFY its
-`file:line` citations directly against the source before answering — FAQ
-answers cite source files only, never wiki pages. Report the page as
-`prelude-faq__<slug>` in step 4 like any other page. If nothing matches, fall
-through to the normal atlas walk below.
+**3a — MANDATORY FIRST READ.** Your FIRST Read of any wiki page MUST be
+`pages/prelude-faq/index.md` (when it exists — if absent, go to 3b). It
+lists real questions previously asked about this repo with source-verified
+answers; answering from a matching FAQ page is dramatically cheaper than an
+atlas walk, so this check is never optional. Match the user's question
+against BOTH the Question column and the Also-asked column (alternate
+phrasings of the same question). On a match, open that FAQ page
+(`pages/prelude-faq/<slug>.md`), then VERIFY its `file:line` citations
+directly against the source before answering — FAQ answers cite source
+files only, never wiki pages. Report the page as `prelude-faq__<slug>` in
+step 4 like any other page. Only when nothing matches, continue to 3b.
 
-`pages/index.md` is the cross-module atlas — scan it first to identify the
-relevant module(s). `pages/architecture-overview.md` gives the how-things-
-relate story and a Mermaid module-dependency diagram. Each module has its own
+**3b — atlas walk (only after 3a missed or is absent).** `pages/index.md`
+is the cross-module atlas — scan it to identify the relevant module(s).
+`pages/architecture-overview.md` gives the how-things-relate story and a
+Mermaid module-dependency diagram. Each module has its own
 `pages/<module>/index.md` with a page list and file-tree.
 
 Open each matched page with the Read tool
