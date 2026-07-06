@@ -236,6 +236,48 @@ def _norm_q(x: str) -> str:
     return re.sub(r"\s+", " ", (x or "").strip().lower())
 
 
+_ARTICLE_RE = re.compile(r"\b(?:a|an|the)\b")
+_PUNCT_RE = re.compile(r"[^\w\s]")
+
+
+def _display_norm(x: str) -> str:
+    """Near-duplicate folding key for DISPLAY surfaces (user rule: an added
+    article or punctuation change must never count as a second phrasing).
+    lowercase → strip punctuation → drop English articles → collapse ws.
+    Safe because display fields are hard-guarded English-only. Fingerprint
+    hashing (dedup/revival) deliberately stays on the looser _norm — this
+    key only decides what readers see."""
+    x = _PUNCT_RE.sub(" ", (x or "").lower())
+    x = _ARTICLE_RE.sub(" ", x)
+    return re.sub(r"\s+", " ", x).strip()
+
+
+def _distinct_phrasings(canonical: str, rows: List[Dict[str, Any]],
+                        cap: int) -> List[str]:
+    """Fold variant rows into ≤cap genuinely distinct phrasings: group by
+    _display_norm, SUM counts within a group (so 'the tax rate' ×5 + 'tax
+    rate' ×4 outranks a phrasing asked 6×), representative = the group's
+    most-asked raw text, canonical's own group excluded. True paraphrases
+    are deliberately KEPT — they are the retrieval keys that make the
+    index fast path match."""
+    groups: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        q = (r.get("question") or "").strip()
+        if not q:
+            continue
+        key = _display_norm(q)
+        if not key:
+            continue
+        g = groups.setdefault(key, {"text": q, "text_count": 0, "total": 0})
+        g["total"] += int(r.get("count") or 0)
+        if int(r.get("count") or 0) > g["text_count"]:
+            g["text"], g["text_count"] = q, int(r.get("count") or 0)
+    groups.pop(_display_norm(canonical), None)
+    ordered = sorted(groups.values(),
+                     key=lambda g: (-g["total"], _display_norm(g["text"])))
+    return [g["text"] for g in ordered[:cap]]
+
+
 def _also_asked_block(canonical: str, variants: List[str]) -> str:
     """Deterministic variants section (user rule: the phrasings people
     actually used must appear on the page — injected by the orchestrator, not
@@ -293,9 +335,10 @@ async def refresh_variant_blocks(fstore: FAQStore, repo_key: str,
             continue          # missing served pages are the regen path's job
         with open(path, encoding="utf-8") as f:
             current = f.read()
-        variants = await fstore.variant_texts(row["id"])
+        rows = await fstore.variant_rows(row["id"])
+        folded = _distinct_phrasings(row["canonical"], rows, 8)
         updated = _replace_also_asked(
-            current, _also_asked_block(row["canonical"], variants))
+            current, _also_asked_block(row["canonical"], folded))
         if updated == current:
             continue
         content_hash = write_staged(storage_dir, row["slug"], updated)
@@ -327,8 +370,13 @@ async def publish_page(fstore: FAQStore, *, storage_dir: str, cluster_row,
     slug = cluster_row["slug"]
     content = _strip_faq_preamble(content)
     if variants:
+        # Block content comes from the DB, folded (user anti-bloat rule):
+        # near-duplicate phrasings (article/punctuation/case) collapse into
+        # one entry; ≤8 genuinely distinct phrasings, most-asked first.
+        rows = await fstore.variant_rows(cluster_row["id"])
+        folded = _distinct_phrasings(cluster_row["canonical"], rows, 8)
         content = _insert_before_footer(content, _also_asked_block(
-            cluster_row["canonical"], variants))
+            cluster_row["canonical"], folded))
     content_hash = write_staged(storage_dir, slug, content)
     variants_count = await fstore.variant_count(cluster_row["id"])
     await fstore.commit_publication(
@@ -398,18 +446,13 @@ async def render_artifacts(fstore: FAQStore, repo_key: str, storage_dir: str,
     rows_for_boards = [r for r in rows
                        if r["status"] != "served" or r["id"] in _disk_ok]
     rankings_md = _render_rankings(rows_for_boards, cfg)
-    # Alternate phrasings per served cluster for the index (≤3, canonical-
-    # deduped) — a variant-only phrasing must be findable index-first.
+    # Alternate phrasings per served cluster for the index (≤3, folded:
+    # near-duplicates collapse, canonical excluded) — a variant-only
+    # phrasing must be findable index-first.
     variants_map: Dict[str, List[str]] = {}
     for r in on_disk:
-        seen = {_norm_q(r["canonical"])}
-        alts: List[str] = []
-        for v in await fstore.variant_texts(r["id"]):
-            if v and _norm_q(v) not in seen:
-                seen.add(_norm_q(v))
-                alts.append(v.strip())
-            if len(alts) >= 3:
-                break
+        alts = _distinct_phrasings(
+            r["canonical"], await fstore.variant_rows(r["id"]), 3)
         if alts:
             variants_map[r["id"]] = alts
     index_md = _render_index(on_disk, variants_map)

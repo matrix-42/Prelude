@@ -1385,6 +1385,23 @@ class FAQStore:
     async def variant_texts(self, cluster_id: str, limit: int = 10) -> List[str]:
         return await self._run(self._variant_texts_sync, cluster_id, limit)
 
+    def _variant_rows_sync(self, cluster_id: str, limit: int) -> List[Dict[str, Any]]:
+        conn = self._conn()
+        try:
+            return [{"question": r["question"], "count": r["count"]}
+                    for r in conn.execute(
+                        "SELECT question, count FROM variants"
+                        " WHERE cluster_id = ? AND question IS NOT NULL"
+                        " ORDER BY count DESC, first_seen ASC, text_hash ASC"
+                        " LIMIT ?", (cluster_id, limit)).fetchall()]
+        finally:
+            conn.close()
+
+    async def variant_rows(self, cluster_id: str,
+                           limit: int = 50) -> List[Dict[str, Any]]:
+        """Display-layer feed: (question, count) rows, deterministic order."""
+        return await self._run(self._variant_rows_sync, cluster_id, limit)
+
     def _update_page_hash_sync(self, cluster_id: str,
                                page_content_hash: str) -> bool:
         """Deterministic Also-asked refresh commit (step 6.5): move ONLY

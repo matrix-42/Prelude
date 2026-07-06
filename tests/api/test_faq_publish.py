@@ -889,3 +889,61 @@ async def test_render_index_lists_variants_for_findability(tmp_path, fstore):
     assert "Who sets checkout charges?" in row
     assert row.count("How is tax computed?") == 1     # canonical not repeated
     assert "fifth phrasing" not in row                # cap 3
+
+
+def test_display_norm_folds_articles_case_punct():
+    """USER anti-bloat rule: an added article / punctuation / case change is
+    NEVER a second phrasing."""
+    from api.faq_publish import _display_norm, _distinct_phrasings
+    assert _display_norm("How is THE tax computed?") == \
+        _display_norm("how is tax computed")
+    assert _display_norm("Is a rate table-driven?!") == \
+        _display_norm("is rate table driven")
+    rows = [
+        {"question": "How is the tax computed?", "count": 5},
+        {"question": "how is tax computed", "count": 4},     # same group: 9
+        {"question": "Where does the levy percentage come from?", "count": 6},
+        {"question": "Is the rate table-driven?", "count": 2},
+    ]
+    out = _distinct_phrasings("What charge applies at checkout?", rows, 8)
+    # folded group (9) outranks levy (6); representative = most-asked raw
+    assert out == ["How is the tax computed?",
+                   "Where does the levy percentage come from?",
+                   "Is the rate table-driven?"]
+    # canonical's own group is excluded
+    out2 = _distinct_phrasings("How is tax computed?", rows, 8)
+    assert out2[0] == "Where does the levy percentage come from?"
+    assert all("tax computed" not in q for q in out2)
+    # cap honored
+    assert _distinct_phrasings("x?", rows, 1) == ["How is the tax computed?"]
+
+
+async def test_refresh_and_index_use_folded_phrasings(tmp_path, fstore):
+    """End-to-end display fold: near-dup variants collapse on BOTH surfaces
+    (page Also-asked block + index Also-asked column)."""
+    from api.faq_publish import refresh_variant_blocks
+    sd = str(tmp_path / "wiki")
+    cid = _seed(fstore, "how-tax")
+    conn = sqlite3.connect(fstore._db_path)
+    conn.execute("UPDATE clusters SET canonical = 'How is tax computed?',"
+                 " page_content_hash = ? WHERE id = ?",
+                 (__import__('hashlib').sha256(_PAGE.encode()).hexdigest(),
+                  cid))
+    conn.commit(); conn.close()
+    os.makedirs(faq_pages_dir(sd), exist_ok=True)
+    with open(os.path.join(faq_pages_dir(sd), "how-tax.md"), "w") as f:
+        f.write(_PAGE)
+    _add_variant_row(fstore, cid, "How is THE tax computed?", count=7)  # near-dup of canonical
+    _add_variant_row(fstore, cid, "Where does the levy percentage come from?",
+                     count=3)
+    _add_variant_row(fstore, cid, "where does the levy percentage come from",
+                     count=2)                                  # near-dup of ^
+    assert await refresh_variant_blocks(fstore, RK, sd, CFG) == 1
+    body = open(os.path.join(faq_pages_dir(sd), "how-tax.md")).read()
+    assert body.count("levy percentage") == 1        # folded to one entry
+    assert "THE tax computed" not in body            # canonical near-dup gone
+    out = await render_artifacts(fstore, RK, sd, CFG)
+    idx = open(os.path.join(faq_pages_dir(sd), "index.md")).read()
+    row = next(ln for ln in idx.splitlines() if "how-tax" in ln)
+    assert row.count("levy percentage") == 1
+    assert "THE tax computed" not in row
