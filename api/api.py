@@ -3539,19 +3539,23 @@ async def delete_wiki_cache(
     from api.job_model import make_repo_key, JobType
     repo_key = make_repo_key(repo_type, owner, repo, language, branch_norm, _sub)
     store = _get_store()
+    # ---- Delete cascade v2 (P1): everything this identity owns. Every
+    # step is best-effort AND individually reported — a partial failure
+    # must be visible in the response, never a silent success (codex,
+    # incl. the schedule step: previously log-only).
+    cascade: dict[str, str] = {}
     try:
         schedules = await store.list_schedules()
+        _n_sched = 0
         for sched in schedules:
             if sched.repo_key == repo_key and sched.job_type == JobType.STALE_UPDATE:
                 await store.delete_schedule(sched.id)
+                _n_sched += 1
                 logger.info(f"Deleted STALE_UPDATE schedule {sched.id} for {repo_key}")
+        cascade["schedule"] = f"ok {_n_sched}"
     except Exception as e:
+        cascade["schedule"] = f"error: {e}"
         logger.warning(f"Failed to clean up schedule for {repo_key}: {e}")
-
-    # ---- Delete cascade v2 (P1): everything this identity owns. Every
-    # step is best-effort AND individually reported — a partial failure
-    # must be visible in the response, never a silent success (codex).
-    cascade: dict[str, str] = {}
     if deleted:
         # FAQ state (clusters cascade variants+signals; ledger; tombstones).
         try:

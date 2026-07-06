@@ -24,11 +24,14 @@ CLONE = os.path.expanduser("~/.prelude/clones/github__fortinac__FortiNAC")
 WORK = os.path.expanduser("~/tmp/faq-ab")
 OUT = "docs/FAQ_LIFE_P3_RESULTS.json"
 PROMPT = (
-    "You have the prelude skill at {skill} (read {skill}/SKILL.md and follow "
-    "its procedure exactly, including the read order). Answer this question "
-    "about the repository you are in:\n\n  {q}\n\nEnd your answer with a "
-    "line 'FILES-READ:' followed by every file you actually read, in order, "
-    "one per line."
+    "You have the prelude skill at {skill}, ALREADY SET UP AND SYNCED — do "
+    "NOT run any shell commands or setup steps (you have no Bash tool). "
+    "Read {skill}/SKILL.md and follow its READ ORDER only: consult the "
+    "skill's local pages via the Read tool exactly as the procedure "
+    "prescribes, then verify against the repository source you are in. "
+    "Answer this question about the repository:\n\n  {q}\n\nEnd your answer "
+    "with a line 'FILES-READ:' followed by every file you actually read, "
+    "in order, one per line."
 )
 
 
