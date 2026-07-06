@@ -3822,17 +3822,43 @@ async def diagnostics(request: Request):
             except Exception:
                 return None
 
+        def _mb(p):
+            return (round(os.path.getsize(p) / 2**20, 2)
+                    if p and os.path.isfile(p) else None)
+
         out["storage"] = {
             "prelude_root": root,
             "disk_total_gb": round(du.total / 2**30, 2) if du else None,
             "disk_free_gb": round(du.free / 2**30, 2) if du else None,
-            "jobs_db_mb": (round(os.path.getsize(db_path) / 2**20, 2)
-                           if os.path.isfile(db_path) else None),
+            "jobs_db_mb": _mb(db_path),
+            # Six-point P6 (shell-less DevOps deploy): ALL databases, so a
+            # growth anomaly is visible remotely.
+            "faq_db_mb": _mb(os.path.join(root, "faq.db")),
+            "analytics_db_mb": _mb(os.environ.get(
+                "PRELUDE_ANALYTICS_DB_PATH",
+                os.path.join(root, "analytics.db"))),
             "wiki_count": _count(os.path.join(root, "wikicache")),
             "clone_count": _count(os.path.join(root, "clones")),
         }
     except Exception as e:
         out["storage"] = {"error": str(e)}
+
+    # Build identity (P6): DevOps must be able to answer "which code is
+    # running?" without shell access. Baked at image build (PRELUDE_GIT_SHA)
+    # or read from a dev checkout's .git.
+    try:
+        sha = os.environ.get("PRELUDE_GIT_SHA")
+        if not sha:
+            import subprocess as _sp
+            _repo_dir = os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__)))
+            if os.path.isdir(os.path.join(_repo_dir, ".git")):
+                sha = _sp.run(["git", "-C", _repo_dir, "rev-parse", "HEAD"],
+                              capture_output=True, text=True,
+                              timeout=5).stdout.strip() or None
+        out["build"] = {"git_sha": sha}
+    except Exception as e:
+        out["build"] = {"error": str(e)}
 
     return out
 

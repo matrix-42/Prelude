@@ -58,3 +58,19 @@ async def test_diagnostics_falls_back_to_conflict_token(client, monkeypatch):
     r = await client.get("/api/diagnostics",
                          headers={"X-Prelude-Diag-Token": "shared-token"})
     assert r.status_code == 200
+
+
+async def test_diagnostics_reports_all_db_sizes_and_git_sha(client):
+    """Six-point P6: shell-less deploys need 'which code runs' + per-DB
+    growth visibility from the HTTP window alone."""
+    r = await client.get("/api/diagnostics")
+    assert r.status_code == 200
+    body = r.json()
+    st = body["storage"]
+    for k in ("jobs_db_mb", "faq_db_mb", "analytics_db_mb"):
+        assert k in st                      # present even when None (no db yet)
+    assert "build" in body
+    assert "git_sha" in body["build"] or "error" in body["build"]
+    sha = body["build"].get("git_sha")
+    assert sha is None or (len(sha) == 40 and all(
+        c in "0123456789abcdef" for c in sha))
