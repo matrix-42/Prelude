@@ -78,3 +78,32 @@ class TestEnsureModules:
         (tmp_path / "b.py").write_text("pass\n")
         result = ensure_modules(tmp_path, [], REPO, include=None)
         assert result[0]["file_count"] >= 0  # count runs without error
+
+
+def test_readme_intro_never_leaks_fences(tmp_path):
+    """USER live report (FortiNCM atlas): a README whose closing fence sits
+    after a blank line got its opening fence + SQL body picked as the intro —
+    the unclosed fence broke the atlas render from that module onward and
+    leaked CREATE USER credentials text into the index."""
+    from api.wiki_modules import _pick_readme_intro
+    mod = tmp_path / "FortiDataSyncer"
+    mod.mkdir()
+    (mod / "README.md").write_text(
+        "# FortiNCM\n\n\n## DataSyncer\n\n### Create user\n\n"
+        "```\nCREATE USER data_syncer@'localhost' IDENTIFIED BY 'x';\n"
+        "GRANT ALL PRIVILEGES ON *.* TO data_syncer@'localhost';\n\n```\n\n"
+        "The syncer replicates MySQL binlog events to peer nodes.\n")
+    intro = _pick_readme_intro(mod)
+    assert "CREATE USER" not in intro          # fenced content stripped
+    assert "```" not in intro                  # no fence markers survive
+    assert intro.startswith("The syncer replicates")   # real prose picked
+    # All-fence README (nothing but headings + code) → honest fallback
+    (mod / "README.md").write_text(
+        "# T\n\n```\nonly code\n```\n\n## H2\n")
+    assert _pick_readme_intro(mod) == "(no README found)"
+    # Unterminated fence at EOF must also be stripped, not leaked
+    (mod / "README.md").write_text(
+        "# T\n\nGood prose paragraph first.\n\n```\ndangling code with no close\n")
+    intro = _pick_readme_intro(mod)
+    assert intro.startswith("Good prose")
+    assert "dangling" not in intro

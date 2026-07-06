@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -355,6 +356,10 @@ def ensure_generation_yaml(
 # ---- mechanical index renderer --------------------------------------------
 
 
+_FENCE_BLOCK_RE = re.compile(r"^\s*(```|~~~).*?(?:^\s*\1\s*$|\Z)",
+                             re.MULTILINE | re.DOTALL)
+
+
 def _pick_readme_intro(module_abs_path: Path, max_chars: int = 400) -> str:
     for name in ("README.md", "README.rst", "README.txt", "README"):
         rp = module_abs_path / name
@@ -363,10 +368,15 @@ def _pick_readme_intro(module_abs_path: Path, max_chars: int = 400) -> str:
                 text = rp.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            # First non-heading paragraph
+            # Strip fenced blocks FIRST (incl. an unterminated tail): a
+            # README whose closing fence sits after a blank line used to get
+            # its opening fence + body picked as the "first paragraph",
+            # leaking an unclosed fence that broke the whole atlas render
+            # from that module on (live: FortiDataSyncer SQL setup block).
+            text = _FENCE_BLOCK_RE.sub("", text)
             paras = [p.strip() for p in text.split("\n\n") if p.strip()]
             for p in paras:
-                if p.startswith("#"):
+                if p.startswith("#") or "```" in p or "~~~" in p:
                     continue
                 return p[:max_chars]
             break
@@ -412,7 +422,10 @@ def render_mechanical_index(
                  f"{module['file_count']} source files.*")
     lines.append("")
     intro = _pick_readme_intro(module_abs_path)
-    if intro and intro != "(no README found)":
+    # Belt: an intro carrying fence markers would break every downstream
+    # embed (atlas inlining) — drop it rather than risk an unclosed fence.
+    if intro and intro != "(no README found)" and "```" not in intro \
+            and "~~~" not in intro:
         lines.append(intro)
         lines.append("")
 
