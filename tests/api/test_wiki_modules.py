@@ -107,3 +107,22 @@ def test_readme_intro_never_leaks_fences(tmp_path):
     intro = _pick_readme_intro(mod)
     assert intro.startswith("Good prose")
     assert "dangling" not in intro
+
+
+def test_fence_stripper_state_machine_edges(tmp_path):
+    """codex R0 review: fence handling must be Markdown-aware — tilde
+    fences, fence lengths >3 (longer closer closes shorter opener), and a
+    longer opener NOT closed by a shorter marker."""
+    from api.wiki_modules import _strip_fenced_blocks as strip
+    # tilde fence
+    assert "secret" not in strip("~~~\nsecret\n~~~\nprose\n")
+    # 4-backtick fence containing a 3-backtick line stays ONE block
+    t = "````\ninner ```\nstill code\n````\nprose after\n"
+    s = strip(t)
+    assert "still code" not in s and "prose after" in s
+    # longer closer closes shorter opener
+    s = strip("```\ncode\n`````\nprose\n")
+    assert "code" not in s and "prose" in s
+    # indented fence marker still recognized
+    s = strip("  ```\ncode\n  ```\nprose\n")
+    assert "code" not in s and "prose" in s

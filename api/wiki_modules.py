@@ -356,8 +356,27 @@ def ensure_generation_yaml(
 # ---- mechanical index renderer --------------------------------------------
 
 
-_FENCE_BLOCK_RE = re.compile(r"^\s*(```|~~~).*?(?:^\s*\1\s*$|\Z)",
-                             re.MULTILINE | re.DOTALL)
+def _strip_fenced_blocks(text: str) -> str:
+    """Markdown-aware fence stripper (codex R0 review): line-based state
+    machine handling backtick AND tilde fences, fence lengths ≥3 (a longer
+    closer closes a shorter opener per CommonMark), and an unterminated
+    fence swallowing the rest of the file."""
+    out: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        m = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence_char:
+            if m and m.group(1)[0] == fence_char and len(m.group(1)) >= fence_len:
+                fence_char = ""          # closing fence — swallow it
+            continue                     # inside a fence — drop the line
+        if m:
+            fence_char = m.group(1)[0]
+            fence_len = len(m.group(1))
+            continue                     # opening fence — drop it
+        out.append(line)
+    return "\n".join(out)
 
 
 def _pick_readme_intro(module_abs_path: Path, max_chars: int = 400) -> str:
@@ -373,7 +392,7 @@ def _pick_readme_intro(module_abs_path: Path, max_chars: int = 400) -> str:
             # its opening fence + body picked as the "first paragraph",
             # leaking an unclosed fence that broke the whole atlas render
             # from that module on (live: FortiDataSyncer SQL setup block).
-            text = _FENCE_BLOCK_RE.sub("", text)
+            text = _strip_fenced_blocks(text)
             paras = [p.strip() for p in text.split("\n\n") if p.strip()]
             for p in paras:
                 if p.startswith("#") or "```" in p or "~~~" in p:
