@@ -837,6 +837,23 @@ class AnalyticsStore:
             conn.commit()
             return cur.rowcount
 
+    async def purge_repo(self, repo_key: str) -> Dict[str, int]:
+        """Wiki delete cascade (P1): remove this identity's telemetry.
+        repo_key is branch/scope-specific, so this cannot touch sibling
+        wikis' data."""
+        return await self._run(self._purge_repo_sync, repo_key)
+
+    def _purge_repo_sync(self, repo_key: str) -> Dict[str, int]:
+        with self._conn() as conn:
+            ev = conn.execute(
+                "DELETE FROM analytics_events WHERE repo_key = ?",
+                (repo_key,)).rowcount
+            it = conn.execute(
+                "DELETE FROM analytics_interactions WHERE repo_key = ?",
+                (repo_key,)).rowcount
+            conn.commit()
+        return {"events": ev, "interactions": it}
+
     async def prune_expired(self, batch: int = 5000) -> int:
         return await self._run(self._prune_expired_sync, batch)
 

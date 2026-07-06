@@ -1905,6 +1905,45 @@ class FAQStore:
         finally:
             conn.close()
 
+    def _purge_repo_sync(self, repo_key: str) -> Dict[str, int]:
+        """Wiki delete cascade (P1): remove EVERYTHING this identity owns.
+        clusters delete cascades variants + daily_signals (FK ON DELETE
+        CASCADE, enforced — _connect sets PRAGMA foreign_keys=ON). One
+        transaction: a half-purged repo would resurrect via orphan matching."""
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            out = {
+                "clusters": conn.execute(
+                    "DELETE FROM clusters WHERE repo_key = ?",
+                    (repo_key,)).rowcount,
+                "intake_ledger": conn.execute(
+                    "DELETE FROM intake_ledger WHERE repo_key = ?",
+                    (repo_key,)).rowcount,
+                "tombstones": conn.execute(
+                    "DELETE FROM tombstones WHERE repo_key = ?",
+                    (repo_key,)).rowcount,
+                "repo_state": conn.execute(
+                    "DELETE FROM repo_state WHERE repo_key = ?",
+                    (repo_key,)).rowcount,
+                "merge_decisions": conn.execute(
+                    "DELETE FROM merge_decisions WHERE repo_key = ?",
+                    (repo_key,)).rowcount,
+            }
+            conn.execute("COMMIT")
+            return out
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    async def purge_repo(self, repo_key: str) -> Dict[str, int]:
+        return await self._run(self._purge_repo_sync, repo_key)
+
     async def gc(self, cfg: FaqConfig,
                  now: Optional[datetime] = None) -> Dict[str, int]:
         """GC wrapper: failure logs and returns {} — it must never fail the

@@ -3488,6 +3488,22 @@ async def delete_wiki_cache(
 
     # Delete file-based storage (branch+scope-aware). Migration-only project:
     # the legacy single-JSON cache fallback was stripped in Phase 4.
+    # Capture this wiki's clone_root BEFORE the dir (and its
+    # generation.yaml) is removed — the cascade's refcounted clone delete
+    # needs it (P1 delete-cascade v2).
+    _clone_root = None
+    try:
+        import yaml as _yaml
+        _gen_p = os.path.join(
+            wiki_storage.get_storage_dir(owner, repo, repo_type, language,
+                                         branch_norm, _sub),
+            "generation.yaml")
+        if os.path.isfile(_gen_p):
+            with open(_gen_p, encoding="utf-8") as _f:
+                _init = (_yaml.safe_load(_f) or {}).get("init", {}) or {}
+            _clone_root = _init.get("clone_root") or _init.get("repo_path")
+    except Exception as _e:
+        logger.warning(f"cascade: could not read clone_root pre-delete: {_e}")
     deleted = wiki_storage.delete_wiki(owner, repo, repo_type, language, branch_norm, _sub)
 
     # Delete any associated STALE_UPDATE schedule so the auto-update
@@ -3506,12 +3522,124 @@ async def delete_wiki_cache(
     except Exception as e:
         logger.warning(f"Failed to clean up schedule for {repo_key}: {e}")
 
+    # ---- Delete cascade v2 (P1): everything this identity owns. Every
+    # step is best-effort AND individually reported — a partial failure
+    # must be visible in the response, never a silent success (codex).
+    cascade: dict[str, str] = {}
     if deleted:
+        # FAQ state (clusters cascade variants+signals; ledger; tombstones).
+        try:
+            from api.faq_store import FAQStore, faq_db_exists
+            if faq_db_exists():
+                _fs = await asyncio.to_thread(FAQStore)
+                _n = await _fs.purge_repo(repo_key)
+                cascade["faq"] = f"ok {_n}"
+            else:
+                cascade["faq"] = "ok (no faq.db)"
+        except Exception as e:
+            cascade["faq"] = f"error: {e}"
+        # Analytics telemetry for this identity.
+        try:
+            _n = await _get_analytics_store().purge_repo(repo_key)
+            cascade["analytics"] = f"ok {_n}"
+        except Exception as e:
+            cascade["analytics"] = f"error: {e}"
+        # Stored git token.
+        try:
+            removed = await store.delete_secret(repo_key, "token")
+            cascade["token"] = "ok removed" if removed else "ok (none stored)"
+        except Exception as e:
+            cascade["token"] = f"error: {e}"
+        # Conflicts (open AND terminal — their pages no longer exist).
+        try:
+            _n = await store.delete_conflicts_for_repo(repo_key)
+            cascade["conflicts"] = f"ok {_n}"
+        except Exception as e:
+            cascade["conflicts"] = f"error: {e}"
+        # Survivor set drives the two refcounted deletions below.
+        try:
+            survivors = await asyncio.to_thread(wiki_storage.list_all_wikis)
+        except Exception as e:
+            survivors = None
+            cascade["survivor_scan"] = f"error: {e}"
+        # faq_config yaml is keyed (type, owner, repo) — shared across
+        # branches/scopes; delete only with the LAST wiki of the repo.
+        try:
+            if survivors is not None:
+                same_repo = [w for w in survivors
+                             if (w.get("repo_type"), w.get("owner"),
+                                 w.get("repo")) == (repo_type, owner, repo)]
+                if not same_repo:
+                    from api.faq_config import faq_config_path
+                    _p = faq_config_path(repo_type, owner, repo)
+                    if os.path.isfile(_p):
+                        os.remove(_p)
+                        cascade["faq_config"] = "ok removed"
+                    else:
+                        cascade["faq_config"] = "ok (none)"
+                else:
+                    cascade["faq_config"] = f"kept ({len(same_repo)} sibling wikis)"
+        except Exception as e:
+            cascade["faq_config"] = f"error: {e}"
+        # Clone: reference-counted via surviving generation.yaml files
+        # (data-driven — conventions for clone dirs varied over time).
+        try:
+            if _clone_root and os.path.isdir(_clone_root) and survivors is not None:
+                import yaml as _yaml
+                still_referenced = False
+                for w in survivors:
+                    try:
+                        # w["key"] is the exact 5-part cache dir name — no
+                        # identity re-derivation needed (subfolder is baked
+                        # into the branch-id hash). Root via wiki_storage,
+                        # NOT the import-time WIKI_CACHE_DIR (which pins the
+                        # default root and diverges under test isolation).
+                        _gp = os.path.join(wiki_storage.get_prelude_root(),
+                                           "wikicache", w["key"],
+                                           "generation.yaml")
+                        if not os.path.isfile(_gp):
+                            continue
+                        with open(_gp, encoding="utf-8") as _f:
+                            _ini = (_yaml.safe_load(_f) or {}).get("init", {}) or {}
+                        _cr = _ini.get("clone_root") or _ini.get("repo_path")
+                        if _cr and os.path.realpath(_cr) == os.path.realpath(_clone_root):
+                            still_referenced = True
+                            break
+                    except Exception:
+                        continue
+                # Safety: only ever delete inside <prelude root>/clones — a
+                # local_path onboard points at USER SOURCE, never touch it.
+                # Root via wiki_storage so test isolation (patched root)
+                # and prod resolve identically.
+                clones_root = os.path.realpath(
+                    os.path.join(wiki_storage.get_prelude_root(), "clones"))
+                inside = os.path.realpath(_clone_root).startswith(
+                    clones_root + os.sep)
+                if still_referenced:
+                    cascade["clone"] = "kept (referenced by sibling wiki)"
+                elif not inside:
+                    cascade["clone"] = "kept (outside clones/ — user path)"
+                else:
+                    import shutil as _sh
+                    await asyncio.to_thread(_sh.rmtree, _clone_root,
+                                            ignore_errors=False)
+                    cascade["clone"] = "ok removed"
+            elif _clone_root:
+                cascade["clone"] = "ok (already absent)" \
+                    if not os.path.isdir(_clone_root) else "kept (scan failed)"
+        except Exception as e:
+            cascade["clone"] = f"error: {e}"
+        _errors = {k: v for k, v in cascade.items() if v.startswith("error")}
+        if _errors:
+            logger.warning(f"wiki delete cascade PARTIAL for {repo_key}: {_errors}")
         await audit.record(store, action=audit.A.WIKI_CACHE_DELETE, request=request,
                            repo_key=repo_key,
                            detail={"branch": branch_norm,
-                                   **({"subfolder": _sub} if _sub else {})})
-        return {"message": f"Wiki cache for {owner}/{repo} ({language}) deleted successfully"}
+                                   **({"subfolder": _sub} if _sub else {}),
+                                   "cascade": cascade})
+        return {"message": f"Wiki cache for {owner}/{repo} ({language}) deleted successfully",
+                "cascade": cascade,
+                "cascade_partial_failure": bool(_errors)}
     else:
         raise HTTPException(status_code=404, detail="Wiki cache not found")
 

@@ -90,5 +90,41 @@ async def test_prune_is_idempotent_when_nothing_old(store):
     await store.record_audit(action="keep", actor_kind="system")
     counts = await store.prune_old_rows()
     assert counts == {"audit_log": 0, "wiki_conflict_events": 0,
-                      "job_events": 0, "jobs": 0}
+                      "job_events": 0, "jobs": 0, "wiki_conflicts": 0}
     assert len(await store.list_audit()) == 1
+
+
+async def test_prune_terminal_wiki_conflicts_age_and_cap(store, monkeypatch):
+    """P1 growth audit: wiki_conflicts parent rows were the one unbounded
+    table. Terminal (resolved_*/dismissed_*) rows past retention are pruned
+    WITH their child events; open rows (pending/processing/deferred) are
+    kept forever regardless of age."""
+    import sqlite3 as _sq
+    from datetime import timedelta
+    from api.job_model import now_aware
+    old = (now_aware() - timedelta(days=400)).isoformat()
+    conn = _sq.connect(store._db_path)
+    for i, status in enumerate(("resolved_fixed", "dismissed_false_alarm",
+                                "pending", "deferred")):
+        conn.execute(
+            "INSERT INTO wiki_conflicts (repo_key, page_id, fingerprint,"
+            " status, wiki_claim, created_at, updated_at, first_seen_at,"
+            " last_seen_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (f"rk{i}", f"p{i}", f"h{i}", status, "claim", old, old, old, old))
+        cid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        conn.execute(
+            "INSERT INTO wiki_conflict_events (conflict_id, ts, kind,"
+            " payload) VALUES (?, ?, 'status_change', '{}')", (cid, old))
+    conn.commit(); conn.close()
+    counts = await store.prune_old_rows()
+    assert counts["wiki_conflicts"] == 2          # the two terminal rows
+    conn = _sq.connect(store._db_path)
+    left = {r[0] for r in conn.execute(
+        "SELECT status FROM wiki_conflicts").fetchall()}
+    orphan_events = conn.execute(
+        "SELECT COUNT(*) FROM wiki_conflict_events e WHERE NOT EXISTS "
+        "(SELECT 1 FROM wiki_conflicts c WHERE c.id = e.conflict_id)"
+    ).fetchone()[0]
+    conn.close()
+    assert left == {"pending", "deferred"}        # open rows survive any age
+    assert orphan_events == 0                     # children went with parents
