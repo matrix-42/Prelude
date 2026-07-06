@@ -88,3 +88,52 @@ tokens.
 `docker compose down` sends SIGTERM; the backend drains/rescues in-flight jobs
 within its grace window (supervisord waits up to 45s) before exit. Avoid
 redeploying while a long job is running — check `safe_to_redeploy` first.
+
+## DevOps handoff notes
+
+Written for an operations team running this image WITHOUT shell access to
+the host or container. Everything below is reachable over HTTP.
+
+### Which code is running?
+
+`GET /api/diagnostics` → `build.git_sha` (baked at image build via
+`--build-arg GIT_SHA=$(git rev-parse HEAD)`; empty means the build skipped
+the arg). `GET /version` lists tool versions.
+
+### Health vs diagnostics
+
+- `GET /health` — liveness only; cheap; used by the Docker HEALTHCHECK.
+  Deliberately independent of job progress (a 3-5h generation must not make
+  the container look unhealthy).
+- `GET /api/diagnostics` — token-gated (`PRELUDE_DIAG_TOKEN`); jobs by
+  state, scheduler state, conflict counts, per-DB sizes
+  (`jobs_db_mb` / `faq_db_mb` / `analytics_db_mb`), disk free, wiki/clone
+  counts. A growing DB or shrinking disk shows up here first.
+
+### Single instance
+
+Exactly ONE container per data volume. A second instance fails fast at
+startup (~10s) with a clear error; rolling deploys that intentionally
+overlap must set `PRELUDE_LOCK_WAIT_SECONDS` to a drain window. The
+provided Jenkins pipeline stops the old container BEFORE starting the new
+one, so the default applies.
+
+### Corporate TLS interception (`deploy/certs/`)
+
+The image installs any `*.crt` dropped into `deploy/certs/` into the system
+trust store at build time. The directory ships EMPTY and the step is a
+no-op then. You only need it when the deployment network passes egress
+through a TLS-inspecting middlebox (e.g. FortiGate re-signing certificates):
+drop the middlebox CA there and rebuild. Verified 2026-07-06: the internal
+git host (dops-git106) chains to a public DigiCert CA — no custom CA is
+required on the VPN egress path; office-LAN egress may differ, hence the
+mechanism stays.
+
+### Data lifecycle
+
+All state lives in the named volume mounted at `/home/prelude/.prelude`:
+`jobs.db` (control plane), `faq.db`, `analytics.db`, `wikicache/` (wikis),
+`clones/` (checkouts). Retention is automatic (age+cap pruning for events/
+audit/terminal conflicts; FAQ GC; analytics expiry). Deleting a wiki from
+the UI cascades: cache, schedules, FAQ state, analytics, stored token,
+conflicts, and the clone once its last wiki is gone.
