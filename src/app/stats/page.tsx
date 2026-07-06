@@ -15,6 +15,7 @@
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
 import { ActivityTable, Column } from '@/components/activity/ActivityTable';
 import { DetailDrawer, KVGrid, DetailBlock } from '@/components/activity/DetailDrawer';
 import { TimeSeriesChart, DistBars, SeriesPoint } from '@/components/stats/StatsCharts';
@@ -168,6 +169,11 @@ export default function StatsPage() {
   const [series, setSeries] = useState<Record<string, SeriesPoint[]>>({});
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // Troubleshooting panel (user request: surface actionable logs in the UI
+  // instead of a raw log endpoint): recent non-completed jobs + errors.
+  const [problemJobs, setProblemJobs] = useState<Array<{
+    job_id: string; job_type: string; repo_key: string; status: string;
+    error: string | null; created_at: string | null }>>([]);
 
   // Drawer: one interaction's projection + ordered event chain.
   const [drawer, setDrawer] = useState<{ interaction: InteractionRow;
@@ -197,6 +203,17 @@ export default function StatsPage() {
         setOperations(o.operations);
         setInteractions(i.interactions);
         setSeries(ts.series ?? {});
+        try {
+          const jr = await fetch('/api/jobs?limit=50');
+          if (jr.ok) {
+            const jj = await jr.json();
+            const rows = (Array.isArray(jj) ? jj : jj.jobs ?? [])
+              .filter((j: { status: string }) =>
+                ['FAILED', 'RATE_LIMITED', 'CANCELLED'].includes(j.status))
+              .slice(0, 10);
+            if (!cancelled) setProblemJobs(rows);
+          }
+        } catch { /* panel is best-effort */ }
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
       } finally {
@@ -371,6 +388,41 @@ export default function StatsPage() {
                   <li key={a.label} className="flex justify-between gap-4">
                     <span>{a.label}</span>
                     <span className="font-semibold tabular-nums text-amber-700 dark:text-amber-400">{a.value}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4"
+               data-testid="troubleshooting-panel">
+            <h2 className="text-base font-semibold mb-3">
+              Recent job issues
+              <Link href="/jobs" className="ml-2 text-xs font-normal text-blue-600 dark:text-blue-400 hover:underline">
+                all jobs →
+              </Link>
+            </h2>
+            {problemJobs.length === 0 ? (
+              <p className="text-sm text-gray-500">No failed, rate-limited or cancelled jobs in the last 50.</p>
+            ) : (
+              <ul className="space-y-2 text-sm">
+                {problemJobs.map((j) => (
+                  <li key={j.job_id} className="border-b border-gray-100 dark:border-gray-800 pb-1">
+                    <div className="flex justify-between gap-2">
+                      <span className="font-mono text-xs">{j.job_id.slice(0, 8)}</span>
+                      <span>{j.job_type}</span>
+                      <span className={
+                        j.status === 'RATE_LIMITED'
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : j.status === 'FAILED'
+                            ? 'text-red-600 dark:text-red-400'
+                            : 'text-gray-500'
+                      }>{j.status}</span>
+                      <span className="text-gray-500">{fmtTs(j.created_at)}</span>
+                    </div>
+                    <div className="truncate text-xs text-gray-500" title={j.error ?? ''}>
+                      {(j.repo_key ?? '').replace(/^.*__([^_]+__[^_]+)__.*$/, '$1')} — {j.error ? j.error.slice(0, 140) : 'no error detail'}
+                    </div>
                   </li>
                 ))}
               </ul>
