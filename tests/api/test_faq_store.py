@@ -780,3 +780,29 @@ def test_cap_shrink_demotes_weakest_first_in_order(store):
             "modules/prelude-faq/pages/w2.md",
             "modules/prelude-faq/pages/m.md",
             "modules/prelude-faq/pages/s.md"} <= tombs
+
+
+def test_init_sweeps_fk_orphans(tmp_path):
+    """LIFE P2 live finding: an out-of-band writer (no PRAGMA foreign_keys)
+    left variants/daily_signals rows pointing at deleted clusters; nightly
+    recompute then failed the repo forever with 'FOREIGN KEY constraint
+    failed'. Store init must repair idempotently."""
+    db = str(tmp_path / "faq.db")
+    s1 = FAQStore(db_path=db)
+    cid = _mk_cluster(s1)
+    # Simulate the offender: raw connection, FK enforcement OFF.
+    conn = sqlite3.connect(db)
+    conn.execute("INSERT INTO daily_signals (cluster_id, day, q_count,"
+                 " uniq_sessions) VALUES (?, '2026-07-01', 3, 1)", (cid,))
+    conn.execute("DELETE FROM clusters WHERE id = ?", (cid,))   # no CASCADE
+    conn.commit()
+    orphans = conn.execute("PRAGMA foreign_key_check").fetchall()
+    conn.close()
+    assert orphans, "fixture must actually create orphans"
+    FAQStore(db_path=db)                       # re-init → sweep
+    conn = sqlite3.connect(db)
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert conn.execute("SELECT COUNT(*) FROM variants").fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM daily_signals").fetchone()[0] == 0
+    conn.close()

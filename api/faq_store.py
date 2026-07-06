@@ -437,6 +437,20 @@ class FAQStore:
                 if col not in have:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
                     logger.info("faq.db migration: %s.%s added", table, col)
+            # FK hygiene sweep (LIFE P2 finding): an out-of-band writer
+            # without PRAGMA foreign_keys=ON can leave variants/daily_signals
+            # rows pointing at deleted clusters. Such orphans then re-match
+            # old analytics events every night and recompute's signal INSERT
+            # hits 'FOREIGN KEY constraint failed' — a self-sustaining
+            # per-repo failure. Idempotent repair at every store init.
+            for table in ("variants", "daily_signals"):
+                cur = conn.execute(
+                    f"DELETE FROM {table} WHERE cluster_id NOT IN"
+                    f" (SELECT id FROM clusters)")
+                if cur.rowcount:
+                    logger.warning("faq.db FK hygiene: removed %d orphan"
+                                   " %s row(s)", cur.rowcount, table)
+            conn.commit()
         finally:
             conn.close()
 
