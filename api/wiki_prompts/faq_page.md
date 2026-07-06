@@ -38,11 +38,24 @@ Output ONLY the page body (Markdown), no preamble, in this structure:
 
 # {canonical}
 
-## Answer
+## Short answer
 
-2-6 sentences answering the question directly. Inline short code snippets
-only when they genuinely clarify. Cite as you go: every factual claim ends
-with its `path/to/file.ext:line` (or `:start-end`) citation in parentheses.
+EXACTLY 1-2 plain-language sentences a reader can absorb instantly — the
+direct takeaway, no jargon dump. MUST end with exactly ONE citation to the
+single most load-bearing source location (`path/to/file.ext:line`).
+
+## Details
+
+The structured expansion. Rules:
+- Short paragraphs only — a single wall-of-text paragraph is FORBIDDEN.
+- Use bullet lists whenever you enumerate cases, branches, steps, or
+  components; at most 3 short paragraphs and 15 bullets in total.
+- Every factual claim ends with its `path/to/file.ext:line` (or
+  `:start-end`) citation in parentheses.
+- Optional `###` subheadings only when they genuinely aid scanning; a
+  heading must not itself assert an uncited fact.
+- Include only what answers the question — no background, repetition, or
+  speculation. Inline short code snippets only when they genuinely clarify.
 
 ## Sources
 
