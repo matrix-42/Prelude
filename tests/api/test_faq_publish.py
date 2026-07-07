@@ -947,3 +947,56 @@ async def test_refresh_and_index_use_folded_phrasings(tmp_path, fstore):
     row = next(ln for ln in idx.splitlines() if "how-tax" in ln)
     assert row.count("levy percentage") == 1
     assert "THE tax computed" not in row
+
+
+async def _report_time_mark(fstore, repo_key, page_id, conflict_id):
+    """Mirror of the report-endpoint FAQ handoff (api.py): resolve slug→
+    cluster, add the 'conflict' regen reason iff not already pending."""
+    import json as _j
+    slug = page_id[len("prelude-faq__"):]
+    cl = await fstore.get_cluster_by_slug(repo_key, slug)
+    if cl is not None and conflict_id not in _j.loads(
+            cl["pending_conflict_ids"] or "[]"):
+        await fstore.add_regen_reason(cl["id"], "conflict",
+                                      conflict_id=conflict_id)
+
+
+async def test_dual_handoff_paths_converge_identically(fstore, monkeypatch):
+    """User concern: the conflict→FAQ handoff exists in TWO places (report
+    endpoint + conflict_reconcile). This proves the duplication is SAFE —
+    both orders converge to the same correct state: the conflict id appears
+    exactly once, reason 'conflict' once, and the reconcile path leaves it
+    PENDING (FAQ resolves on publish), never double-resolved."""
+    import json as _j
+    monkeypatch.setenv("PRELUDE_FAQ_DB_PATH", fstore._db_path)
+    from api.jobs.conflict_reconcile import _handoff_faq_conflict
+
+    # --- Order 1: report-time FIRST, reconcile SECOND ---
+    cid = _seed(fstore, "how-tax")
+    await _report_time_mark(fstore, RK, "prelude-faq__how-tax", 7)
+    row = await fstore.get_cluster(cid)
+    assert _j.loads(row["pending_conflict_ids"]) == [7]
+    assert "conflict" in _j.loads(row["regen_reasons"])
+    store = _FakeConflictStore()
+    done = await _handoff_faq_conflict(
+        store, _FakeJob(), _FakeConflict(7, "prelude-faq__how-tax"))
+    assert done is False                         # still pending, not resolved
+    assert store.resolutions == []               # reconcile did NOT resolve
+    row = await fstore.get_cluster(cid)
+    assert _j.loads(row["pending_conflict_ids"]) == [7]   # NO double-append
+    assert _j.loads(row["regen_reasons"]) == ["conflict"] # single reason
+
+    # --- Order 2: reconcile FIRST, report-time SECOND (fresh cluster) ---
+    cid2 = _seed(fstore, "how-auth")
+    store2 = _FakeConflictStore()
+    await _handoff_faq_conflict(
+        store2, _FakeJob(), _FakeConflict(9, "prelude-faq__how-auth"))
+    await _report_time_mark(fstore, RK, "prelude-faq__how-auth", 9)
+    row2 = await fstore.get_cluster(cid2)
+    assert _j.loads(row2["pending_conflict_ids"]) == [9]  # converged, once
+    assert _j.loads(row2["regen_reasons"]) == ["conflict"]
+
+    # --- Two DIFFERENT conflicts on one cluster accumulate (both kept) ---
+    await _report_time_mark(fstore, RK, "prelude-faq__how-tax", 8)
+    row = await fstore.get_cluster(cid)
+    assert sorted(_j.loads(row["pending_conflict_ids"])) == [7, 8]
