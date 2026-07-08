@@ -47,6 +47,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -1042,7 +1043,7 @@ class TestPerKeyLayout:
             (state / f"sync-{KEY_A}.json").read_text())["default_key"] \
             == KEY_A
 
-    async def test_zip_ships_gitignore_and_version_2_3_4(self, client):
+    async def test_zip_ships_gitignore_and_current_version(self, client):
         """(g) The package grew a 4th file: prelude/.gitignore covering the
         runtime dirs — and config.env declares skill version 2.3.0."""
         r = await client.get("/api/wiki/skill-package-generic",
@@ -1054,7 +1055,11 @@ class TestPerKeyLayout:
         assert ".prelude-state/" in lines
         assert "pages/" in lines
         cfg = _cfg_map(_unzip_config(r.content))
-        assert cfg["PRELUDE_SKILL_VERSION"] == "2.3.4"
+        # Pin against the template (single source of truth) so a version bump
+        # does not need a test edit — while still failing on a drifted zip.
+        tmpl = re.search(r"PRELUDE_SKILL_VERSION=([0-9.]+)",
+                         (SCRIPT_SRC.parents[1] / "config.env").read_text()).group(1)
+        assert cfg["PRELUDE_SKILL_VERSION"] == tmpl
 
     async def test_offline_bindings_serve_exact_identity_hits_only(
             self, client, stub_server, tmp_path, home):

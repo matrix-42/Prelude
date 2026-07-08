@@ -583,6 +583,14 @@ class AnalyticsStore:
         self._ensure_placeholder(conn, row)
         sets = ["last_event_at = MAX(last_event_at, ?)", "updated_at = ?"]
         vals: list = [row["occurred_at"], now_utc()]
+        # Repo backfill: a generic-skill `start` can arrive unbound (no --key
+        # flags), leaving the interaction row with repo_key NULL while a later
+        # event in the SAME interaction (e.g. a properly-flagged sync) carries
+        # the resolved key. NULL→value only — a bound row is never rewritten,
+        # so a conflicting key on a later event cannot re-home the question.
+        if row.get("repo_key"):
+            sets.append("repo_key = COALESCE(repo_key, ?)")
+            vals.append(row["repo_key"])
         if et == "context.used":
             n = len(detail.get("page_ids") or [])
             sets.append("pages_used_count = pages_used_count + ?")
@@ -784,10 +792,12 @@ class AnalyticsStore:
                              finish_event_id = ?, finished_at = ?, status = ?,
                              final_answer = ?,
                              last_event_at = MAX(last_event_at, ?),
-                             updated_at = ?
+                             updated_at = ?,
+                             repo_key = COALESCE(repo_key, ?)
                            WHERE interaction_id = ?""",
                         (row["event_id"], row["occurred_at"], outcome, answer,
-                         row["occurred_at"], now_utc(), row["interaction_id"]),
+                         row["occurred_at"], now_utc(), row["repo_key"],
+                         row["interaction_id"]),
                     )
                 conn.commit()
             except Exception:

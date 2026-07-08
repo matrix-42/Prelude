@@ -222,9 +222,48 @@ async def test_out_of_order_event_creates_placeholder_late_start_fills(store):
     assert it["pages_used_count"] == 1                   # counter preserved
 
 
+async def test_repo_key_backfill_from_later_event(store):
+    """Generic-skill regression (2026-07-08): an unbound `start` (no --key
+    flags) left the interaction with repo_key NULL even though a later,
+    properly-flagged sync in the SAME interaction carried the resolved key —
+    so the question could never enter that wiki's FAQ. Later events must
+    backfill a NULL repo_key; a bound value must never be overwritten."""
+    rk = "github__o__r__b-deadbeef__en"
+    await store.record_start(
+        _start("itx-unbound", identity=_identity(repo_key=None)))
+    assert (await store.get_interaction("itx-unbound"))["repo_key"] is None
+    await store.record_events("itx-unbound", [
+        _event("sync.finished", detail={"sync_outcome": "refreshed"},
+               identity=_identity(repo_key=rk))])
+    assert (await store.get_interaction("itx-unbound"))["repo_key"] == rk
+    # A conflicting key on a later event must NOT re-home the interaction.
+    await store.record_events("itx-unbound", [
+        _event("context.used", detail={"page_ids": ["m__p"]},
+               identity=_identity(repo_key="github__x__y__b-beefdead__en"))])
+    assert (await store.get_interaction("itx-unbound"))["repo_key"] == rk
+
+
+async def test_repo_key_backfill_via_finish(store):
+    """The finish path must backfill too — an interaction whose ONLY keyed
+    call is `finish` still gets attributed."""
+    rk = "github__o__r__b-deadbeef__en"
+    await store.record_start(
+        _start("itx-fin", identity=_identity(repo_key=None)))
+    await store.record_finish(
+        _finish("itx-fin", identity=_identity(repo_key=rk)))
+    it = await store.get_interaction("itx-fin")
+    assert it["repo_key"] == rk and it["status"] == "completed"
+
+
 async def test_incomplete_sweep_only_touches_stale_active(store):
-    # Old active interaction (occurred_at far past) → incomplete.
-    await store.record_start(_start("itx-old"))
+    # Old active interaction → incomplete. The timestamp must be DYNAMIC:
+    # older than timeout_hours yet inside the 7d clock-skew clamp window
+    # (the fixture's hardcoded date drifted past the window on 2026-07-08
+    # and got clamped to "now", so the sweep saw nothing stale).
+    from datetime import datetime, timedelta, timezone
+    two_h_ago = (datetime.now(timezone.utc) - timedelta(hours=2)
+                 ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    await store.record_start(_start("itx-old", occurred_at=two_h_ago))
     # Fresh finished interaction → untouched.
     await store.record_start(_start("itx-done"))
     await store.record_finish(_finish("itx-done"))

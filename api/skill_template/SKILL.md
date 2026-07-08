@@ -106,12 +106,17 @@ c. Match against the catalog, coarse to fine — only as fine as needed:
      priority. Unique winner → use it. Tie or nothing beyond whole-repo
      while the user is clearly asking about a scoped area → ask.
 
-d. Bind by the chosen entry's exact `key` — pass it to every subsequent
-   prelude.sh command in this interaction via the GLOBAL FLAGS (they go
-   BEFORE the subcommand; the identity flags enrich telemetry):
-   `bash .../prelude.sh --key <key> --repo <repo> --branch <branch> \
-    --subfolder <sub> --owner <owner> --repo-type <type> \
-    --language <lang> sync --interaction-id <the-id-from-start>`
+d. Bind by the chosen entry's exact `key` — pass it to **EVERY subsequent
+   prelude.sh command in this interaction** via the GLOBAL FLAGS (they go
+   BEFORE the subcommand; the identity flags enrich usage reporting):
+   `--key <key> --repo <repo> --branch <branch> --subfolder <sub> \
+    --owner <owner> --repo-type <type> --language <lang>`
+   "Every command" means exactly that: `start`, `sync`, `use`, `search`,
+   `conflict`, AND `finish` — not just sync. A `start` without the flags
+   records the question unattributed to any wiki, so it can never surface
+   in that wiki's FAQ. The example commands in steps 1–5 below write
+   `[global flags]` where yours go: substitute your step-0d flags there on
+   a generic install; on a pre-bound install omit that segment entirely.
    Always use this flag form (never an environment-variable prefix like
    `PRELUDE_DEFAULT_KEY=... bash ...` — commands must START with
    `bash .../prelude.sh` for the platform's permission rule to match).
@@ -127,7 +132,7 @@ in this same conversation, even if the wiki is already synced, even if you'll
 reuse the same pages. Never reuse a previous interaction id.
 
 ```bash
-bash /abs/path/to/.claude/skills/prelude/scripts/prelude.sh start \
+bash /abs/path/to/.claude/skills/prelude/scripts/prelude.sh [global flags] start \
   --question "<the user's question, verbatim or lightly summarized>"
 ```
 
@@ -141,7 +146,7 @@ follow-up question add `--question-kind follow_up`.
 ### 2. Sync (always, per interaction)
 
 ```bash
-bash /abs/path/to/.claude/skills/prelude/scripts/prelude.sh sync --interaction-id <the-id-from-start>
+bash /abs/path/to/.claude/skills/prelude/scripts/prelude.sh [global flags] sync --interaction-id <the-id-from-start>
 ```
 
 The sync is pull-only and idempotent — it compares the local manifest to the
@@ -196,7 +201,7 @@ file). A page id is `<module>__<page>` (double underscore) — e.g. the file
 accepts the path form and normalizes it):
 
 ```bash
-bash /abs/path/prelude.sh use --interaction-id <the-id-from-start> \
+bash /abs/path/prelude.sh [global flags] use --interaction-id <the-id-from-start> \
   --page "<page-id>" --page "<page-id-2>"
 ```
 
@@ -230,7 +235,7 @@ step — they need no shell permission and won't prompt the user.
 **Report what you verified** (same batched `use` call or a second one):
 
 ```bash
-bash /abs/path/prelude.sh use --interaction-id <the-id-from-start> \
+bash /abs/path/prelude.sh [global flags] use --interaction-id <the-id-from-start> \
   --source "path/File.java" --source "path/Other.java" --agreement agreed
 ```
 
@@ -247,7 +252,7 @@ misdescribes the source it documents** (not a gap, not a newer-than-the-wiki
 change), report it so Prelude can self-heal the page on its next nightly pass:
 
 ```bash
-bash /abs/path/prelude.sh conflict --interaction-id <the-id-from-start> \
+bash /abs/path/prelude.sh [global flags] conflict --interaction-id <the-id-from-start> \
   --page "<page-id>" \
   --claim "<the wrong statement the wiki makes>" \
   --source-truth "<what the source actually shows>" \
@@ -269,7 +274,7 @@ Then close the interaction (**once per user message**; if you cannot run
 tools after answering, run finish immediately BEFORE returning the answer):
 
 ```bash
-bash /abs/path/prelude.sh finish --interaction-id <the-id-from-start> \
+bash /abs/path/prelude.sh [global flags] finish --interaction-id <the-id-from-start> \
   --outcome completed --context-assisted yes
 ```
 

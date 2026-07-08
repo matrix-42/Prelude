@@ -53,6 +53,7 @@ from api.faq_store import (FAQStore, PublicationConflict,
                            utc_now, utc_now_iso)
 from api.git_log import head_sha
 from api.job_model import (
+    JobProgress,
     JobType,
     PreludeJob,
     RateLimitError,
@@ -109,9 +110,12 @@ async def handle_faq_maintenance(job: PreludeJob, store) -> None:
                 f"stage={stage_stats}")
 
     ckpt = {"run_id": run_id, "repos_done": repos_done}
-    for rk in repos:
+    for idx, rk in enumerate(repos, start=1):
         if rk in repos_done:
             continue
+        await store.update_progress(job.job_id, JobProgress(
+            steps_total=len(repos), steps_done=len(repos_done),
+            current_step=f"repo {idx}/{len(repos)}: {rk}"))
         try:
             await _process_repo(job, store, fstore, astore, rk,
                                 to_merge.get(rk, []), run_id, stats, ckpt)
@@ -131,6 +135,16 @@ async def handle_faq_maintenance(job: PreludeJob, store) -> None:
     stats["gc"] = gc_stats
     await fstore.close_run(run_id, json.dumps(stats),
                            vacuumed=bool(gc_stats.get("vacuumed")))
+    # Surface the run result on the job record (the UI's Progress field and
+    # event timeline showed only "—") — parity with conflict_reconcile's
+    # final progress line.
+    await store.update_progress(job.job_id, JobProgress(
+        steps_total=len(repos) or 1, steps_done=len(repos) or 1,
+        current_step=(
+            f"done — {stats['promoted']} promoted, {stats['demoted']} demoted,"
+            f" {stats['pages']} pages, {stats['gate_failures']} gate-blocked,"
+            f" {stats['repos']} repos"),
+        summary=json.dumps(stats)))
     logger.info(f"[{job.job_id}] faq maintenance done: {json.dumps(stats)}")
     return None                        # never a successor dict (codex A10)
 

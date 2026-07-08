@@ -148,9 +148,13 @@ class _FakeJobStore:
     def __init__(self):
         self.resume = {}
         self.resolved = []
+        self.progress = []          # JobProgress snapshots, in order
 
     async def update_resume_context(self, job_id, ctx):
         self.resume = ctx
+
+    async def update_progress(self, job_id, progress):
+        self.progress.append(progress)
 
     async def get_conflict(self, cid):
         # Pending stub unless already resolved (HR #8 idempotency check).
@@ -222,6 +226,13 @@ async def test_full_pipeline_question_to_published_page(wiki_env, monkeypatch):
 
     store = _FakeJobStore()
     await fm.handle_faq_maintenance(_job(), store)
+
+    # The run result must land on the job record (UI Progress showed "—").
+    assert store.progress, "handler must write JobProgress"
+    final = store.progress[-1]
+    assert final.current_step.startswith("done — ")
+    assert "1 pages" in final.current_step
+    assert json.loads(final.summary)["promoted"] == 1
 
     from api.faq_store import FAQStore
     fstore = FAQStore()
