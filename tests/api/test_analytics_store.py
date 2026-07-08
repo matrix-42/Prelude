@@ -243,6 +243,24 @@ async def test_repo_key_backfill_from_later_event(store):
     assert (await store.get_interaction("itx-unbound"))["repo_key"] == rk
 
 
+async def test_faq_scan_uses_backfilled_projection_key(store):
+    """The FAQ staging scan reads EVENTS, and an unbound start's event row
+    keeps repo_key NULL forever (events are immutable). The scan must fall
+    back to the projection's backfilled key, or such questions never reach
+    the FAQ pipeline at all — the second half of the 2026-07-08 bug."""
+    rk = "github__o__r__b-deadbeef__en"
+    await store.record_start(
+        _start("itx-scan", identity=_identity(repo_key=None)))
+    rows, _, _ = await store.faq_scan_started(None)
+    assert all(r["interaction_id"] != "itx-scan" for r in rows)  # unbound: skipped
+    await store.record_events("itx-scan", [
+        _event("sync.finished", detail={"sync_outcome": "refreshed"},
+               identity=_identity(repo_key=rk))])
+    rows, _, _ = await store.faq_scan_started(None)
+    mine = [r for r in rows if r["interaction_id"] == "itx-scan"]
+    assert len(mine) == 1 and mine[0]["repo_key"] == rk
+
+
 async def test_repo_key_backfill_via_finish(store):
     """The finish path must backfill too — an interaction whose ONLY keyed
     call is `finish` still gets attributed."""

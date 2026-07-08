@@ -1378,23 +1378,34 @@ class AnalyticsStore:
         pruning (FAQ_DESIGN §3.4 / codex A4). Returns (rows, max_received_at).
         """
         limit = max(1, min(int(limit), 10000))
-        conds = ["event_type = 'interaction.started'", "repo_key IS NOT NULL"]
+        # Attribution falls back to the interaction PROJECTION: an unbound
+        # generic-skill `start` stores its event with repo_key NULL, and the
+        # key arrives on a LATER event in the same interaction (backfilled
+        # into the projection by _apply_projection). Event rows are immutable
+        # (payload_hash), so the fallback lives in this read path — without
+        # it such questions are unattributable forever and never reach FAQ.
+        conds = ["e.event_type = 'interaction.started'",
+                 "COALESCE(e.repo_key, i.repo_key) IS NOT NULL"]
         params: list = []
         if since_received_at and after_id is not None:
             # Tie-breaker pagination (FAQ HR #3): >limit events sharing ONE
             # received_at would otherwise return the same LIMIT prefix forever.
-            conds.append("(received_at > ? OR (received_at = ? AND id > ?))")
+            conds.append("(e.received_at > ? OR (e.received_at = ? AND e.id > ?))")
             params.extend([since_received_at, since_received_at, after_id])
         elif since_received_at:
-            conds.append("received_at >= ?")
+            conds.append("e.received_at >= ?")
             params.append(since_received_at)
         with self._conn() as conn:
             rows = conn.execute(
-                f"SELECT id, event_id, interaction_id, repo_key, session_id,"
-                f" occurred_at, received_at,"
-                f" json_extract(detail, '$.question') AS question"
-                f" FROM analytics_events WHERE {' AND '.join(conds)}"
-                f" ORDER BY received_at ASC, id ASC LIMIT {limit}",
+                f"SELECT e.id, e.event_id, e.interaction_id,"
+                f" COALESCE(e.repo_key, i.repo_key) AS repo_key,"
+                f" e.session_id, e.occurred_at, e.received_at,"
+                f" json_extract(e.detail, '$.question') AS question"
+                f" FROM analytics_events e"
+                f" LEFT JOIN analytics_interactions i"
+                f" ON i.interaction_id = e.interaction_id"
+                f" WHERE {' AND '.join(conds)}"
+                f" ORDER BY e.received_at ASC, e.id ASC LIMIT {limit}",
                 params).fetchall()
         out = [dict(r) for r in rows if (r["question"] or "").strip()]
         max_recv = rows[-1]["received_at"] if rows else since_received_at
