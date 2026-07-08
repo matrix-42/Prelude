@@ -1,7 +1,7 @@
 ---
 name: prelude
 description: Look up pre-generated architectural context about this codebase. Invoke this skill whenever the user (1) pastes a diff or asks you to review code, (2) asks what a change could break or which modules a change affects, (3) asks how a module/service/entity works or relates to others, (4) asks about business flows, revisions, installs, or cross-module interactions, (5) asks a question containing specific class/service/entity names from this repo, or (6) is about to write code that modifies an existing module. The skill provides cross-module dependencies, reverse references, and business flows that are not obvious from grepping source.
-allowed-tools: Bash(bash *skills/prelude/scripts/prelude.sh*) Bash(git remote get-url:*) Bash(git rev-parse:*) Bash(git merge-base:*) Bash(git -C * remote get-url:*) Bash(git -C * rev-parse:*) Bash(git -C * merge-base:*)
+allowed-tools: Bash(bash *skills/prelude/scripts/prelude.sh*) Bash(git remote get-url *) Bash(git rev-parse *) Bash(git merge-base *) Bash(git -C * remote get-url *) Bash(git -C * rev-parse *) Bash(git -C * merge-base *)
 ---
 
 # Prelude context skill
@@ -24,15 +24,19 @@ lives in, which you already resolved when loading this file). Do not use
 directory can sit inside a sub-checkout whose outer git root is a different
 directory.
 
-**Invocation shape (required for permission pre-approval to work):** every
-prelude.sh call must be its OWN Bash command, in exactly this shape:
-`bash /abs/path/.../scripts/prelude.sh [global flags] <subcommand> ...`.
-NEVER prefix it with `cd ... &&`, NEVER chain it with `&&`/`;`, NEVER wrap
-it in `iid="$(...)"` command substitution, NEVER prepend environment
-variables. Composite commands cannot be statically analyzed by the agent
-platform and will prompt the user even when the skill is pre-approved.
-(`start` prints the interaction id — just read it from the command output
-and paste it into later commands as plain text.)
+**Invocation shape (required for permission pre-approval to work):** ALL
+commands this skill needs — prelude.sh AND the step-0 git identity
+commands — must each be their OWN Bash command, ONE command per call:
+`bash /abs/path/.../scripts/prelude.sh [global flags] <subcommand> ...`,
+`git remote get-url origin`, `git rev-parse --abbrev-ref HEAD`, ...
+NEVER prefix with `cd ... &&`, NEVER chain with `&&`/`;`, NEVER wrap in
+`x="$(...)"` command substitution, NEVER prepend environment variables.
+Chained/composite commands defeat the pre-approval matching and prompt the
+user even though each piece alone is pre-approved. For the git commands,
+prefer the PLAIN form run from the repo directory (the Bash tool's working
+directory) over `git -C <path>` — the plain form always matches the
+pre-approval pattern. (`start` prints the interaction id — read it from
+the command output and paste it into later commands as plain text.)
 
 Telemetry note: the script reports anonymous-ish usage telemetry (question,
 pages used, git identity) to the Prelude server so maintainers can see demand
