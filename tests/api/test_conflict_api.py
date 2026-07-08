@@ -367,3 +367,111 @@ async def test_get_summary_global_and_scoped(client, _ws_ok):
 async def test_get_summary_bad_key_is_400(client, _ws_ok):
     r = await client.get("/api/wiki/conflicts/summary?key=github__o__r__en")
     assert r.status_code == 400, r.text
+
+
+# ---------------------------------------------------------------------------
+# Six-point P2: report-time FAQ handoff (+ the three race timings)
+# ---------------------------------------------------------------------------
+
+FAQ_PAGE = "prelude-faq__how-is-tax-computed"
+
+
+@pytest.fixture
+def _ws_faq(monkeypatch, _ws_ok):
+    from api import api as api_mod
+    monkeypatch.setattr(
+        api_mod._ws, "read_page",
+        lambda owner, repo, repo_type, language, page_id, branch, subfolder="": (
+            PAGE_BODY if page_id in (PAGE_ID, FAQ_PAGE,
+                                     "prelude-faq__index") else None
+        ),
+    )
+    return api_mod
+
+
+async def _faq_cluster():
+    from api.faq_store import FAQStore
+    from api.job_model import now_aware
+    fs = FAQStore()
+    cid = await fs.create_cluster(
+        KEY, "How is tax computed?", question="How is tax computed?",
+        event_id=None, run_id="seed", now_iso=now_aware().isoformat())
+    return fs, cid
+
+
+async def test_report_time_handoff_marks_cluster(client, _ws_faq):
+    """Race timing 1 (pre-generation): a conflict on an FAQ page marks the
+    cluster IMMEDIATELY at report time — no reconcile run needed."""
+    import json as _json
+    fs, cid = await _faq_cluster()
+    r = await client.post("/api/wiki/conflicts", json=_body(
+        page_id=FAQ_PAGE, wiki_claim="the tax rate is hardcoded"))
+    assert r.status_code == 200
+    conflict_id = r.json()["id"]
+    row = await fs.get_cluster(cid)
+    assert "conflict" in _json.loads(row["regen_reasons"])
+    assert conflict_id in _json.loads(row["pending_conflict_ids"])
+
+
+async def test_duplicate_report_is_idempotent_but_retries_marking(
+        client, _ws_faq):
+    """Race timing 3 (duplicate report): the same fingerprint reported twice
+    marks the cluster exactly once; a duplicate AFTER a wiped marking (prior
+    FAQ-side failure) re-marks it (codex: duplicates must retry)."""
+    import json as _json
+    fs, cid = await _faq_cluster()
+    body = _body(page_id=FAQ_PAGE, wiki_claim="dup claim")
+    r1 = await client.post("/api/wiki/conflicts", json=body)
+    r2 = await client.post("/api/wiki/conflicts", json=body)
+    assert r1.json()["was_new"] is True and r2.json()["was_new"] is False
+    row = await fs.get_cluster(cid)
+    ids = _json.loads(row["pending_conflict_ids"])
+    assert ids.count(r1.json()["id"]) == 1          # marked exactly once
+    # Simulate a prior marking failure: wipe, then duplicate-report again.
+    import sqlite3
+    conn = sqlite3.connect(fs._db_path)
+    conn.execute("UPDATE clusters SET pending_conflict_ids='[]',"
+                 " regen_reasons='[]' WHERE id=?", (cid,))
+    conn.commit(); conn.close()
+    r3 = await client.post("/api/wiki/conflicts", json=body)
+    assert r3.json()["was_new"] is False
+    row = await fs.get_cluster(cid)
+    assert r1.json()["id"] in _json.loads(row["pending_conflict_ids"])
+
+
+async def test_mid_generation_conflict_survives_publication(client, _ws_faq):
+    """Race timing 2 (arrived during generation): a conflict reported AFTER
+    the generation snapshot must survive publication's compare-and-clear
+    (HR #2 semantics, now reachable via the report-time path)."""
+    import json as _json
+    fs, cid = await _faq_cluster()
+    snapshot_reasons = []                       # generation started here
+    r = await client.post("/api/wiki/conflicts", json=_body(
+        page_id=FAQ_PAGE, wiki_claim="arrived mid-generation"))
+    assert r.status_code == 200
+    mid_id = r.json()["id"]
+    # Publication clears only the snapshot; the newcomer must survive.
+    from api.faq_store import FaqConfig
+    from api.job_model import now_aware
+    await fs.commit_publication(
+        cid, route=2, victim_id=None, page_content_hash="h" * 64,
+        wiki_commit="c" * 40, cited_files=["src/a.py"], variants_count=1,
+        answer_source="source", cleared_reasons=snapshot_reasons,
+        cleared_conflict_ids=[], cfg=FaqConfig(), now=now_aware())
+    row = await fs.get_cluster(cid)
+    assert "conflict" in _json.loads(row["regen_reasons"])
+    assert mid_id in _json.loads(row["pending_conflict_ids"])
+
+
+async def test_faq_index_conflict_sets_rerender(client, _ws_faq):
+    from api.faq_store import FAQStore
+    fs = FAQStore()
+    r = await client.post("/api/wiki/conflicts", json=_body(
+        page_id="prelude-faq__index", wiki_claim="index lists a dead page"))
+    assert r.status_code == 200
+    import sqlite3
+    conn = sqlite3.connect(fs._db_path)
+    got = conn.execute("SELECT rerender_needed FROM repo_state WHERE"
+                       " repo_key=?", (KEY,)).fetchone()
+    conn.close()
+    assert got and got[0] == 1

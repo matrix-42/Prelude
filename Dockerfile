@@ -60,12 +60,17 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 # ---- Stage 3: runtime ----
 FROM python:3.11-slim-bookworm AS runtime
+# Build identity for shell-less deploys (six-point P6): the Jenkins pipeline
+# passes --build-arg GIT_SHA=$(git rev-parse HEAD); /api/diagnostics exposes
+# it so "which code is running?" is answerable over HTTP alone.
+ARG GIT_SHA=""
 ENV PYTHONUNBUFFERED=1 \
     NODE_ENV=production \
     HOME=/home/prelude \
     NEXT_TELEMETRY_DISABLED=1 \
     NPM_CONFIG_UPDATE_NOTIFIER=false \
-    NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+    NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
+    PRELUDE_GIT_SHA=${GIT_SHA}
 
 # Base tools first. Debian apt uses http://deb.debian.org (no TLS), so this
 # layer needs no trust anchors — it just makes ca-certificates + curl available.

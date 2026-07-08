@@ -20,6 +20,13 @@ export function SettingsMenu() {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [skillServerUrl, setSkillServerUrl] = useState('');
+  // Mirrors the server-side validation (api.py _validate_skill_server_url):
+  // plain http(s) base URL, no whitespace/quotes/shell metacharacters, max
+  // 500 chars — the URL is baked into a bash-sourced config.env.
+  const skillUrlValid =
+    skillServerUrl.trim().length <= 500 &&
+    /^https?:\/\/[A-Za-z0-9._~%\-:/\[\]]+$/.test(skillServerUrl.trim());
   const ref = useRef<HTMLDivElement>(null);
 
   async function load() {
@@ -34,9 +41,13 @@ export function SettingsMenu() {
     }
   }
 
-  // Load lazily when the menu first opens.
+  // Load lazily when the menu first opens. The generic-skill server URL
+  // defaults to the origin the browser already reached (single-ingress S4:
+  // correct by construction, unlike build-time NEXT_PUBLIC_BACKEND_PORT) —
+  // prefilled but editable, same pattern as the repo-page skill modal.
   useEffect(() => {
     if (open && enabled === null) load();
+    if (open) setSkillServerUrl(prev => prev || window.location.origin);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
@@ -146,6 +157,67 @@ export function SettingsMenu() {
                 </div>
               )}
             </div>
+          </div>
+
+          {/* Generic skill download — repo-UNBOUND package: the agent resolves
+              which wiki to use at runtime (SKILL.md step 0) from the server's
+              wiki list. Server URL is prefilled with the current origin but
+              editable, mirroring the repo-page Download Skill modal. */}
+          <div className="mt-3 pt-3 border-t border-gray-200 dark:border-gray-800">
+            <div className="text-sm font-medium text-gray-900 dark:text-gray-100">
+              Download Skill
+            </div>
+            <div className="text-xs text-gray-500 mt-0.5 mb-2">
+              One skill package for all wikis on this server — agents pick the
+              matching wiki from your repo, branch, and folder.
+            </div>
+            <label
+              htmlFor="generic-skill-server-url"
+              className="block text-[10px] font-semibold uppercase tracking-wide text-gray-500 mb-1"
+            >
+              Prelude server URL
+            </label>
+            <input
+              id="generic-skill-server-url"
+              type="text"
+              value={skillServerUrl}
+              onChange={e => setSkillServerUrl(e.target.value)}
+              data-testid="generic-skill-server-url"
+              className="w-full px-2 py-1.5 text-xs font-mono rounded-md border border-gray-200 dark:border-gray-800 bg-transparent text-gray-900 dark:text-gray-100 mb-2"
+            />
+            <a
+              href={`/api/wiki/skill-package-generic?server_url=${encodeURIComponent(skillServerUrl)}`}
+              download="prelude-skill.zip"
+              data-testid="generic-skill-download"
+              aria-disabled={!skillUrlValid}
+              onClick={e => {
+                // Server also rejects malformed URLs (400) — this just keeps
+                // the obviously-broken package (PRELUDE_SOURCE empty/garbage)
+                // from being downloadable in the first place.
+                if (!skillUrlValid) {
+                  e.preventDefault();
+                  return;
+                }
+                setOpen(false);
+              }}
+              className={
+                'inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-md border border-gray-200 dark:border-gray-800 transition-colors ' +
+                (skillUrlValid
+                  ? 'text-gray-900 dark:text-gray-100 hover:bg-gray-50 dark:hover:bg-gray-900'
+                  : 'text-gray-400 dark:text-gray-600 cursor-not-allowed')
+              }
+            >
+              <svg viewBox="0 0 24 24" fill="none" className="w-3.5 h-3.5" aria-hidden="true">
+                <path
+                  d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              Download Skill
+            </a>
           </div>
         </div>
       )}

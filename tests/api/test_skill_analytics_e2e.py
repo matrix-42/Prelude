@@ -153,8 +153,9 @@ async def test_full_skill_and_prelude_story(env, store, llm_stub, monkeypatch):
 
         # ---- 2. sync twice: refreshed then no_change ----------------------
         assert _sh(env, "sync", "--interaction-id", iid).returncode == 0
-        assert (env["skill"] / "pages" / "index.md").exists()
-        assert (env["skill"] / "pages" / "auth.md").exists()
+        # Per-key layout (skill 2.3): each wiki lives under pages/<key>/.
+        assert (env["skill"] / "pages" / env["key"] / "index.md").exists()
+        assert (env["skill"] / "pages" / env["key"] / "auth.md").exists()
         assert _sh(env, "sync", "--interaction-id", iid).returncode == 0
 
         # ---- 3. report actual use + source verification -------------------

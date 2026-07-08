@@ -31,4 +31,5 @@ def register(job_type: JobType, handler: HandlerFn) -> None:
 # per-provider lock.
 LLM_JOB_TYPES: set[JobType] = {
     JobType.GENERATE_WIKI, JobType.STALE_UPDATE, JobType.CONFLICT_RECONCILE,
+    JobType.FAQ_MAINTENANCE,
 }

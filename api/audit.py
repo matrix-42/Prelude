@@ -39,6 +39,9 @@ class A:
     CONFLICT_RECONCILE_RUN = "conflict_reconcile.run"
     SYSTEM_STARTUP = "system.startup"
     SYSTEM_SHUTDOWN = "system.shutdown"
+    FAQ_TOGGLE = "faq_toggle"
+    FAQ_PIN = "faq_pin"
+    FAQ_RUN_NOW = "faq_run_now"
 
 
 # Keys whose values must never be persisted, matched case-insensitively at any

@@ -78,8 +78,11 @@ const WikiTreeView: React.FC<WikiTreeViewProps> = ({
     return [ORPHAN_SECTION_ID, ...(wikiStructure.rootSections || [])];
   }, [wikiStructure.rootSections, orphanPages]);
 
+  // FAQ section starts collapsed (user request) — it can be long and is a
+  // lookup surface, not reading material. Deep links still auto-expand it
+  // via the active-page effect below.
   const [expandedSections, setExpandedSections] = useState<Set<string>>(
-    new Set(effectiveRootSections)
+    new Set((effectiveRootSections || []).filter(id => id !== 'prelude-faq'))
   );
 
   // Auto-expand any section (including subsections) that contains the active page

@@ -88,3 +88,42 @@ def test_disable_env_is_noop(tmp_path, monkeypatch):
     lock_path = os.path.join(root, "instance.lock")
     if os.path.isfile(lock_path):
         assert _held_by_other(lock_path) is False
+
+
+def test_default_wait_is_failfast_and_env_overridable(monkeypatch):
+    """R5 chaos finding: the 90s default let a rogue second instance trade
+    the flock with the real one across reload gaps for days. Default is now
+    a short bounded wait; overlapping deploys opt in via env."""
+    monkeypatch.delenv("PRELUDE_LOCK_WAIT_SECONDS", raising=False)
+    assert si._default_retry_seconds() == 10.0
+    monkeypatch.setenv("PRELUDE_LOCK_WAIT_SECONDS", "120")
+    assert si._default_retry_seconds() == 120.0
+    monkeypatch.setenv("PRELUDE_LOCK_WAIT_SECONDS", "not-a-number")
+    assert si._default_retry_seconds() == 10.0
+
+
+def test_second_instance_fails_fast(tmp_path, monkeypatch):
+    monkeypatch.delenv("PRELUDE_DISABLE_SINGLE_INSTANCE", raising=False)
+    import multiprocessing, time as _t
+    root = str(tmp_path)
+    si.acquire_single_instance_lock(root, retry_seconds=0.1)
+    # A second acquisition in a CHILD process must fail within ~the window
+    # (same-process re-acquire is a no-op by design, so fork to test).
+    def _child(q):
+        from api import single_instance as si2
+        si2._lock_fh = None
+        t0 = _t.monotonic()
+        try:
+            si2.acquire_single_instance_lock(root, retry_seconds=0.5,
+                                             poll_interval=0.1)
+            q.put(("acquired", _t.monotonic() - t0))
+        except si2.SingleInstanceError:
+            q.put(("failed_fast", _t.monotonic() - t0))
+    ctx = multiprocessing.get_context("fork")
+    q = ctx.Queue()
+    pr = ctx.Process(target=_child, args=(q,))
+    pr.start(); pr.join(10)
+    outcome, elapsed = q.get(timeout=5)
+    si.release_single_instance_lock()
+    assert outcome == "failed_fast"
+    assert elapsed < 5.0

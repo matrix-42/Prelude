@@ -59,7 +59,10 @@ pipeline {
           # Build context is the workspace (no host-specific path). The browser's
           # backend port is the CONTAINER-INTERNAL port (always 8001), not the
           # host-published port — the Next server proxies /api internally (single ingress).
+          # GIT_SHA is baked into the image so /api/diagnostics can answer
+          # "which code is running?" without shell access (DevOps handoff).
           docker build --build-arg NEXT_PUBLIC_BACKEND_PORT=8001 \
+            --build-arg GIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)" \
             -t "${IMAGE}:${IMAGE_TAG}" .
         '''
       }

@@ -28,6 +28,13 @@ from typing import Dict, List, Optional, Any
 logger = logging.getLogger(__name__)
 
 
+# Synthetic modules OWNED BY SUBSYSTEMS, not generated from source. Every
+# scanner that treats modules/* as wiki content must skip these; the serving
+# layer (read_manifest / page endpoints / zips) deliberately does NOT — they
+# ship to skills like any other module. (docs/FAQ_DESIGN.md §3.5, codex O1.)
+RESERVED_SYNTHETIC_MODULES = frozenset({"prelude-faq"})
+
+
 def get_prelude_root() -> str:
     return os.path.expanduser(os.path.join("~", ".prelude"))
 
@@ -730,10 +737,16 @@ def read_manifest(
 
     repo_name = gen.get("init", {}).get("repo", owner)
     generated_at = (gen.get("git") or {}).get("generated_at")
+    # Combined sync signature (FAQ_DESIGN §3.6, codex A9): FAQ-only changes
+    # must move the signature or skills never re-sync FAQ artifacts. Kept
+    # SEPARATE from generated_at, which drives home-card freshness semantics.
+    faq_rev = (gen.get("faq") or {}).get("revision")
+    revision = f"{generated_at or ''}+faq:{faq_rev}" if faq_rev else generated_at
     return {
         "wiki_structure": {"id": repo_name, "title": repo_name, "pages": pages},
         "multi_module": True,
         "generated_at": generated_at,
+        "revision": revision,
     }
 
 
@@ -864,6 +877,8 @@ def read_page_sources(
     modules_dir = os.path.join(storage_dir, "modules")
     if os.path.isdir(modules_dir):
         for mod in sorted(os.listdir(modules_dir)):
+            if mod in RESERVED_SYNTHETIC_MODULES:
+                continue  # FAQ pages are never source-bearing (FAQ_DESIGN §3.5)
             mod_manifest = os.path.join(modules_dir, mod, "manifest.json")
             if not os.path.isfile(mod_manifest):
                 continue
@@ -959,6 +974,20 @@ def read_full_wiki_multi(
             all_pages.append({"id": pid, "title": title, "content": content, "filePaths": [], "importance": "high", "relatedPages": []})
             generated_pages[pid] = {"id": pid, "title": title, "content": content, "filePaths": [], "importance": "high", "relatedPages": []}
             repo_section_pages.append(pid)
+    # FAQ rankings sits ADJACENT, directly below Architecture Overview (user
+    # requirement; codex consult: sibling page, not a one-page section). The
+    # id keeps the module namespace so conflict routing/page lookup still
+    # resolve to modules/prelude-faq/pages/rankings.md.
+    _faq_rankings_md = os.path.join(modules_dir, "prelude-faq", "pages",
+                                    "rankings.md")
+    if os.path.isfile(_faq_rankings_md):
+        pid = "prelude-faq__rankings"
+        content = open(_faq_rankings_md, encoding="utf-8").read()
+        entry = {"id": pid, "title": "FAQ Rankings", "content": content,
+                 "filePaths": [], "importance": "medium", "relatedPages": []}
+        all_pages.append(entry)
+        generated_pages[pid] = entry
+        repo_section_pages.append(pid)
 
     if repo_section_pages:
         sections.append({"id": "__repo__", "title": repo_name, "pages": repo_section_pages})
@@ -970,8 +999,57 @@ def read_full_wiki_multi(
     # fragility fix). A module manifest value still fills in if gen lacks it.
     guidance_used: Optional[str] = gen.get("guidance_used")
     record_modules = {m["name"]: m for m in gen.get("record", {}).get("modules", [])}
+
+    # --- FAQ section (above all module sections; user requirement) ---
+    # Placement/OWNERSHIP: content comes from FAQ_MAINTENANCE artifacts; this
+    # is display only. index.md hidden (like every module); rankings.md lives
+    # under Architecture Overview above. Manifest order = freshness order;
+    # titles = canonical question (manifest) with H1 fallback (codex AMEND).
+    _faq_dir = os.path.join(modules_dir, "prelude-faq")
+    _faq_pages_dir = os.path.join(_faq_dir, "pages")
+    if os.path.isdir(_faq_pages_dir):
+        import json as _json
+        _faq_manifest: Dict[str, Any] = {}
+        _mpath = os.path.join(_faq_dir, "manifest.json")
+        if os.path.isfile(_mpath):
+            try:
+                _faq_manifest = _json.load(open(_mpath, encoding="utf-8"))
+            except Exception:
+                _faq_manifest = {}
+        _ordered = [p for p in (_faq_manifest.get("wiki_structure") or {})
+                    .get("pages", [])
+                    if p.get("id") not in ("index", "rankings")]
+        _on_disk = {f[:-3] for f in os.listdir(_faq_pages_dir)
+                    if f.endswith(".md")} - {"index", "rankings"}
+        # manifest ∩ disk ONLY (codex intent C4): disk leftovers that fell out
+        # of the manifest are not published content and must not render.
+        _order = [p["id"] for p in _ordered if p.get("id") in _on_disk]
+        _titles = {p["id"]: p.get("title") for p in _ordered}
+        faq_section_pages: list[str] = []
+        for _stem in _order:
+            _fp = os.path.join(_faq_pages_dir, f"{_stem}.md")
+            try:
+                _content = open(_fp, encoding="utf-8").read()
+            except OSError:
+                continue
+            _title = _titles.get(_stem) or _extract_h1(_fp) or \
+                _stem.replace("-", " ").title()
+            _pid = f"prelude-faq__{_stem}"
+            _entry = {"id": _pid, "title": _title, "content": _content,
+                      "filePaths": [], "importance": "medium",
+                      "relatedPages": []}
+            all_pages.append(_entry)
+            generated_pages[_pid] = _entry
+            faq_section_pages.append(_pid)
+        if faq_section_pages:
+            sections.append({"id": "prelude-faq", "title": "FAQ",
+                             "pages": faq_section_pages})
+            root_sections.append("prelude-faq")
+
     if os.path.isdir(modules_dir):
         for mod_dir in sorted(os.listdir(modules_dir)):
+            if mod_dir in RESERVED_SYNTHETIC_MODULES:
+                continue  # FAQ rendered above as its own section (+ rankings under the arch overview); generic module loop skips it
             mod_path = os.path.join(modules_dir, mod_dir)
             if not os.path.isdir(mod_path):
                 continue
@@ -1274,20 +1352,53 @@ def list_all_wikis() -> List[Dict[str, Any]]:
         rt, ow, rp, bid, lg = p5
         if "." in lg:  # skip archive/backup dirs
             continue
-        # Recover the human-readable branch from generation.yaml when present.
+        # Recover the human-readable branch AND the subfolder scope from
+        # generation.yaml. subfolder is exposed (generic-skill support) so a
+        # local agent can match its working path to the right scope — it is
+        # otherwise baked opaquely into branch_id and unrecoverable by the
+        # client. Three-valued: '' = confirmed whole-repo (parsed yaml with no
+        # subfolder, or a pre-subfolder manifest-only wiki — whole-repo by
+        # construction); None = metadata UNREADABLE — clients must never
+        # auto-match such an entry (fail-open-as-whole-repo would let a
+        # corrupt scoped wiki shadow the real whole-repo one).
         branch_name: Optional[str] = None
+        subfolder: Optional[str] = ""
         try:
             import yaml as _yaml
             gen_path = os.path.join(full, "generation.yaml")
             if os.path.isfile(gen_path):
                 with open(gen_path, encoding="utf-8") as _f:
-                    gen = _yaml.safe_load(_f) or {}
-                branch_name = (
-                    (gen.get("init") or {}).get("branch")
-                    or (gen.get("git") or {}).get("branch")
-                )
+                    gen = _yaml.safe_load(_f)
+                # Structural validation, not just parseability: a yaml that
+                # parses to the wrong SHAPE (top-level list, init as a list,
+                # subfolder as 0/list/dict) is corrupt metadata and must land
+                # on the None/None path, never fail open as whole-repo.
+                if gen is None:
+                    gen = {}
+                if not isinstance(gen, dict):
+                    raise ValueError("generation.yaml is not a mapping")
+                _init = gen.get("init")
+                if _init is None:
+                    _init = {}
+                if not isinstance(_init, dict):
+                    raise ValueError("init is not a mapping")
+                _git = gen.get("git")
+                if _git is None:
+                    _git = {}
+                if not isinstance(_git, dict):
+                    raise ValueError("git is not a mapping")
+                _b = _init.get("branch") or _git.get("branch")
+                branch_name = _b if isinstance(_b, str) and _b else None
+                _sf = _init.get("subfolder")
+                if _sf in (None, ""):
+                    subfolder = ""
+                elif isinstance(_sf, str):
+                    subfolder = _sf
+                else:
+                    raise ValueError("subfolder is not a string")
         except Exception:
-            pass
+            branch_name = None
+            subfolder = None
         wikis.append({
             "key": entry,
             "repo_type": rt,
@@ -1296,6 +1407,7 @@ def list_all_wikis() -> List[Dict[str, Any]]:
             "language": lg,
             "branch_id": bid,
             "branch": branch_name,
+            "subfolder": subfolder,
             "multi_module": True,
         })
     return wikis
@@ -1343,6 +1455,11 @@ def audit_missing_pages(repo_key: str,
         modules_root = os.path.join(root, "modules")
         if os.path.isdir(modules_root):
             for mod in sorted(os.listdir(modules_root)):
+                if mod in RESERVED_SYNTHETIC_MODULES:
+                    # FAQ pages are short by design and owned by FAQ_MAINTENANCE;
+                    # auditing them here would flag them as stubs and spawn
+                    # generate-wiki backfills (FAQ_DESIGN §3.5 Trap A, codex A7).
+                    continue
                 mdir = os.path.join(modules_root, mod)
                 if os.path.isdir(mdir):
                     manifest_dirs.append((mod, mdir))

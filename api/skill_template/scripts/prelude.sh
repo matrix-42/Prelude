@@ -44,6 +44,15 @@ OUTBOX_DIR="$STATE_DIR/outbox"
 # silently clobbered by the sourced assignment — found in real-env e2e C3).
 _ENV_ANALYTICS_ENABLED="${PRELUDE_ANALYTICS_ENABLED:-}"
 
+# Same clobber problem for the wiki identity: the GENERIC package ships these
+# as EMPTY assignments in config.env, and the agent binds a wiki at runtime by
+# exporting them (SKILL.md Step 0d) — sourcing would silently wipe that
+# binding. Caller env wins over config for the whole identity set.
+_ENV_DEFAULT_KEY="${PRELUDE_DEFAULT_KEY:-}"
+_ENV_REPO="${PRELUDE_REPO:-}"
+_ENV_BRANCH="${PRELUDE_BRANCH:-}"
+_ENV_SUBFOLDER="${PRELUDE_SUBFOLDER:-}"
+
 CONFIG_FILE="$SKILL_DIR/config.env"
 if [ -f "$CONFIG_FILE" ]; then
     # shellcheck disable=SC1090
@@ -51,8 +60,12 @@ if [ -f "$CONFIG_FILE" ]; then
 fi
 
 PRELUDE_SOURCE="${PRELUDE_SOURCE:-http://localhost:8001}"
-PRELUDE_SKILL_VERSION="${PRELUDE_SKILL_VERSION:-2.0.0}"
+PRELUDE_SKILL_VERSION="${PRELUDE_SKILL_VERSION:-2.3.4}"
 PRELUDE_ANALYTICS_ENABLED="${_ENV_ANALYTICS_ENABLED:-${PRELUDE_ANALYTICS_ENABLED:-1}}"
+PRELUDE_DEFAULT_KEY="${_ENV_DEFAULT_KEY:-${PRELUDE_DEFAULT_KEY:-}}"
+PRELUDE_REPO="${_ENV_REPO:-${PRELUDE_REPO:-}}"
+PRELUDE_BRANCH="${_ENV_BRANCH:-${PRELUDE_BRANCH:-}}"
+PRELUDE_SUBFOLDER="${_ENV_SUBFOLDER:-${PRELUDE_SUBFOLDER:-}}"
 PRELUDE_ANALYTICS_CONNECT_TIMEOUT_SECONDS="${PRELUDE_ANALYTICS_CONNECT_TIMEOUT_SECONDS:-1}"
 PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS="${PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS:-2}"
 PRELUDE_SESSION_IDLE_MINUTES="${PRELUDE_SESSION_IDLE_MINUTES:-120}"
@@ -398,8 +411,49 @@ queue_event() {
 # ---------------------------------------------------------------------------
 
 usage() {
-    err "usage: prelude.sh start|sync|use|search|conflict|finish|flush [options]  (see SKILL.md)"
+    err "usage: prelude.sh [--key K | --repo R --branch B [--subfolder S]] start|sync|list|use|search|conflict|finish|flush|clean [options]  (see SKILL.md)"
     exit 2
+}
+
+
+# ---------------------------------------------------------------------------
+# list — print the server's full wiki catalog (generic-skill resolution).
+# Pure mechanics: fetching and printing only. WHICH wiki applies is the
+# AGENT's judgment, made locally per SKILL.md Step 0 (git remote + branch +
+# working-path vs subfolder). Never sends local context to the server.
+# ---------------------------------------------------------------------------
+cmd_list() {
+    if ! have_curl || ! have_python; then
+        err "list: curl/python3 required"
+        exit 1
+    fi
+    local base="${PRELUDE_SOURCE%/}"
+    local out
+    out="$(curl -sf --max-time 15 "$base/api/wiki/lookup/list" 2>/dev/null)" || {
+        err "list: cannot reach $base (offline?)"
+        exit 1
+    }
+    printf '%s' "$out" | python3 -c '
+import json, sys
+wikis = json.load(sys.stdin).get("wikis", [])
+if not wikis:
+    print("NO WIKIS on this server yet — onboard one first.")
+    sys.exit(0)
+print(f"{len(wikis)} wiki(s) on the server:")
+for w in sorted(wikis, key=lambda x: (x.get("repo_type") or "",
+                                      x.get("owner") or "",
+                                      x.get("repo") or "",
+                                      x.get("branch") or "",
+                                      x.get("subfolder") or "")):
+    # subfolder is three-valued: "" = whole repo, "path" = scoped,
+    # null = metadata unreadable (never auto-match) — pass through as-is.
+    print(json.dumps({
+        "repo_type": w.get("repo_type"), "owner": w.get("owner"),
+        "repo": w.get("repo"), "branch": w.get("branch"),
+        "subfolder": w.get("subfolder"),
+        "language": w.get("language"), "key": w.get("key"),
+    }, ensure_ascii=False))
+'
 }
 
 
@@ -411,6 +465,20 @@ usage() {
 normalize_page_id() {
     local pid="$1"
     pid="${pid#pages/}"
+    # Per-key layout: the read path is pages/<wiki-key>/<module>/<page>.md —
+    # strip a leading key segment so the reported id stays <module>__<page>.
+    # Strip ONLY keys this install actually knows (the bound key or a cached
+    # wiki's key) — a module dir could legitimately be key-shaped and its
+    # pages must keep their full id (codex r3 Med-7).
+    case "$pid" in
+        */*)
+            local first="${pid%%/*}"
+            if [ -n "$first" ] && { [ "$first" = "${PRELUDE_DEFAULT_KEY:-}" ] \
+                || { is_wiki_key "$first" && [ -f "$STATE_DIR/sync-$first.json" ]; }; }; then
+                pid="${pid#*/}"
+            fi
+            ;;
+    esac
     pid="${pid%.md}"
     case "$pid" in
         */*) printf '%s__%s' "${pid%%/*}" "${pid#*/}" ;;
@@ -585,9 +653,64 @@ cmd_flush() {
 # chain; a bare `prelude.sh sync` stays silent (and fully functional).
 # ---------------------------------------------------------------------------
 
-LOCAL_PAGES="$SKILL_DIR/pages"
-LOCAL_MANIFEST="$SKILL_DIR/manifest.json"
-SYNC_STATE_FILE="$STATE_DIR/sync.json"
+# Per-key cache layout (skill v2.3): pages/<wiki-key>/ per wiki, so a GENERIC
+# install can hold several wikis at once — switching repos costs nothing after
+# the first sync, and two concurrent sessions bound to different wikis never
+# touch each other's pages. State is keyed the same way (sync-<key>.json).
+# LOCAL_PAGES/SYNC_STATE_FILE stay empty until a key is resolved —
+# set_layout_for_key() derives them; every reader guards on non-empty.
+PAGES_ROOT="$SKILL_DIR/pages"
+BINDINGS_FILE="$STATE_DIR/bindings.json"   # (repo,branch,subfolder) -> key
+LEGACY_SYNC_STATE_FILE="$STATE_DIR/sync.json"   # pre-2.3 single-slot state
+PRELUDE_MAX_CACHED_WIKIS="${PRELUDE_MAX_CACHED_WIKIS:-5}"
+LOCAL_PAGES=""
+LOCAL_MANIFEST=""
+SYNC_STATE_FILE=""
+
+# A wiki key is the 5-part storage id: type__owner__repo__b-<hex>__lang.
+# Used to tell key-shaped cache dirs from anything else (migration + prune
+# must never touch a non-key path).
+is_wiki_key() {
+    # Canonical: type__owner__repo__b-<16 lowercase hex>__lang. The hex check
+    # matters: prune/clean DELETE dirs matching this — never guess loosely.
+    case "$1" in
+        */*) return 1 ;;
+        *__*__*__b-*__*) : ;;
+        *) return 1 ;;
+    esac
+    local hex="${1#*__b-}"
+    hex="${hex%%__*}"
+    [ ${#hex} -eq 16 ] || return 1
+    case "$hex" in
+        *[!0-9a-f]*) return 1 ;;
+    esac
+    return 0
+}
+
+# pages/ as a SYMLINK would let sync/prune/clean write and delete OUTSIDE
+# the skill dir (e.g. a hostile repo shipping `prelude/pages -> ../src`).
+# Refuse to operate through it (codex r3 High-2).
+assert_pages_root_safe() {
+    if [ -L "$PAGES_ROOT" ]; then
+        err "refusing to operate: $PAGES_ROOT is a symlink"
+        return 1
+    fi
+    return 0
+}
+
+set_layout_for_key() {
+    local key="$1"
+    if ! assert_pages_root_safe; then
+        LOCAL_PAGES=""; LOCAL_MANIFEST=""; SYNC_STATE_FILE=""
+        return 1
+    fi
+    LOCAL_PAGES="$PAGES_ROOT/$key"
+    LOCAL_MANIFEST="$LOCAL_PAGES/.manifest.json"
+    SYNC_STATE_FILE="$STATE_DIR/sync-$key.json"
+    # The pull promotes its staging dir via `mv <staging> $LOCAL_PAGES` —
+    # the parent must exist or the promotion fails.
+    mkdir -p "$PAGES_ROOT" 2>/dev/null || true
+}
 
 REPO_BRANCH=""
 if command -v git >/dev/null 2>&1; then
@@ -620,20 +743,37 @@ cleanup_staging() {
 trap cleanup_staging EXIT
 
 have_usable_cache() {
-    [ -f "$LOCAL_PAGES/index.md" ]
+    [ -n "$LOCAL_PAGES" ] && [ -f "$LOCAL_PAGES/index.md" ]
 }
 
 fallback_or_fail() {
     local reason="$1"
     if have_usable_cache; then
-        local stale_hint="(unknown)"
+        # Per-key layout: LOCAL_PAGES is scoped to the bound wiki, so a
+        # foreign wiki's cache is structurally unreachable here. The only
+        # cross-check left is file:// — the same key synced from a different
+        # source path could collide on a stat-based signature.
+        local last_source="" same=1
         if [ -f "$SYNC_STATE_FILE" ]; then
-            stale_hint="$(awk -F'"' '/"last_pulled"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '?')"
+            last_source="$(awk -F'"' '/"source"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
         fi
-        warn "$reason"
-        warn "Using stale local cache from $stale_hint — upstream was unavailable."
-        SYNC_OUTCOME="stale_cache"
-        return 0
+        case "$PRELUDE_SOURCE" in
+            file://*) [ "$last_source" = "$PRELUDE_SOURCE" ] || same=0 ;;
+        esac
+        if [ $same -eq 1 ]; then
+            local stale_hint="(unknown)"
+            if [ -f "$SYNC_STATE_FILE" ]; then
+                stale_hint="$(awk -F'"' '/"last_pulled"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '?')"
+            fi
+            warn "$reason"
+            warn "Using stale local cache from $stale_hint — upstream was unavailable."
+            SYNC_OUTCOME="stale_cache"
+            return 0
+        fi
+        err "$reason"
+        err "Local cache belongs to a different wiki (${last_key:-no key recorded}) — not usable here."
+        SYNC_OUTCOME="failed_no_cache"
+        return 1
     fi
     err "$reason"
     err "No local cache to fall back to — skill will run without pre-generated context."
@@ -641,19 +781,111 @@ fallback_or_fail() {
     return 1
 }
 
+# bindings.json — the identity->key memory that makes OFFLINE rebinding safe:
+# every successful online resolve records (repo, branch, subfolder) -> key;
+# the offline path answers ONLY exact identity hits. Atomic replace so two
+# concurrent sessions can't torn-write it.
+bindings_record() { # $1=repo $2=branch $3=subfolder $4=key
+    ensure_state_dir
+    python3 - "$BINDINGS_FILE" "$1" "$2" "$3" "$4" <<'PY' 2>/dev/null || true
+import json, os, sys
+path, repo, branch, sub, key = sys.argv[1:6]
+k = "\x00".join((repo, branch, sub))
+# Concurrent read-modify-write can drop the OTHER process's record (never a
+# wrong mapping, only a missing one -> re-resolve later); verify-and-retry
+# once repairs the common case without a lock (codex r3 Med-6).
+for _ in range(2):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            d = {}
+    except Exception:
+        d = {}
+    d[k] = key
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=2)
+    os.replace(tmp, path)
+    try:
+        with open(path) as f:
+            if json.load(f).get(k) == key:
+                break
+    except Exception:
+        pass
+PY
+}
+
+bindings_lookup() { # $1=repo $2=branch $3=subfolder -> key on stdout ('' miss)
+    [ -f "$BINDINGS_FILE" ] || return 0
+    python3 - "$BINDINGS_FILE" "$1" "$2" "$3" <<'PY' 2>/dev/null || true
+import json, sys
+path, repo, branch, sub = sys.argv[1:5]
+try:
+    with open(path) as f:
+        d = json.load(f)
+    print(d.get("\x00".join((repo, branch, sub)), ""))
+except Exception:
+    pass
+PY
+}
+
+# Exactly one known wiki on this install -> its key (the unambiguous-
+# single-wiki fallback for bound installs whose PRELUDE_DEFAULT_KEY was
+# deleted). Counts per-key state files AND the legacy single-slot state
+# TOGETHER — two different answers = ambiguous = refuse (codex r3 Med-4).
+single_state_key() {
+    local found="" f base key
+    for f in "$STATE_DIR"/sync-*.json; do
+        [ -f "$f" ] || continue
+        base="${f##*/}"
+        key="${base#sync-}"; key="${key%.json}"
+        is_wiki_key "$key" || continue
+        if [ -n "$found" ] && [ "$found" != "$key" ]; then
+            printf ''; return 0   # >1 distinct -> ambiguous
+        fi
+        found="$key"
+    done
+    if [ -f "$LEGACY_SYNC_STATE_FILE" ]; then
+        key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$LEGACY_SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        if [ -n "$key" ]; then
+            if [ -n "$found" ] && [ "$found" != "$key" ]; then
+                printf ''; return 0
+            fi
+            found="$key"
+        fi
+    fi
+    printf '%s' "$found"
+}
+
 resolve_key() {
+    # RESOLVE_REFUSED=1 marks identity-level refusals (unbound generic
+    # install) — callers must not touch any cache dir on that path.
+    RESOLVE_REFUSED=0
     if [ -n "${PRELUDE_DEFAULT_KEY:-}" ]; then
         DEFAULT_KEY="$PRELUDE_DEFAULT_KEY"
         return 0
     fi
-    local cached_key=""
     if [ -z "${PRELUDE_REPO:-}" ] || [ -z "${PRELUDE_BRANCH:-}" ]; then
-        if [ -f "$SYNC_STATE_FILE" ]; then
-            cached_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        # GENERIC install (config identity entirely empty): any cached key is
+        # whatever wiki a PREVIOUS interaction bound — reusing it for an
+        # unknown target would silently answer from the wrong wiki. Refuse
+        # and demand a Step-0 binding instead (never guess).
+        if [ -z "${PRELUDE_OWNER:-}" ] && [ -z "${PRELUDE_REPO_TYPE:-}" ] \
+            && [ -z "${PRELUDE_LANGUAGE:-}" ]; then
+            err "generic skill: no wiki bound for this call."
+            err "Resolve the target wiki first (SKILL.md Step 0) and export"
+            err "PRELUDE_DEFAULT_KEY (or PRELUDE_REPO + PRELUDE_BRANCH)."
+            RESOLVE_REFUSED=1
+            return 1
         fi
-        if [ -n "$cached_key" ]; then
-            warn "PRELUDE_REPO/PRELUDE_BRANCH not set — using cached key: $cached_key"
-            DEFAULT_KEY="$cached_key"
+        # Bound install stripped of its key: safe only when the install has
+        # exactly ONE cached wiki (legacy single-slot state counts too).
+        local only_key
+        only_key="$(single_state_key)"
+        if [ -n "$only_key" ]; then
+            warn "PRELUDE_REPO/PRELUDE_BRANCH not set — using the install's only cached key: $only_key"
+            DEFAULT_KEY="$only_key"
             return 0
         fi
         err "PRELUDE_DEFAULT_KEY, PRELUDE_REPO, and PRELUDE_BRANCH are all unset."
@@ -676,30 +908,30 @@ resolve_key() {
     resolved="$(curl -sf --max-time 10 $CORR_ARGS "$resolve_url" 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin)['key'])" 2>/dev/null || echo '')"
     if [ -n "$resolved" ]; then
         DEFAULT_KEY="$resolved"
-        if [ -f "$SYNC_STATE_FILE" ]; then
-            python3 -c "
-import json, sys
-with open(sys.argv[1]) as f:
-    d = json.load(f)
-d['default_key'] = sys.argv[2]
-with open(sys.argv[1], 'w') as f:
-    json.dump(d, f, indent=2)
-" "$SYNC_STATE_FILE" "$resolved" 2>/dev/null || true
-        else
-            ensure_state_dir
-            printf '{"default_key":"%s","last_pulled":"never"}\n' "$resolved" > "$SYNC_STATE_FILE"
-        fi
+        bindings_record "$PRELUDE_REPO" "$PRELUDE_BRANCH" "${PRELUDE_SUBFOLDER:-}" "$resolved"
         return 0
     fi
-    if [ -f "$SYNC_STATE_FILE" ]; then
-        cached_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
-    fi
+    # Offline: exact identity hit in bindings.json only — never a foreign key.
+    local cached_key
+    cached_key="$(bindings_lookup "$PRELUDE_REPO" "$PRELUDE_BRANCH" "${PRELUDE_SUBFOLDER:-}")"
     if [ -n "$cached_key" ]; then
-        warn "resolve endpoint unreachable — using cached key: $cached_key"
+        warn "resolve endpoint unreachable — using previously bound key: $cached_key"
         DEFAULT_KEY="$cached_key"
         return 0
     fi
-    err "Could not resolve wiki key: server offline and no cached key."
+    # Legacy allowance: a pre-2.3 bound install (identity from config.env,
+    # not a runtime export) may still carry its key in the old single-slot
+    # state file — its identity never changes, so this cannot cross wikis.
+    if [ -z "${_ENV_REPO:-}${_ENV_BRANCH:-}" ] && [ -f "$LEGACY_SYNC_STATE_FILE" ]; then
+        cached_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$LEGACY_SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        if [ -n "$cached_key" ]; then
+            warn "resolve endpoint unreachable — using cached key (legacy state): $cached_key"
+            DEFAULT_KEY="$cached_key"
+            return 0
+        fi
+    fi
+    err "Could not resolve '$PRELUDE_REPO'@'$PRELUDE_BRANCH': server offline and this"
+    err "identity has never been bound on this install — refusing to guess."
     return 1
 }
 
@@ -720,6 +952,8 @@ write_sync_state() {
     # is read back with `awk -F'"' '/"source_sig"/ {print $4}'` — that parser
     # requires each field on its own line (a squeezed line would make $4 the
     # wrong value), exactly like the original sync.sh format.
+    # Per-key layout: the file is scoped to ONE wiki (sync-<key>.json), and
+    # identity->key memory lives in bindings.json — no bound_* fields here.
     ensure_state_dir
     cat >"$SYNC_STATE_FILE" <<EOF
 {
@@ -730,6 +964,154 @@ $1
   "last_pulled": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 EOF
+}
+
+# ---------------------------------------------------------------------------
+# Per-key housekeeping: legacy migration + LRU prune + clean
+# ---------------------------------------------------------------------------
+
+# Pre-2.3 installs kept ONE wiki flat under pages/ with a single-slot
+# .prelude-state/sync.json. Migrate on first contact: move the flat content
+# into pages/<its key>/ when the legacy state names one (cache stays warm);
+# otherwise just delete it — everything is regenerable by design.
+migrate_legacy_layout() {
+    assert_pages_root_safe || return 0
+    [ -d "$PAGES_ROOT" ] || return 0
+    # Legacy content = anything directly under pages/ that is not a key dir.
+    local has_legacy=0 entry name
+    for entry in "$PAGES_ROOT"/* "$PAGES_ROOT"/.[!.]*; do
+        [ -e "$entry" ] || continue
+        name="${entry##*/}"
+        is_wiki_key "$name" || { has_legacy=1; break; }
+    done
+    [ $has_legacy -eq 1 ] || { rm -f "$LEGACY_SYNC_STATE_FILE" 2>/dev/null || true; return 0; }
+    local legacy_key=""
+    if [ -f "$LEGACY_SYNC_STATE_FILE" ]; then
+        legacy_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$LEGACY_SYNC_STATE_FILE" 2>/dev/null || echo '')"
+    fi
+    # Recover debris of an interrupted migration first — partial copies of a
+    # regenerable cache; deleting is the safe recovery (codex r3 Med-5).
+    local stale
+    for stale in "$PAGES_ROOT"/.migrate.*; do
+        [ -e "$stale" ] || continue
+        case "${stale##*/}" in .migrate.*) rm -rf "$stale" ;; esac
+    done
+    if [ -n "$legacy_key" ] && is_wiki_key "$legacy_key" && [ ! -d "$PAGES_ROOT/$legacy_key" ]; then
+        log "migrating pre-2.3 flat cache into pages/$legacy_key/"
+        local dest="$PAGES_ROOT/.migrate.$$"
+        mkdir -p "$dest"
+        for entry in "$PAGES_ROOT"/* "$PAGES_ROOT"/.[!.]*; do
+            [ -e "$entry" ] || continue
+            name="${entry##*/}"
+            is_wiki_key "$name" && continue
+            [ "$name" = ".migrate.$$" ] && continue
+            mv "$entry" "$dest/" 2>/dev/null || true
+        done
+        # A concurrent first sync may have promoted/migrated already — losing
+        # this race only costs the warm cache (re-downloaded), never pages.
+        mv "$dest" "$PAGES_ROOT/$legacy_key" 2>/dev/null || rm -rf "$dest"
+        mv "$LEGACY_SYNC_STATE_FILE" "$STATE_DIR/sync-$legacy_key.json" 2>/dev/null || \
+            rm -f "$LEGACY_SYNC_STATE_FILE" 2>/dev/null || true
+    else
+        warn "removing unrecognized pre-2.3 cache content under pages/ (regenerable)"
+        for entry in "$PAGES_ROOT"/* "$PAGES_ROOT"/.[!.]*; do
+            [ -e "$entry" ] || continue
+            name="${entry##*/}"
+            is_wiki_key "$name" && continue
+            rm -rf "$entry"
+        done
+        rm -f "$LEGACY_SYNC_STATE_FILE" 2>/dev/null || true
+    fi
+    # Legacy skill-root manifest copy (pre-2.3 pull_file_source artifact).
+    rm -f "$SKILL_DIR/manifest.json" 2>/dev/null || true
+}
+
+# Keep the PRELUDE_MAX_CACHED_WIKIS most-recently-synced wikis; delete the
+# rest (cache only — regenerable). Recency = last_pulled in the key's own
+# state file (missing state sorts oldest). The wiki just synced is always
+# kept. Deletes ONLY key-shaped dirs directly under pages/.
+prune_cached_wikis() {
+    local keep_key="$1"
+    assert_pages_root_safe || return 0
+    [ -d "$PAGES_ROOT" ] || return 0
+    local victims
+    victims="$(python3 - "$PAGES_ROOT" "$STATE_DIR" "$PRELUDE_MAX_CACHED_WIKIS" "$keep_key" <<'PY' 2>/dev/null || true
+import os, re, sys
+pages_root, state_dir, cap, keep = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+key_re = re.compile(r"^[^/]+__[^/]+__[^/]+__b-[0-9a-f]{16}__[^/]+$")
+entries = []
+for name in os.listdir(pages_root):
+    if not key_re.match(name) or not os.path.isdir(os.path.join(pages_root, name)):
+        continue
+    sf = os.path.join(state_dir, "sync-%s.json" % name)
+    try:
+        mt = os.path.getmtime(sf)   # touched on every sync incl. no_change
+    except OSError:
+        # No state (yet): fall back to the DIR mtime — a freshly promoted
+        # cache is recent by construction and must not be the LRU victim.
+        try:
+            mt = os.path.getmtime(os.path.join(pages_root, name))
+        except OSError:
+            mt = 0.0
+    entries.append((name == keep, mt, name))
+entries.sort(reverse=True)  # kept key first, then newest last_pulled
+for _, _, name in entries[max(cap, 1):]:
+    print(name)
+PY
+)"
+    local victim
+    for victim in $victims; do
+        is_wiki_key "$victim" || continue
+        [ "$victim" = "$keep_key" ] && continue
+        log "cache cap ($PRELUDE_MAX_CACHED_WIKIS): evicting least-recently-synced wiki $victim"
+        rm -rf "$PAGES_ROOT/${victim:?}"
+        rm -f "$STATE_DIR/sync-$victim.json" 2>/dev/null || true
+    done
+    # Sweep promotion/staging debris a killed process may have orphaned
+    # (its EXIT trap never ran). Age-guarded (>60 min): a CONCURRENT sync's
+    # live staging or .old dir must never be swept mid-flight. Staging lives
+    # at the SKILL ROOT; .old.<pid> dirs live under pages/.
+    find "$SKILL_DIR" -maxdepth 1 -name ".sync-staging.*" -mmin +60 \
+        -exec rm -rf {} + 2>/dev/null || true
+    find "$PAGES_ROOT" -maxdepth 1 \( -name ".sync-staging.*" -o -name "*.old.*" \) \
+        -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+}
+
+cmd_clean() {
+    assert_pages_root_safe || exit 1
+    local key="" all=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --key) key="${2:-}"; shift 2 || usage ;;
+            --all) all=1; shift ;;
+            *) usage ;;
+        esac
+    done
+    if [ $all -eq 1 ]; then
+        local entry name n=0
+        for entry in "$PAGES_ROOT"/* "$PAGES_ROOT"/.[!.]*; do
+            [ -e "$entry" ] || continue
+            name="${entry##*/}"
+            if is_wiki_key "$name"; then
+                n=$((n + 1)); log "removed cached wiki $name"
+            fi
+            rm -rf "$entry"; rm -f "$STATE_DIR/sync-$name.json" 2>/dev/null || true
+        done
+        rm -f "$BINDINGS_FILE" "$LEGACY_SYNC_STATE_FILE" 2>/dev/null || true
+        rm -f "$STATE_DIR"/sync-*.json 2>/dev/null || true
+        find "$SKILL_DIR" -maxdepth 1 -name ".sync-staging.*" -exec rm -rf {} + 2>/dev/null || true
+        log "clean: removed $n cached wiki(s) (bindings reset)"
+        return 0
+    fi
+    if [ -n "$key" ]; then
+        is_wiki_key "$key" || { err "clean: '$key' is not a wiki key"; exit 2; }
+        rm -rf "$PAGES_ROOT/${key:?}"
+        rm -f "$STATE_DIR/sync-$key.json" 2>/dev/null || true
+        log "removed cached wiki $key"
+        return 0
+    fi
+    err "usage: prelude.sh clean --all | --key <wiki-key>"
+    exit 2
 }
 
 pull_file_source() {
@@ -748,13 +1130,20 @@ pull_file_source() {
     fi
     local src_sig
     src_sig="$(stat -f '%m:%z' "$sig_file" 2>/dev/null || stat -c '%Y:%s' "$sig_file")"
-    local last_sig=""
+    local last_sig="" last_source=""
     if [ -f "$SYNC_STATE_FILE" ]; then
         last_sig="$(awk -F'"' '/"source_sig"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        last_source="$(awk -F'"' '/"source"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
     fi
-    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && have_usable_cache; then
+    SYNC_SIG="$src_sig"   # visible to telemetry even on the no-change path
+    # Same-wiki guard: for file:// the identity IS the source path — a mtime:size
+    # signature can collide across two different wikis.
+    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && [ "$last_source" = "$PRELUDE_SOURCE" ] && have_usable_cache; then
         log "up to date (source unchanged: $src_sig)"
         SYNC_OUTCOME="no_change"
+        # Recency touch: LRU eviction keys on state-file mtime, and a
+        # no_change sync still means this wiki is actively in use.
+        touch "$SYNC_STATE_FILE" 2>/dev/null || true
         return 0
     fi
     staging="$(mktemp -d "${SKILL_DIR}/.sync-staging.XXXXXX")"
@@ -804,12 +1193,20 @@ pull_file_source() {
                 return $?
             }
         fi
-        cp "$src_root/manifest.json" "$LOCAL_MANIFEST" 2>/dev/null || true
+        cp "$src_root/manifest.json" "$staging/.manifest.json" 2>/dev/null || true
     fi
     if [ -d "$LOCAL_PAGES" ]; then
         mv "$LOCAL_PAGES" "$LOCAL_PAGES.old.$$" 2>/dev/null || rm -rf "$LOCAL_PAGES"
     fi
-    mv "$staging" "$LOCAL_PAGES"
+    mv "$staging" "$LOCAL_PAGES" || {
+        fallback_or_fail "failed to promote synced pages into $LOCAL_PAGES"
+        return $?
+    }
+    # Same-key race self-heal: if a concurrent sync promoted first, our mv
+    # landed the staging dir INSIDE the winner's pages (mv-into-existing-dir
+    # semantics). Both racers synced the same wiki, so the winner's content
+    # is complete — just drop any nested staging leftovers.
+    rm -rf "$LOCAL_PAGES"/.sync-staging.* 2>/dev/null || true
     rm -rf "$LOCAL_PAGES.old.$$" 2>/dev/null || true
     staging=""
     SYNC_PAGES="$(find "$LOCAL_PAGES" -name '*.md' | wc -l | tr -d ' ')"
@@ -837,11 +1234,14 @@ pull_api_source() {
         return $?
     }
     local src_sig
+    # Sync signature: prefer the combined `revision` (generated_at +
+    # faq.revision — FAQ-only publications must move the signature or FAQ
+    # pages would never re-sync); fall back to generated_at for old servers.
     src_sig="$(python3 -c "
 import json, sys
 with open(sys.argv[1]) as f:
     m = json.load(f)
-print(m.get('generated_at') or '')
+print(m.get('revision') or m.get('generated_at') or '')
 " "$staging/manifest.json" 2>/dev/null || echo '')"
     if [ -z "$src_sig" ]; then
         if command -v shasum >/dev/null 2>&1; then
@@ -853,13 +1253,21 @@ print(m.get('generated_at') or '')
                        || stat -c '%Y:%s' "$staging/manifest.json")"
         fi
     fi
-    local last_sig=""
+    local last_sig="" last_key=""
     if [ -f "$SYNC_STATE_FILE" ]; then
         last_sig="$(awk -F'"' '/"source_sig"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        last_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
     fi
-    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && have_usable_cache; then
-        log "up to date (generated_at unchanged: $src_sig)"
+    SYNC_SIG="$src_sig"   # visible to telemetry even on the no-change path
+    # no_change requires the SAME WIKI, not just the same signature: a generic
+    # install rebinding to another wiki must refresh even when both wikis
+    # happen to share a signature (codex generic-skill review, finding 2).
+    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && [ "$last_key" = "$key" ] && have_usable_cache; then
+        log "up to date (sync signature (revision) unchanged: $src_sig)"
         SYNC_OUTCOME="no_change"
+        # Recency touch: LRU eviction keys on state-file mtime, and a
+        # no_change sync still means this wiki is actively in use.
+        touch "$SYNC_STATE_FILE" 2>/dev/null || true
         return 0
     fi
     local page_ids is_multi
@@ -907,7 +1315,15 @@ print(1 if m.get("multi_module") else 0)
     if [ -d "$LOCAL_PAGES" ]; then
         mv "$LOCAL_PAGES" "$LOCAL_PAGES.old.$$" 2>/dev/null || rm -rf "$LOCAL_PAGES"
     fi
-    mv "$staging" "$LOCAL_PAGES"
+    mv "$staging" "$LOCAL_PAGES" || {
+        fallback_or_fail "failed to promote synced pages into $LOCAL_PAGES"
+        return $?
+    }
+    # Same-key race self-heal: if a concurrent sync promoted first, our mv
+    # landed the staging dir INSIDE the winner's pages (mv-into-existing-dir
+    # semantics). Both racers synced the same wiki, so the winner's content
+    # is complete — just drop any nested staging leftovers.
+    rm -rf "$LOCAL_PAGES"/.sync-staging.* 2>/dev/null || true
     rm -rf "$LOCAL_PAGES.old.$$" 2>/dev/null || true
     staging=""
     SYNC_PAGES=$fetched
@@ -946,13 +1362,20 @@ pull_http_source() {
     local src_sig
     src_sig="$(printf '%s' "$head" | awk 'BEGIN{IGNORECASE=1} /^(Last-Modified|ETag):/ {gsub(/\r/,""); print; exit}')"
     src_sig="${src_sig:-no-signature}"
-    local last_sig=""
+    local last_sig="" last_key=""
     if [ -f "$SYNC_STATE_FILE" ]; then
         last_sig="$(awk -F'"' '/"source_sig"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        last_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
     fi
-    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && have_usable_cache; then
+    SYNC_SIG="$src_sig"   # visible to telemetry even on the no-change path
+    # Same-wiki guard as pull_api_source: rebinding to another wiki must
+    # refresh even on a signature collision (e.g. both "no-signature").
+    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && [ "$last_key" = "$DEFAULT_KEY" ] && have_usable_cache; then
         log "up to date (server signature unchanged: $src_sig)"
         SYNC_OUTCOME="no_change"
+        # Recency touch: LRU eviction keys on state-file mtime, and a
+        # no_change sync still means this wiki is actively in use.
+        touch "$SYNC_STATE_FILE" 2>/dev/null || true
         return 0
     fi
     staging="$(mktemp -d "${SKILL_DIR}/.sync-staging.XXXXXX")"
@@ -994,7 +1417,15 @@ print("index")
     if [ -d "$LOCAL_PAGES" ]; then
         mv "$LOCAL_PAGES" "$LOCAL_PAGES.old.$$" 2>/dev/null || rm -rf "$LOCAL_PAGES"
     fi
-    mv "$staging" "$LOCAL_PAGES"
+    mv "$staging" "$LOCAL_PAGES" || {
+        fallback_or_fail "failed to promote synced pages into $LOCAL_PAGES"
+        return $?
+    }
+    # Same-key race self-heal: if a concurrent sync promoted first, our mv
+    # landed the staging dir INSIDE the winner's pages (mv-into-existing-dir
+    # semantics). Both racers synced the same wiki, so the winner's content
+    # is complete — just drop any nested staging leftovers.
+    rm -rf "$LOCAL_PAGES"/.sync-staging.* 2>/dev/null || true
     rm -rf "$LOCAL_PAGES.old.$$" 2>/dev/null || true
     staging=""
     SYNC_PAGES=$fetched
@@ -1044,11 +1475,22 @@ cmd_sync() {
     DEFAULT_KEY=""
     local rc=0
     if ! resolve_key; then
+        # No key resolved -> no cache dir is addressable (LOCAL_PAGES stays
+        # empty), so a wrong-wiki lifeline is structurally impossible.
         SYNC_OUTCOME="failed_no_cache"
-        have_usable_cache && SYNC_OUTCOME="stale_cache"
         rc=1
-        [ "$SYNC_OUTCOME" = "stale_cache" ] && rc=0
+    elif ! set_layout_for_key "$DEFAULT_KEY"; then
+        # Layout refused (symlinked pages root) — nothing may be read or
+        # written through it.
+        SYNC_OUTCOME="failed_no_cache"
+        rc=1
     else
+        # Recency touch BEFORE the pull: marks this key in-use so a prune
+        # from a CONCURRENT sync of another key can never pick the freshly
+        # promoted (state-not-yet-written) dir as the LRU victim (codex r3).
+        ensure_state_dir
+        touch "$SYNC_STATE_FILE" 2>/dev/null || true
+        migrate_legacy_layout
         case "$PRELUDE_SOURCE" in
             file://*)           pull_file_source;   rc=$? ;;
             http://*|https://*) dispatch_http;      rc=$? ;;
@@ -1058,7 +1500,18 @@ cmd_sync() {
                 rc=1
                 ;;
         esac
+        # Cache cap AFTER a successful pull (never mid-failure: an offline
+        # session must not evict wikis it may still need).
+        if [ $rc -eq 0 ] && [ "$SYNC_OUTCOME" != "stale_cache" ]; then
+            prune_cached_wikis "$DEFAULT_KEY"
+        fi
     fi
+    # FAQ-first banner (LIFE P3 finding: agents that skip SKILL.md step 3a
+    # still read the atlas — put the redirect on their unavoidable path).
+    # Injected idempotently into the LOCAL copy only; server files stay pure.
+    # Skipped on an identity refusal: pages/ belongs to a different wiki and
+    # must not be touched (or legitimized) by this invocation.
+    [ "${RESOLVE_REFUSED:-0}" != "1" ] && inject_faq_banner
     if [ -n "$iid" ] && telemetry_enabled; then
         local dur=$(( ($(date +%s) - t0) * 1000 ))
         local detail="{\"sync_outcome\": $(json_str "${SYNC_OUTCOME:-failed_no_cache}"), \"pages_downloaded\": $SYNC_PAGES, \"pages_failed\": $SYNC_PAGES_FAILED, \"pages_available\": $SYNC_PAGES_AVAILABLE, \"source_signature\": $(json_str "$SYNC_SIG")}"
@@ -1067,6 +1520,30 @@ cmd_sync() {
             "$(build_envelope sync.finished "$iid" "$detail" "$extra")"
     fi
     return $rc
+}
+
+inject_faq_banner() {
+    [ -n "$LOCAL_PAGES" ] || return 0   # no wiki bound this call
+    local idx="$LOCAL_PAGES/index.md"
+    local faq_idx="$LOCAL_PAGES/prelude-faq/index.md"
+    [ -f "$idx" ] || return 0
+    # Always drop a previously injected banner first (idempotent re-sync).
+    if grep -q '<!-- prelude-faq-first -->' "$idx" 2>/dev/null; then
+        awk '/<!-- prelude-faq-first -->/{skip=1; next}
+             /<!-- \/prelude-faq-first -->/{skip=0; next}
+             !skip' "$idx" > "$idx.tmp" && mv "$idx.tmp" "$idx"
+    fi
+    [ -f "$faq_idx" ] || return 0
+    { printf '%s\n' \
+        '<!-- prelude-faq-first -->' \
+        '> **STOP — FAQ first.** Before using this atlas, read' \
+        '> [`prelude-faq/index.md`](./prelude-faq/index.md): previously' \
+        '> asked questions with source-verified answers. Only walk the' \
+        '> atlas below when no FAQ entry matches the question.' \
+        '<!-- /prelude-faq-first -->' \
+        ''
+      cat "$idx"; } > "$idx.tmp" && mv "$idx.tmp" "$idx"
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1099,12 +1576,21 @@ cmd_conflict() {
         warn "conflict: curl/python3 unavailable; skipping"
         return 0
     fi
-    # Identity: configured key → cached key from sync state → repo+branch
-    # (+subfolder — ALWAYS sent in fallback mode so a whole-repo and a
-    # subfolder wiki of the same repo+branch never both match).
+    # Identity: configured/bound key → repo+branch (+subfolder — ALWAYS sent
+    # in that mode so a whole-repo and a subfolder wiki of the same
+    # repo+branch never both match) → cached key from sync state. The cached
+    # key comes LAST and never for an unbound generic install: it may belong
+    # to the previously bound wiki (codex generic-skill review round 2).
     local key="${PRELUDE_DEFAULT_KEY:-}"
-    if [ -z "$key" ] && [ -f "$SYNC_STATE_FILE" ]; then
-        key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+    if [ -z "$key" ] && [ -z "${PRELUDE_REPO:-}${PRELUDE_BRANCH:-}" ]; then
+        if [ -z "${PRELUDE_OWNER:-}" ] && [ -z "${PRELUDE_REPO_TYPE:-}" ] \
+            && [ -z "${PRELUDE_LANGUAGE:-}" ]; then
+            warn "conflict: generic skill with no wiki bound (SKILL.md Step 0); skipping"
+            return 0
+        fi
+        # Bound install without a key: safe only for the install's single
+        # cached wiki (per-key + legacy states counted together).
+        key="$(single_state_key)"
     fi
     if [ -z "$key" ] && { [ -z "${PRELUDE_REPO:-}" ] || [ -z "${PRELUDE_BRANCH:-}" ]; }; then
         warn "conflict: no wiki key and no PRELUDE_REPO/PRELUDE_BRANCH; skipping"
@@ -1180,10 +1666,31 @@ PYD
 # ---------------------------------------------------------------------------
 
 [ $# -ge 1 ] || usage
+# Global binding flags BEFORE the subcommand — the flag form keeps every
+# invocation starting with `bash .../prelude.sh`, so ONE narrow permission
+# rule (and the SKILL.md allowed-tools pre-approval) covers all calls.
+# Env-var-prefix invocation still works, but permission patterns match on
+# the command's first word, so flags are the taught form.
+while [ $# -gt 1 ]; do
+    case "$1" in
+        --key)       PRELUDE_DEFAULT_KEY="${2:?}"; shift 2 ;;
+        --repo)      PRELUDE_REPO="${2:?}"; shift 2 ;;
+        --branch)    PRELUDE_BRANCH="${2:?}"; shift 2 ;;
+        --subfolder) PRELUDE_SUBFOLDER="${2:-}"; shift 2 ;;
+        --owner)     PRELUDE_OWNER="${2:?}"; shift 2 ;;
+        --repo-type) PRELUDE_REPO_TYPE="${2:?}"; shift 2 ;;
+        --language)  PRELUDE_LANGUAGE="${2:?}"; shift 2 ;;
+        *) break ;;
+    esac
+done
+export PRELUDE_DEFAULT_KEY PRELUDE_REPO PRELUDE_BRANCH PRELUDE_SUBFOLDER \
+    PRELUDE_OWNER PRELUDE_REPO_TYPE PRELUDE_LANGUAGE 2>/dev/null || true
 subcmd="$1"; shift
 case "$subcmd" in
     start)   cmd_start "$@" ;;
     sync)    cmd_sync "$@" ;;
+    list)    cmd_list "$@" ;;
+    clean)   cmd_clean "$@" ;;
     use)     cmd_use "$@" ;;
     conflict) cmd_conflict "$@" ;;
     search) cmd_search "$@" ;;

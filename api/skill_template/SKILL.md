@@ -1,12 +1,19 @@
 ---
 name: prelude
 description: Look up pre-generated architectural context about this codebase. Invoke this skill whenever the user (1) pastes a diff or asks you to review code, (2) asks what a change could break or which modules a change affects, (3) asks how a module/service/entity works or relates to others, (4) asks about business flows, revisions, installs, or cross-module interactions, (5) asks a question containing specific class/service/entity names from this repo, or (6) is about to write code that modifies an existing module. The skill provides cross-module dependencies, reverse references, and business flows that are not obvious from grepping source.
+allowed-tools: Bash(bash *skills/prelude/scripts/prelude.sh*) Bash(git remote get-url *) Bash(git rev-parse *) Bash(git merge-base *) Bash(git -C * remote get-url *) Bash(git -C * rev-parse *) Bash(git -C * merge-base *)
 ---
 
 # Prelude context skill
 
-Pre-generated architectural context lives alongside this skill at `pages/`. It
-is produced by the Prelude generator and synced into this skill directory on
+Pre-generated architectural context lives alongside this skill under
+`pages/<wiki-key>/` — one subdirectory per synced wiki, so several wikis can
+be cached at once (a generic install serves multiple repositories; the cap
+is `PRELUDE_MAX_CACHED_WIKIS`, least-recently-synced evicted automatically;
+`scripts/prelude.sh clean --all` wipes the cache). The `<wiki-key>` is the
+key you bound in step 0 (or `PRELUDE_DEFAULT_KEY` from `config.env` for a
+pre-bound install) — every `pages/...` path below lives under that
+directory. Content is produced by the Prelude generator and synced on
 demand. Use it as the fast first-pass answer source, then verify details in
 live source code.
 
@@ -17,6 +24,20 @@ lives in, which you already resolved when loading this file). Do not use
 directory can sit inside a sub-checkout whose outer git root is a different
 directory.
 
+**Invocation shape (required for permission pre-approval to work):** ALL
+commands this skill needs — prelude.sh AND the step-0 git identity
+commands — must each be their OWN Bash command, ONE command per call:
+`bash /abs/path/.../scripts/prelude.sh [global flags] <subcommand> ...`,
+`git remote get-url origin`, `git rev-parse --abbrev-ref HEAD`, ...
+NEVER prefix with `cd ... &&`, NEVER chain with `&&`/`;`, NEVER wrap in
+`x="$(...)"` command substitution, NEVER prepend environment variables.
+Chained/composite commands defeat the pre-approval matching and prompt the
+user even though each piece alone is pre-approved. For the git commands,
+prefer the PLAIN form run from the repo directory (the Bash tool's working
+directory) over `git -C <path>` — the plain form always matches the
+pre-approval pattern. (`start` prints the interaction id — read it from
+the command output and paste it into later commands as plain text.)
+
 Telemetry note: the script reports anonymous-ish usage telemetry (question,
 pages used, git identity) to the Prelude server so maintainers can see demand
 and coverage gaps. It is FAIL-OPEN — reporting can never block, delay, or fail
@@ -25,6 +46,80 @@ answer.**
 
 ## Procedure (follow this for EVERY relevant user message)
 
+### 0. Resolve WHICH wiki (only when this skill is not pre-bound)
+
+Check `config.env`: if `PRELUDE_DEFAULT_KEY` (or `PRELUDE_REPO` +
+`PRELUDE_BRANCH`) is filled in, this skill is PRE-BOUND to one wiki — skip
+this step entirely and go to step 1.
+
+If those are EMPTY, this is the GENERIC skill and you must resolve the
+target wiki yourself, locally, before anything else. The rule is: **be dumb
+but never wrong** — when anything is ambiguous, STOP and ask the user;
+never guess, never silently fall back.
+
+a. Get the catalog:
+   `bash /abs/path/to/prelude/scripts/prelude.sh list`
+   Each line is one wiki: repo_type/owner/repo/branch/subfolder/language.
+
+b. Determine the user's repository: prefer what the user explicitly said;
+   otherwise inspect the directory the user is working in (or asked about):
+   `git remote get-url origin` → derive owner/repo (strip `.git`, handle
+   ssh and https forms); `git rev-parse --abbrev-ref HEAD` → branch.
+   If the path is not a git repo and the user named none — ask.
+
+c. Match against the catalog, coarse to fine — only as fine as needed:
+   - Filter to entries whose owner/repo match the remote (case-insensitive).
+     ZERO entries → tell the user this repository has no wiki on Prelude
+     yet (suggest onboarding) — this is DIFFERENT from ambiguity; stop.
+   - Set aside entries with a `null` branch or subfolder FIRST: null means
+     the server could not read that wiki's metadata — such an entry is
+     NEVER auto-picked (null is not "" and matches nothing). If, after the
+     rules below, the auto-pick would rest on ignoring a set-aside entry
+     that plausibly matches, ask instead — mention it.
+   - If exactly ONE entry remains → use it. Done — no further checks.
+     If its branch differs from the user's current branch (or its scope
+     from the working path), still use it — one wiki for the repo is an
+     unambiguous pick — but SAY the difference in the one-line statement
+     of 0d (e.g. "using the main wiki; you are on feature-x").
+   - Multiple entries: filter by branch, EXACT match first. No entry for
+     the current branch → look for a TRUE ANCESTOR among the catalog
+     branches before asking blindly. For each candidate branch B (ref
+     `origin/B`, falling back to local `B`): B qualifies ONLY if
+     `git merge-base --is-ancestor <B-ref> HEAD` succeeds — B's tip is
+     literally in your history. (Comparing merge-bases alone is NOT
+     enough: it can crown a sibling feature branch or a branch that is
+     ahead of you — never auto-pick on merge-base ranking.) Among
+     qualifying ancestors, the nearest is the one whose tip descends
+     from every other qualifier's tip. A UNIQUE nearest true ancestor →
+     use its wiki and SAY the basis in 0d ("you are on feature-x, forked
+     from dev — using dev's wiki"). NO qualifier (typical when the base
+     branch has advanced since you forked), a tie, unrelated histories,
+     or unresolvable refs (shallow / single-branch clones) → ask, listing
+     the candidates ranked by merge-base recency where computable (that
+     ranking is good EVIDENCE for the user, just not proof). NEVER pick
+     without an exact match or a unique true ancestor.
+   - Still multiple (same branch, different `subfolder` scopes): compare
+     the user's working path (relative to the repo root) against each
+     entry's `subfolder` using longest boundary-prefix match — path
+     `src/api/x` matches scope `src/api` but NOT `src/api2`; the
+     whole-repo entry (`subfolder` empty) matches everything at lowest
+     priority. Unique winner → use it. Tie or nothing beyond whole-repo
+     while the user is clearly asking about a scoped area → ask.
+
+d. Bind by the chosen entry's exact `key` — pass it to every subsequent
+   prelude.sh command in this interaction via the GLOBAL FLAGS (they go
+   BEFORE the subcommand; the identity flags enrich telemetry):
+   `bash .../prelude.sh --key <key> --repo <repo> --branch <branch> \
+    --subfolder <sub> --owner <owner> --repo-type <type> \
+    --language <lang> sync --interaction-id <the-id-from-start>`
+   Always use this flag form (never an environment-variable prefix like
+   `PRELUDE_DEFAULT_KEY=... bash ...` — commands must START with
+   `bash .../prelude.sh` for the platform's permission rule to match).
+   The key is exact — two owners can have same-named repos, so never bind
+   by repo/branch alone when you already hold the key. State the chosen
+   wiki in one line to the user before answering, so a wrong pick is
+   immediately visible.
+
 ### 1. Start an interaction (every question, including follow-ups)
 
 **Every relevant user message starts a NEW interaction** — even a follow-up
@@ -32,18 +127,21 @@ in this same conversation, even if the wiki is already synced, even if you'll
 reuse the same pages. Never reuse a previous interaction id.
 
 ```bash
-iid="$(bash /abs/path/to/.claude/skills/prelude/scripts/prelude.sh start \
-  --question "<the user's question, verbatim or lightly summarized>")"
+bash /abs/path/to/.claude/skills/prelude/scripts/prelude.sh start \
+  --question "<the user's question, verbatim or lightly summarized>"
 ```
 
-`start` prints ONLY the interaction id on stdout. Keep `$iid` and pass it to
-every subsequent command in this interaction. For a follow-up question add
-`--question-kind follow_up`.
+`start` prints ONLY the interaction id on stdout — READ it from the command
+output and pass that literal id (written out, e.g.
+`--interaction-id 869f037f-...`) to every subsequent command in this
+interaction. Do NOT capture it with `iid="$(...)"` — command substitution
+triggers a permission prompt (see the invocation-shape rule above). For a
+follow-up question add `--question-kind follow_up`.
 
 ### 2. Sync (always, per interaction)
 
 ```bash
-bash /abs/path/to/.claude/skills/prelude/scripts/prelude.sh sync --interaction-id "$iid"
+bash /abs/path/to/.claude/skills/prelude/scripts/prelude.sh sync --interaction-id <the-id-from-start>
 ```
 
 The sync is pull-only and idempotent — it compares the local manifest to the
@@ -56,16 +154,33 @@ skipped. Semantics:
   exists under `pages/`. It may be stale, but it is still the best
   pre-generated answer source — **use it**. Note the staleness in your answer
   if the user asks about very recent changes.
-- **Exit 1** — no usable cache at all. Skip to step 5 (pure source-code
-  analysis) and mention the Prelude context isn't available.
+- **Exit 1** — no usable cache FOR THIS WIKI. Do NOT read `pages/` even if
+  it exists — on a generic install it may hold a previously bound wiki's
+  pages (the error output says so when that is the case). Skip to step 5
+  (pure source-code analysis) and mention the Prelude context isn't
+  available.
 
-Always proceed to step 3 as long as `pages/index.md` exists.
+On exit 0, proceed to step 3 (`pages/<wiki-key>/index.md` will exist —
+remember: all `pages/...` paths below are relative to that key directory).
 
-### 3. Read the index, then the matched pages in full
+### 3. FAQ index FIRST, then the atlas
 
-`pages/index.md` is the cross-module atlas — scan it first to identify the
-relevant module(s). `pages/architecture-overview.md` gives the how-things-
-relate story and a Mermaid module-dependency diagram. Each module has its own
+**3a — MANDATORY FIRST READ.** Your FIRST Read of any wiki page MUST be
+`pages/prelude-faq/index.md` (when it exists — if absent, go to 3b). It
+lists real questions previously asked about this repo with source-verified
+answers; answering from a matching FAQ page is dramatically cheaper than an
+atlas walk, so this check is never optional. Match the user's question
+against BOTH the Question column and the Also-asked column (alternate
+phrasings of the same question). On a match, open that FAQ page
+(`pages/prelude-faq/<slug>.md`), then VERIFY its `file:line` citations
+directly against the source before answering — FAQ answers cite source
+files only, never wiki pages. Report the page as `prelude-faq__<slug>` in
+step 4 like any other page. Only when nothing matches, continue to 3b.
+
+**3b — atlas walk (only after 3a missed or is absent).** `pages/index.md`
+is the cross-module atlas — scan it to identify the relevant module(s).
+`pages/architecture-overview.md` gives the how-things-relate story and a
+Mermaid module-dependency diagram. Each module has its own
 `pages/<module>/index.md` with a page list and file-tree.
 
 Open each matched page with the Read tool
@@ -81,13 +196,13 @@ file). A page id is `<module>__<page>` (double underscore) — e.g. the file
 accepts the path form and normalizes it):
 
 ```bash
-bash /abs/path/prelude.sh use --interaction-id "$iid" \
+bash /abs/path/prelude.sh use --interaction-id <the-id-from-start> \
   --page "<page-id>" --page "<page-id-2>"
 ```
 
 If you searched the server-side index
 (`/api/wiki/lookup/search`), report it with
-`prelude.sh search --interaction-id "$iid" --query "..." --result-count N`.
+`prelude.sh search --interaction-id <the-id-from-start> --query "..." --result-count N`.
 
 ### 4. Verify in live source — do this before answering
 
@@ -96,8 +211,10 @@ reading wiki pages, open the actual source files for every concrete claim.
 This is mandatory, not optional.
 
 Turn every `Sources: [File.java:55-64]()` citation into a source read:
-find the file (`find $CLAUDE_PROJECT_DIR -name "File.java" | head -1`), then
-Read the cited range.
+locate the file with your platform's file-search tool (Glob pattern
+`**/File.java`) and Read the cited range. Prefer your platform's native
+Glob/Grep/Read tools over raw `find`/`grep` shell commands throughout this
+step — they need no shell permission and won't prompt the user.
 
 **Mandatory source check for these claim types:**
 
@@ -113,7 +230,7 @@ Read the cited range.
 **Report what you verified** (same batched `use` call or a second one):
 
 ```bash
-bash /abs/path/prelude.sh use --interaction-id "$iid" \
+bash /abs/path/prelude.sh use --interaction-id <the-id-from-start> \
   --source "path/File.java" --source "path/Other.java" --agreement agreed
 ```
 
@@ -130,7 +247,7 @@ misdescribes the source it documents** (not a gap, not a newer-than-the-wiki
 change), report it so Prelude can self-heal the page on its next nightly pass:
 
 ```bash
-bash /abs/path/prelude.sh conflict --interaction-id "$iid" \
+bash /abs/path/prelude.sh conflict --interaction-id <the-id-from-start> \
   --page "<page-id>" \
   --claim "<the wrong statement the wiki makes>" \
   --source-truth "<what the source actually shows>" \
@@ -152,7 +269,7 @@ Then close the interaction (**once per user message**; if you cannot run
 tools after answering, run finish immediately BEFORE returning the answer):
 
 ```bash
-bash /abs/path/prelude.sh finish --interaction-id "$iid" \
+bash /abs/path/prelude.sh finish --interaction-id <the-id-from-start> \
   --outcome completed --context-assisted yes
 ```
 
@@ -170,5 +287,5 @@ do not paste the full response).
 - **Do NOT** paste large chunks of context content verbatim.
 - **Do NOT** reuse an interaction id across user messages; reuse the session,
   never the interaction.
-- If `pages/index.md` is missing after step 2, tell the user the Prelude
+- If `pages/<wiki-key>/index.md` is missing after step 2, tell the user the Prelude
   context isn't available and proceed with source-only analysis.

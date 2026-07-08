@@ -1,6 +1,7 @@
 import io
 import os
 import logging
+import re
 import zipfile
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -46,6 +47,7 @@ async def lifespan(_app: "FastAPI"):
     import api.jobs.generate_wiki  # noqa: F401  side-effect: register handler
     import api.jobs.stale_update    # noqa: F401  side-effect: register handler
     import api.jobs.conflict_reconcile  # noqa: F401  side-effect: register handler
+    import api.jobs.faq_maintenance  # noqa: F401  side-effect: register handler
 
     # Test-only stub override. Loaded ONLY when PRELUDE_TEST_HANDLER is
     # non-empty. Replaces the GENERATE_WIKI handler with a canned stub
@@ -128,6 +130,21 @@ async def lifespan(_app: "FastAPI"):
         )
     except Exception as e:
         logger.error(f"conflict schedule seed failed: {e}", exc_info=True)
+
+    # Seed the global FAQ maintenance schedule (same sentinel pattern; default
+    # ON; INSERT OR IGNORE so an operator's toggle survives restarts).
+    try:
+        from api.job_model import JobType as _JT2
+        from api.job_store import (
+            SENTINEL_CONFLICT_REPO_KEY as _FAQ_KEY,
+            DEFAULT_FAQ_CRON as _FAQ_CRON_SEED,
+        )
+        await store.ensure_schedule_exists(
+            job_type=_JT2.FAQ_MAINTENANCE, repo_key=_FAQ_KEY,
+            cron=_FAQ_CRON_SEED, enabled=True,
+        )
+    except Exception as e:
+        logger.error(f"faq schedule seed failed: {e}", exc_info=True)
 
     executor = JobExecutor(store)
     scheduler = JobScheduler(store)
@@ -737,7 +754,10 @@ async def wiki_generate(request: WikiGenerateRequest, http_request: Request):
         from api.jobs.generate_wiki import _purge_repo_artifacts_by_key
         # Purge the dir resolved straight from repo_key (already folds in branch
         # + subfolder) — scoped wikis purge their own dir, never a sibling's.
-        _purge_repo_artifacts_by_key(repo_key)
+        # OFF the event loop (S5R #2): the purge takes the per-wiki flock,
+        # which an in-flight FAQ publication may hold across awaits — blocking
+        # here would deadlock the loop that must run to release it.
+        await asyncio.to_thread(_purge_repo_artifacts_by_key, repo_key)
 
     # T1: never persist the raw token in jobs.db params. If a token was
     # supplied, encrypt it via the secret store and save under repo_key;
@@ -1210,6 +1230,7 @@ async def trigger_job(job_type: str, body: _TriggerBody, http_request: Request =
     # Side-effect-import any handler the trigger may dispatch + the registry.
     import api.jobs.generate_wiki  # noqa: F401
     import api.jobs.stale_update   # noqa: F401
+    import api.jobs.faq_maintenance  # noqa: F401
     from api.jobs import JOB_HANDLERS
 
     try:
@@ -1437,7 +1458,8 @@ async def trigger_job(job_type: str, body: _TriggerBody, http_request: Request =
             # Purge the dir resolved straight from the effective 5-part key, so
             # a scoped wiki purges its OWN dir and can never mis-scope (the
             # subfolder is hashed into the key — no re-derivation needed).
-            _purge_repo_artifacts_by_key(effective_repo_key)
+            await asyncio.to_thread(_purge_repo_artifacts_by_key,
+                                     effective_repo_key)
         except Exception:
             pass  # malformed repo_key — let the handler surface the error
 
@@ -1516,10 +1538,11 @@ async def list_schedules():
             "last_fired": s.last_fired,
         }
         for s in rows
-        # The global Auto Correction schedule is a repo-less system schedule
-        # (sentinel key) surfaced via /api/settings/auto-correction, not here —
-        # excluded so the UI's per-repo schedule list stays wiki-shaped.
-        if s.job_type.value != "CONFLICT_RECONCILE"
+        # Repo-less system schedules (sentinel key) are surfaced via their
+        # dedicated settings endpoints (/api/settings/auto-correction,
+        # /api/settings/faq), not here — excluded so the UI's per-repo
+        # schedule list stays wiki-shaped.
+        if s.job_type.value not in ("CONFLICT_RECONCILE", "FAQ_MAINTENANCE")
     ]
 
 
@@ -2307,6 +2330,32 @@ async def report_wiki_conflict(body: _ConflictReport, request: Request):
                      conflict_id=conflict.id,
                      detail={"was_new": bool(was_new)})
 
+    # Six-point P2 (codex verdict A>B>C): FAQ-targeted conflicts mark their
+    # cluster AT REPORT TIME — the nightly 02:20 FAQ run then fixes them
+    # within ~24h instead of waiting for the 03:30 reconcile handoff first
+    # (worst case was ~46h). Best-effort + idempotent; runs for DUPLICATE
+    # reports too so a prior FAQ-side failure gets retried (codex). The
+    # reconcile job keeps the same handoff as repair/backfill and owns all
+    # terminal resolutions.
+    if body.page_id.startswith("prelude-faq__"):
+        try:
+            from api.faq_store import FAQStore as _FS
+            from api.faq_store import faq_db_exists as _fde
+            if _fde():
+                _slug = body.page_id[len("prelude-faq__"):]
+                _fs = await asyncio.to_thread(_FS)
+                if _slug in ("index", "rankings"):
+                    await _fs.set_rerender_needed(resolved_key, True)
+                else:
+                    _cl = await _fs.get_cluster_by_slug(resolved_key, _slug)
+                    if _cl is not None and conflict.id not in json.loads(
+                            _cl["pending_conflict_ids"] or "[]"):
+                        await _fs.add_regen_reason(_cl["id"], "conflict",
+                                                   conflict_id=conflict.id)
+        except Exception as _faq_e:  # noqa: BLE001 — reconcile backfills
+            logger.warning(f"report-time FAQ conflict handoff failed "
+                           f"(#{conflict.id}, reconcile will backfill): {_faq_e}")
+
     # Audit only NEW conflicts — duplicate reports are deduped/capped at intake
     # and would otherwise dominate the ledger (external skill clients).
     if was_new:
@@ -2829,6 +2878,173 @@ async def set_auto_correction(body: _AutoCorrectionBody, request: Request = None
     return {"enabled": body.enabled, "schedule_id": s.id}
 
 
+# ---------------------------------------------------------------------------
+# FAQ (docs/FAQ_DESIGN.md §10): settings toggle (= sentinel schedule.enabled,
+# the auto-correction pattern), a sentinel-compatible run-now (the generic
+# trigger endpoint requires a 5-part key — codex A2), and the read/pin surface
+# for the UI. Artifact serving needs nothing here: FAQ pages ride the normal
+# lookup/zip/skill paths.
+# ---------------------------------------------------------------------------
+
+async def _find_faq_schedule(store):
+    from api.job_model import JobType as _JT
+    for sch in await store.list_schedules():
+        if sch.job_type == _JT.FAQ_MAINTENANCE and sch.repo_key == _AC_SENTINEL:
+            return sch
+    return None
+
+
+@app.get("/api/settings/faq")
+async def get_faq_settings():
+    from api.job_store import DEFAULT_FAQ_CRON
+    store = _get_store()
+    s2 = await _find_faq_schedule(store)
+    return {
+        "enabled": bool(s2.enabled) if s2 else False,
+        "schedule_id": s2.id if s2 else None,
+        "cron": s2.cron if s2 else DEFAULT_FAQ_CRON,
+        "description": ("Nightly FAQ maintenance: cluster asked questions, "
+                        "publish source-verified FAQ pages, refresh rankings."),
+    }
+
+
+class _FaqToggleBody(BaseModel):
+    enabled: bool
+
+
+@app.put("/api/settings/faq")
+async def set_faq_settings(body: _FaqToggleBody, request: Request = None):
+    from api.job_model import JobType as _JT
+    from api.job_store import DEFAULT_FAQ_CRON
+    store = _get_store()
+    s2 = await _find_faq_schedule(store)
+    if s2 is None:
+        s2 = await store.ensure_schedule_exists(
+            job_type=_JT.FAQ_MAINTENANCE, repo_key=_AC_SENTINEL,
+            cron=DEFAULT_FAQ_CRON, enabled=body.enabled)
+    await store.update_schedule(s2.id, enabled=body.enabled)
+    await audit.record(store, action=audit.A.FAQ_TOGGLE, request=request,
+                       target=str(s2.id), detail={"enabled": body.enabled})
+    return {"enabled": body.enabled, "schedule_id": s2.id}
+
+
+@app.post("/api/settings/faq/run-now")
+async def faq_run_now(request: Request = None):
+    """Sentinel-compatible manual trigger (codex A2: the generic
+    /api/jobs/trigger endpoint rejects the repo-less sentinel key)."""
+    import api.jobs.faq_maintenance  # noqa: F401  register handler
+    from api.job_model import (IdempotencyConflict, JobType as _JT,
+                               Priority as _Prio, TriggerType as _Trig)
+    store = _get_store()
+    provider = os.environ.get("PRELUDE_DEFAULT_PROVIDER",
+                              "claude-code-subscription")
+    try:
+        job = await store.create_job(
+            job_type=_JT.FAQ_MAINTENANCE, repo_key=_AC_SENTINEL,
+            trigger=_Trig.MANUAL, priority=_Prio.HIGH, provider=provider,
+            params={})
+    except IdempotencyConflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    attached = bool(getattr(job, "attached_existing", False))
+    await audit.record(store, action=audit.A.FAQ_RUN_NOW, request=request,
+                       target=job.job_id, detail={"attached": attached})
+    return {"job_id": job.job_id, "status": job.status,
+            "attached_existing": attached}
+
+
+def _cluster_public(row) -> dict:
+    import json as _j
+    return {
+        "cluster_id": row["id"], "slug": row["slug"],
+        "canonical": row["canonical"], "status": row["status"],
+        "pinned": bool(row["pinned"]),
+        "freshness": round(row["freshness"], 2),
+        "uniq_sessions_100d": row["uniq_sessions_100d"],
+        "rank_7d": row["rank_7d"], "rank_30d": row["rank_30d"],
+        "rank_100d": row["rank_100d"],
+        "score_7d": row["score_7d"], "score_30d": row["score_30d"],
+        "score_100d": row["score_100d"],
+        "answer_source": row["answer_source"],
+        "cited_files": _j.loads(row["cited_files"] or "[]"),
+        "regen_reasons": _j.loads(row["regen_reasons"] or "[]"),
+        "page_written_at": row["page_written_at"],
+        "last_seen": row["last_seen"],
+        "page_id": f"prelude-faq__{row['slug']}"
+                   if row["status"] == "served" else None,
+    }
+
+
+@app.get("/api/faq/{key}/rankings")
+async def faq_rankings(key: str):
+    from api.faq_store import FAQStore, FaqConfig, faq_db_exists
+    if not faq_db_exists():
+        return {"windows": {}, "repo_key": key}
+    fstore = FAQStore()
+    rows = await fstore.list_clusters(key)
+    # Per-repo policy applies to the LIVE API exactly as to rendered artifacts
+    # (HR #6: include_latent opt-out + ignored_patterns are privacy controls).
+    from api.faq_config import load_faq_config
+    from api.faq_intake import _matches_ignored
+    from api.job_model import parse_repo_key as _prk2
+    try:
+        _rt, _ow, _rp, _lg = _prk2(key)
+        cfg = load_faq_config(_rt, _ow, _rp)
+    except Exception:  # noqa: BLE001 — unparseable key → defaults
+        cfg = FaqConfig()
+    visible = [r for r in rows
+               if not _matches_ignored(r["canonical"], cfg.ignored_patterns)]
+    served = [r for r in visible if r["status"] == "served"]
+    latent = [r for r in visible if r["status"] == "latent"] \
+        if cfg.ranking_include_latent else []
+    windows = {}
+    for wk, col in (("7d", "score_7d"), ("30d", "score_30d"),
+                    ("100d", "score_100d")):
+        limit = cfg.ranking_windows[wk]["limit"]
+        # Boards rank PUBLISHED answers only (user amendment: unclickable
+        # rows are useless to readers); latent demand goes to `unanswered`.
+        ranked = sorted((r for r in served if (r[col] or 0) > 0),
+                        key=lambda r: (-(r[col] or 0), r["id"]))[:limit]
+        windows[wk] = [_cluster_public(r) for r in ranked]
+    unanswered = sorted((r for r in latent if (r["score_7d"] or 0) > 0
+                         or (r["score_30d"] or 0) > 0),
+                        key=lambda r: (-(r["score_30d"] or 0), r["id"]))[:10]
+    return {"repo_key": key, "windows": windows,
+            "unanswered": [_cluster_public(r) for r in unanswered]}
+
+
+class _FaqPinBody(BaseModel):
+    cluster_id: str
+    pinned: bool
+
+
+@app.post("/api/faq/{key}/pin")
+async def faq_pin(key: str, body: _FaqPinBody, request: Request = None):
+    from api.faq_store import FAQStore, faq_db_exists
+    if not faq_db_exists():
+        raise HTTPException(status_code=404, detail="FAQ store absent")
+    fstore = FAQStore()
+    row = await fstore.get_cluster(body.cluster_id)
+    if row is None or row["repo_key"] != key:
+        raise HTTPException(status_code=404, detail="unknown cluster for key")
+    await fstore.set_pinned(body.cluster_id, body.pinned)
+    await audit.record(_get_store(), action=audit.A.FAQ_PIN, request=request,
+                       target=body.cluster_id,
+                       detail={"pinned": body.pinned, "repo_key": key})
+    return {"cluster_id": body.cluster_id, "pinned": body.pinned}
+
+
+@app.get("/api/faq/{key}")
+async def faq_clusters(key: str):
+    from api.faq_store import FAQStore, faq_db_exists
+    if not faq_db_exists():
+        return {"repo_key": key, "clusters": []}
+    fstore = FAQStore()
+    rows = await fstore.list_clusters(key)
+    return {"repo_key": key,
+            "clusters": [_cluster_public(r) for r in rows
+                         if r["status"] != "archived"]}
+
+
 _SKILL_TEMPLATE_DIR = os.path.join(os.path.dirname(__file__), "skill_template")
 
 
@@ -2883,6 +3099,42 @@ async def wiki_pages_zip(key: str):
     )
 
 
+# config.env is SOURCED by bash on the agent's machine — a server_url like
+# `http://h; rm -rf ~` would execute on every skill command. Whitelist, don't
+# escape: plain http(s), host/port/path characters only, no shell metachars,
+# no whitespace, no query/fragment (codex generic-skill review, finding 3).
+_SKILL_SERVER_URL_RE = re.compile(r"^https?://[A-Za-z0-9._~%\-:/\[\]]+$")
+
+
+def _validate_skill_server_url(server_url: str) -> str:
+    server_url = server_url.strip().rstrip("/")
+    if len(server_url) > 500 or not _SKILL_SERVER_URL_RE.match(server_url):
+        raise HTTPException(
+            status_code=400,
+            detail="server_url must be a plain http(s) base URL "
+                   "(no spaces, quotes, or shell metacharacters)",
+        )
+    return server_url
+
+
+def _skill_config_fill(value: str) -> str:
+    """Escape a value for the single-quoted assignments in config.env.
+
+    config.env is SOURCED by bash on the agent's machine; branch/subfolder
+    names are user-controlled at onboarding and may contain shell
+    metacharacters. Single-quoting in the template plus this escape keeps
+    them pure data; control characters are refused outright (they could
+    break the line-oriented format or smuggle new lines past the quoting).
+    """
+    value = value or ""
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in value):
+        raise HTTPException(
+            status_code=400,
+            detail="control characters are not allowed in skill package fields",
+        )
+    return value.replace("'", "'\\''")
+
+
 @app.get("/api/wiki/skill-package/{key}")
 async def wiki_skill_package(
     key: str,
@@ -2906,7 +3158,7 @@ async def wiki_skill_package(
     rt, ow, rp, _bid, lg = p5
 
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    server_url = server_url.rstrip("/")
+    server_url = _validate_skill_server_url(server_url)
 
     # Render config.env from template
     config_template_path = os.path.join(_SKILL_TEMPLATE_DIR, "config.env")
@@ -2922,14 +3174,14 @@ async def wiki_skill_package(
     subfolder = _ws.subfolder_for_key(key)
     config_rendered = (
         config_content
-        .replace("{{SERVER_URL}}", server_url)
-        .replace("{{KEY}}", key)
-        .replace("{{REPO}}", rp)
-        .replace("{{BRANCH}}", branch or "")
-        .replace("{{SUBFOLDER}}", subfolder)
-        .replace("{{OWNER}}", ow)
-        .replace("{{REPO_TYPE}}", rt)
-        .replace("{{LANGUAGE}}", lg)
+        .replace("{{SERVER_URL}}", _skill_config_fill(server_url))
+        .replace("{{KEY}}", _skill_config_fill(key))
+        .replace("{{REPO}}", _skill_config_fill(rp))
+        .replace("{{BRANCH}}", _skill_config_fill(branch or ""))
+        .replace("{{SUBFOLDER}}", _skill_config_fill(subfolder))
+        .replace("{{OWNER}}", _skill_config_fill(ow))
+        .replace("{{REPO_TYPE}}", _skill_config_fill(rt))
+        .replace("{{LANGUAGE}}", _skill_config_fill(lg))
         .replace("{{TIMESTAMP}}", timestamp)
     )
 
@@ -2939,11 +3191,14 @@ async def wiki_skill_package(
     # grant on the agent platform. No legacy compat (locked decision).
     skill_md_path = os.path.join(_SKILL_TEMPLATE_DIR, "SKILL.md")
     prelude_sh_path = os.path.join(_SKILL_TEMPLATE_DIR, "scripts", "prelude.sh")
+    gitignore_path = os.path.join(_SKILL_TEMPLATE_DIR, ".gitignore")
     try:
         with open(skill_md_path, encoding="utf-8") as f:
             skill_md_content = f.read()
         with open(prelude_sh_path, encoding="utf-8") as f:
             prelude_sh_content = f.read()
+        with open(gitignore_path, encoding="utf-8") as f:
+            gitignore_content = f.read()
     except OSError as e:
         raise HTTPException(status_code=500, detail=f"skill template missing: {e}")
 
@@ -2952,6 +3207,9 @@ async def wiki_skill_package(
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("prelude/SKILL.md", skill_md_content)
         zf.writestr("prelude/config.env", config_rendered)
+        # Runtime artifacts (.prelude-state/, pages/) must never leak into
+        # the HOST repo's git history when the skill dir is committed.
+        zf.writestr("prelude/.gitignore", gitignore_content)
         info = zipfile.ZipInfo("prelude/scripts/prelude.sh")
         info.external_attr = 0o755 << 16  # executable bit
         zf.writestr(info, prelude_sh_content)
@@ -2963,6 +3221,77 @@ async def wiki_skill_package(
     from api import analytics as _an
     await _an.record(event_type=_an.E.PACKAGE_DOWNLOADED, request=request,
                      repo_key=key, outcome="ok",
+                     bytes_value=buf.getbuffer().nbytes)
+
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": "attachment; filename=prelude-skill-bound.zip"},
+    )
+
+
+@app.get("/api/wiki/skill-package-generic")
+async def wiki_skill_package_generic(
+    request: Request,
+    server_url: str = Query(..., description="Base URL agents will use to reach this server"),
+):
+    """Repo-UNBOUND skill ZIP (generic skill).
+
+    Same SKILL.md + prelude.sh as the repo-level package (single shared
+    template — user DRY decision); config.env carries ONLY the server URL.
+    All repo-identity fields stay empty, which SKILL.md Step 0 detects and
+    resolves at runtime: the agent pulls the catalog (`prelude.sh list`)
+    and matches git remote + branch + working-path LOCALLY (never sends
+    local context to the server), asking the user on any ambiguity.
+    """
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    server_url = _validate_skill_server_url(server_url)
+
+    config_template_path = os.path.join(_SKILL_TEMPLATE_DIR, "config.env")
+    skill_md_path = os.path.join(_SKILL_TEMPLATE_DIR, "SKILL.md")
+    prelude_sh_path = os.path.join(_SKILL_TEMPLATE_DIR, "scripts", "prelude.sh")
+    gitignore_path = os.path.join(_SKILL_TEMPLATE_DIR, ".gitignore")
+    try:
+        with open(config_template_path, encoding="utf-8") as f:
+            config_content = f.read()
+        with open(skill_md_path, encoding="utf-8") as f:
+            skill_md_content = f.read()
+        with open(prelude_sh_path, encoding="utf-8") as f:
+            prelude_sh_content = f.read()
+        with open(gitignore_path, encoding="utf-8") as f:
+            gitignore_content = f.read()
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"skill template missing: {e}")
+
+    config_rendered = (
+        config_content
+        .replace("{{SERVER_URL}}", _skill_config_fill(server_url))
+        .replace("{{KEY}}", "")
+        .replace("{{REPO}}", "")
+        .replace("{{BRANCH}}", "")
+        .replace("{{SUBFOLDER}}", "")
+        .replace("{{OWNER}}", "")
+        .replace("{{REPO_TYPE}}", "")
+        .replace("{{LANGUAGE}}", "")
+        .replace("{{TIMESTAMP}}", timestamp)
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("prelude/SKILL.md", skill_md_content)
+        zf.writestr("prelude/config.env", config_rendered)
+        # Runtime artifacts (.prelude-state/, pages/) must never leak into
+        # the HOST repo's git history when the skill dir is committed.
+        zf.writestr("prelude/.gitignore", gitignore_content)
+        info = zipfile.ZipInfo("prelude/scripts/prelude.sh")
+        info.external_attr = 0o755 << 16
+        zf.writestr(info, prelude_sh_content)
+    buf.seek(0)
+
+    from api import analytics as _an
+    await _an.record(event_type=_an.E.PACKAGE_DOWNLOADED, request=request,
+                     repo_key=None, outcome="ok",
+                     detail={"flavor": "generic"},
                      bytes_value=buf.getbuffer().nbytes)
 
     return StreamingResponse(
@@ -3037,8 +3366,15 @@ async def save_wiki_cache(data: WikiCacheRequest) -> bool:
             updates={"init": init_block},
         )
 
-        # Use repo name as the module name (single synthetic-root convention)
-        mod_dir = os.path.join(storage_dir, "modules", repo)
+        # Use repo name as the module name (single synthetic-root convention).
+        # A repo named like a reserved synthetic module (e.g. "prelude-faq")
+        # must not collide with that subsystem's directory (FAQ_DESIGN §3.5).
+        _mod_name = repo
+        if _mod_name.lower() in wiki_storage.RESERVED_SYNTHETIC_MODULES:
+            _mod_name = f"{repo}-src"
+            logger.warning(f"legacy save: repo name {repo!r} is reserved — "
+                           f"writing module dir {_mod_name!r} instead")
+        mod_dir = os.path.join(storage_dir, "modules", _mod_name)
         os.makedirs(os.path.join(mod_dir, "pages"), exist_ok=True)
 
         struct = data.wiki_structure.model_dump()
@@ -3292,6 +3628,22 @@ async def delete_wiki_cache(
 
     # Delete file-based storage (branch+scope-aware). Migration-only project:
     # the legacy single-JSON cache fallback was stripped in Phase 4.
+    # Capture this wiki's clone_root BEFORE the dir (and its
+    # generation.yaml) is removed — the cascade's refcounted clone delete
+    # needs it (P1 delete-cascade v2).
+    _clone_root = None
+    try:
+        import yaml as _yaml
+        _gen_p = os.path.join(
+            wiki_storage.get_storage_dir(owner, repo, repo_type, language,
+                                         branch_norm, _sub),
+            "generation.yaml")
+        if os.path.isfile(_gen_p):
+            with open(_gen_p, encoding="utf-8") as _f:
+                _init = (_yaml.safe_load(_f) or {}).get("init", {}) or {}
+            _clone_root = _init.get("clone_root") or _init.get("repo_path")
+    except Exception as _e:
+        logger.warning(f"cascade: could not read clone_root pre-delete: {_e}")
     deleted = wiki_storage.delete_wiki(owner, repo, repo_type, language, branch_norm, _sub)
 
     # Delete any associated STALE_UPDATE schedule so the auto-update
@@ -3301,21 +3653,137 @@ async def delete_wiki_cache(
     from api.job_model import make_repo_key, JobType
     repo_key = make_repo_key(repo_type, owner, repo, language, branch_norm, _sub)
     store = _get_store()
+    # ---- Delete cascade v2 (P1): everything this identity owns. Every
+    # step is best-effort AND individually reported — a partial failure
+    # must be visible in the response, never a silent success (codex,
+    # incl. the schedule step: previously log-only).
+    cascade: dict[str, str] = {}
     try:
         schedules = await store.list_schedules()
+        _n_sched = 0
         for sched in schedules:
             if sched.repo_key == repo_key and sched.job_type == JobType.STALE_UPDATE:
                 await store.delete_schedule(sched.id)
+                _n_sched += 1
                 logger.info(f"Deleted STALE_UPDATE schedule {sched.id} for {repo_key}")
+        cascade["schedule"] = f"ok {_n_sched}"
     except Exception as e:
+        cascade["schedule"] = f"error: {e}"
         logger.warning(f"Failed to clean up schedule for {repo_key}: {e}")
-
     if deleted:
+        # FAQ state (clusters cascade variants+signals; ledger; tombstones).
+        try:
+            from api.faq_store import FAQStore, faq_db_exists
+            if faq_db_exists():
+                _fs = await asyncio.to_thread(FAQStore)
+                _n = await _fs.purge_repo(repo_key)
+                cascade["faq"] = f"ok {_n}"
+            else:
+                cascade["faq"] = "ok (no faq.db)"
+        except Exception as e:
+            cascade["faq"] = f"error: {e}"
+        # Analytics telemetry for this identity.
+        try:
+            _n = await _get_analytics_store().purge_repo(repo_key)
+            cascade["analytics"] = f"ok {_n}"
+        except Exception as e:
+            cascade["analytics"] = f"error: {e}"
+        # Stored git token.
+        try:
+            removed = await store.delete_secret(repo_key, "token")
+            cascade["token"] = "ok removed" if removed else "ok (none stored)"
+        except Exception as e:
+            cascade["token"] = f"error: {e}"
+        # Conflicts (open AND terminal — their pages no longer exist).
+        try:
+            _n = await store.delete_conflicts_for_repo(repo_key)
+            cascade["conflicts"] = f"ok {_n}"
+        except Exception as e:
+            cascade["conflicts"] = f"error: {e}"
+        # Survivor set drives the two refcounted deletions below.
+        try:
+            survivors = await asyncio.to_thread(wiki_storage.list_all_wikis)
+        except Exception as e:
+            survivors = None
+            cascade["survivor_scan"] = f"error: {e}"
+        # faq_config yaml is keyed (type, owner, repo) — shared across
+        # branches/scopes; delete only with the LAST wiki of the repo.
+        try:
+            if survivors is not None:
+                same_repo = [w for w in survivors
+                             if (w.get("repo_type"), w.get("owner"),
+                                 w.get("repo")) == (repo_type, owner, repo)]
+                if not same_repo:
+                    from api.faq_config import faq_config_path
+                    _p = faq_config_path(repo_type, owner, repo)
+                    if os.path.isfile(_p):
+                        os.remove(_p)
+                        cascade["faq_config"] = "ok removed"
+                    else:
+                        cascade["faq_config"] = "ok (none)"
+                else:
+                    cascade["faq_config"] = f"kept ({len(same_repo)} sibling wikis)"
+        except Exception as e:
+            cascade["faq_config"] = f"error: {e}"
+        # Clone: reference-counted via surviving generation.yaml files
+        # (data-driven — conventions for clone dirs varied over time).
+        try:
+            if _clone_root and os.path.isdir(_clone_root) and survivors is not None:
+                import yaml as _yaml
+                still_referenced = False
+                for w in survivors:
+                    try:
+                        # w["key"] is the exact 5-part cache dir name — no
+                        # identity re-derivation needed (subfolder is baked
+                        # into the branch-id hash). Root via wiki_storage,
+                        # NOT the import-time WIKI_CACHE_DIR (which pins the
+                        # default root and diverges under test isolation).
+                        _gp = os.path.join(wiki_storage.get_prelude_root(),
+                                           "wikicache", w["key"],
+                                           "generation.yaml")
+                        if not os.path.isfile(_gp):
+                            continue
+                        with open(_gp, encoding="utf-8") as _f:
+                            _ini = (_yaml.safe_load(_f) or {}).get("init", {}) or {}
+                        _cr = _ini.get("clone_root") or _ini.get("repo_path")
+                        if _cr and os.path.realpath(_cr) == os.path.realpath(_clone_root):
+                            still_referenced = True
+                            break
+                    except Exception:
+                        continue
+                # Safety: only ever delete inside <prelude root>/clones — a
+                # local_path onboard points at USER SOURCE, never touch it.
+                # Root via wiki_storage so test isolation (patched root)
+                # and prod resolve identically.
+                clones_root = os.path.realpath(
+                    os.path.join(wiki_storage.get_prelude_root(), "clones"))
+                inside = os.path.realpath(_clone_root).startswith(
+                    clones_root + os.sep)
+                if still_referenced:
+                    cascade["clone"] = "kept (referenced by sibling wiki)"
+                elif not inside:
+                    cascade["clone"] = "kept (outside clones/ — user path)"
+                else:
+                    import shutil as _sh
+                    await asyncio.to_thread(_sh.rmtree, _clone_root,
+                                            ignore_errors=False)
+                    cascade["clone"] = "ok removed"
+            elif _clone_root:
+                cascade["clone"] = "ok (already absent)" \
+                    if not os.path.isdir(_clone_root) else "kept (scan failed)"
+        except Exception as e:
+            cascade["clone"] = f"error: {e}"
+        _errors = {k: v for k, v in cascade.items() if v.startswith("error")}
+        if _errors:
+            logger.warning(f"wiki delete cascade PARTIAL for {repo_key}: {_errors}")
         await audit.record(store, action=audit.A.WIKI_CACHE_DELETE, request=request,
                            repo_key=repo_key,
                            detail={"branch": branch_norm,
-                                   **({"subfolder": _sub} if _sub else {})})
-        return {"message": f"Wiki cache for {owner}/{repo} ({language}) deleted successfully"}
+                                   **({"subfolder": _sub} if _sub else {}),
+                                   "cascade": cascade})
+        return {"message": f"Wiki cache for {owner}/{repo} ({language}) deleted successfully",
+                "cascade": cascade,
+                "cascade_partial_failure": bool(_errors)}
     else:
         raise HTTPException(status_code=404, detail="Wiki cache not found")
 
@@ -3472,17 +3940,43 @@ async def diagnostics(request: Request):
             except Exception:
                 return None
 
+        def _mb(p):
+            return (round(os.path.getsize(p) / 2**20, 2)
+                    if p and os.path.isfile(p) else None)
+
         out["storage"] = {
             "prelude_root": root,
             "disk_total_gb": round(du.total / 2**30, 2) if du else None,
             "disk_free_gb": round(du.free / 2**30, 2) if du else None,
-            "jobs_db_mb": (round(os.path.getsize(db_path) / 2**20, 2)
-                           if os.path.isfile(db_path) else None),
+            "jobs_db_mb": _mb(db_path),
+            # Six-point P6 (shell-less DevOps deploy): ALL databases, so a
+            # growth anomaly is visible remotely.
+            "faq_db_mb": _mb(os.path.join(root, "faq.db")),
+            "analytics_db_mb": _mb(os.environ.get(
+                "PRELUDE_ANALYTICS_DB_PATH",
+                os.path.join(root, "analytics.db"))),
             "wiki_count": _count(os.path.join(root, "wikicache")),
             "clone_count": _count(os.path.join(root, "clones")),
         }
     except Exception as e:
         out["storage"] = {"error": str(e)}
+
+    # Build identity (P6): DevOps must be able to answer "which code is
+    # running?" without shell access. Baked at image build (PRELUDE_GIT_SHA)
+    # or read from a dev checkout's .git.
+    try:
+        sha = os.environ.get("PRELUDE_GIT_SHA")
+        if not sha:
+            import subprocess as _sp
+            _repo_dir = os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__)))
+            if os.path.isdir(os.path.join(_repo_dir, ".git")):
+                sha = _sp.run(["git", "-C", _repo_dir, "rev-parse", "HEAD"],
+                              capture_output=True, text=True,
+                              timeout=5).stdout.strip() or None
+        out["build"] = {"git_sha": sha}
+    except Exception as e:
+        out["build"] = {"error": str(e)}
 
     return out
 

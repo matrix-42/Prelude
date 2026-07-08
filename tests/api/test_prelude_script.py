@@ -96,7 +96,7 @@ def stub_server(monkeypatch):
     srv.shutdown()
 
 
-KEY = "github__o__r__b-deadbeef__en"
+KEY = "github__o__r__b-deadbeefdeadbeef__en"
 
 
 def _arm_wiki(srv, generated_at="2026-07-01T00:00:00Z"):
@@ -132,7 +132,7 @@ def skill(tmp_path):
 def _config(skill, port):
     (skill["dir"] / "config.env").write_text(
         f"PRELUDE_SOURCE=http://127.0.0.1:{port}\n"
-        "PRELUDE_DEFAULT_KEY=github__o__r__b-deadbeef__en\n"
+        "PRELUDE_DEFAULT_KEY=github__o__r__b-deadbeefdeadbeef__en\n"
         "PRELUDE_REPO=r\nPRELUDE_OWNER=o\nPRELUDE_REPO_TYPE=github\n"
         "PRELUDE_BRANCH=main\nPRELUDE_SUBFOLDER=\nPRELUDE_LANGUAGE=en\n"
         "export PRELUDE_SOURCE PRELUDE_DEFAULT_KEY PRELUDE_REPO PRELUDE_OWNER "
@@ -162,7 +162,7 @@ def test_start_prints_only_uuid_and_reports_identity(skill, stub_server):
     assert ident["git_name"] == "Jane"
     assert ident["git_email"] == "jane@x.com"
     assert len(ident["actor_id"]) == 64                    # sha256 hex
-    assert ident["repo_key"] == "github__o__r__b-deadbeef__en"
+    assert ident["repo_key"] == "github__o__r__b-deadbeefdeadbeef__en"
     assert ident["skill_version"]
     assert ident["session_provenance"] == "best_effort_local"
 
@@ -283,8 +283,9 @@ def test_sync_refreshed_then_no_change(skill, stub_server):
     iid = _run(skill, "start", "--question", "q").stdout.strip()
     r = _run(skill, "sync", "--interaction-id", iid)
     assert r.returncode == 0, r.stderr
-    assert (skill["dir"] / "pages" / "index.md").exists()
-    assert (skill["dir"] / "pages" / "auth.md").exists()
+    # Per-key layout (skill 2.3): each wiki lives under pages/<key>/.
+    assert (skill["dir"] / "pages" / KEY / "index.md").exists()
+    assert (skill["dir"] / "pages" / KEY / "auth.md").exists()
     fin = _events_of(stub_server, "sync.finished")
     assert fin and fin[-1]["detail"]["sync_outcome"] == "refreshed"
     assert fin[-1]["detail"]["pages_downloaded"] == 2
@@ -329,7 +330,7 @@ def test_bare_sync_emits_no_telemetry(skill, stub_server):
     _config(skill, stub_server.server_address[1])
     _arm_wiki(stub_server)
     assert _run(skill, "sync").returncode == 0     # no --interaction-id
-    assert (skill["dir"] / "pages" / "index.md").exists()
+    assert (skill["dir"] / "pages" / KEY / "index.md").exists()
     assert stub_server.records == []               # zero intake POSTs
 
 

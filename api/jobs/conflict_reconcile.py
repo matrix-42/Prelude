@@ -20,7 +20,9 @@ Two passes:
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import logging
 import os
 import tempfile
@@ -105,6 +107,18 @@ async def _handle_conflict_reconcile_impl(job, store) -> None:
             await _note_resolved(c.id, ConflictStatus.DISMISSED_INVALID,
                                  "unsafe_page_id")
             resolved += 1
+            continue
+        if c.page_id.startswith("prelude-faq__"):
+            # FAQ pages are owned by FAQ_MAINTENANCE — the wiki-oriented fixer
+            # must never edit them (FAQ single-writer, FAQ_DESIGN §11).
+            # Durable handoff: record the conflict id on the cluster; the
+            # conflict row STAYS PENDING here and is resolved only after FAQ
+            # publishes a regenerated page (completion-driven, r2 #4/r3 #2).
+            # Derived artifacts (index/rankings) have no cluster: mark the
+            # repo for artifact re-render and resolve immediately (r2 #5).
+            handled = await _handoff_faq_conflict(store, job, c)
+            if handled:
+                resolved += 1
             continue
         ctx = ctx_for(c.repo_key)
         if ctx is None:
@@ -428,4 +442,55 @@ def _atomic_write(path: str, content: str) -> None:
 
 
 # Side-effect: register on import.
+async def _handoff_faq_conflict(store, job, c) -> bool:
+    """Route a prelude-faq__* conflict to the FAQ subsystem (FAQ_DESIGN §11).
+
+    Returns True when the conflict reached a terminal status here (resolved /
+    dismissed); False when it was handed off and stays pending for FAQ to
+    resolve on successful publish. Best-effort: any FAQ-side failure leaves
+    the conflict pending for the next run (never breaks reconcile).
+    """
+    from api.faq_store import FAQStore, faq_db_exists
+    slug = c.page_id[len("prelude-faq__"):]
+    try:
+        if slug in ("index", "rankings"):
+            if faq_db_exists():
+                _fs = await asyncio.to_thread(FAQStore)
+                await _fs.set_rerender_needed(c.repo_key, True)
+            await store.resolve_conflict(
+                c.id, status=ConflictStatus.RESOLVED_FIXED, job_id=job.job_id,
+                resolution={"action": "faq_artifact_rerender",
+                            "reason": "derived FAQ artifact; re-rendered by "
+                                      "the next FAQ_MAINTENANCE run",
+                            "phase": "deterministic"})
+            return True
+        if not faq_db_exists():
+            await store.resolve_conflict(
+                c.id, status=ConflictStatus.DISMISSED_INVALID, job_id=job.job_id,
+                resolution={"action": "dismissed_invalid",
+                            "reason": "FAQ store absent",
+                            "phase": "deterministic"})
+            return True
+        fstore = await asyncio.to_thread(FAQStore)
+        cluster = await fstore.get_cluster_by_slug(c.repo_key, slug)
+        if cluster is None:
+            await store.resolve_conflict(
+                c.id, status=ConflictStatus.DISMISSED_INVALID, job_id=job.job_id,
+                resolution={"action": "dismissed_invalid",
+                            "reason": "no FAQ cluster for page",
+                            "phase": "deterministic"})
+            return True
+        already = c.id in json.loads(cluster["pending_conflict_ids"] or "[]")
+        if not already:
+            await fstore.add_regen_reason(cluster["id"], "conflict",
+                                          conflict_id=c.id)
+            logger.info(f"[{job.job_id}] handed off FAQ conflict #{c.id} "
+                        f"to cluster {cluster['id']}")
+        return False  # stays pending; FAQ resolves on publish
+    except Exception as e:  # noqa: BLE001 — leave pending for next run
+        logger.warning(f"[{job.job_id}] FAQ conflict handoff failed "
+                       f"(#{c.id}, ignored): {e}")
+        return False
+
+
 register(JobType.CONFLICT_RECONCILE, handle_conflict_reconcile)

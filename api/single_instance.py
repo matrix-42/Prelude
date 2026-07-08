@@ -38,10 +38,22 @@ class SingleInstanceError(RuntimeError):
     """Raised when another live instance already holds the data-volume lock."""
 
 
+def _default_retry_seconds() -> float:
+    """Fail-FAST by default (codex, R5 chaos finding): a 90s wait let a rogue
+    second instance trade the flock with the real one across dev-reload gaps
+    for days — masking crash detection via shared server_state. 10s tolerates
+    a same-host worker respawn; overlapping/rolling deploys opt into a longer
+    drain window via PRELUDE_LOCK_WAIT_SECONDS."""
+    try:
+        return float(os.environ.get("PRELUDE_LOCK_WAIT_SECONDS", "10"))
+    except ValueError:
+        return 10.0
+
+
 def acquire_single_instance_lock(
     prelude_root: str,
     *,
-    retry_seconds: float = 90.0,
+    retry_seconds: Optional[float] = None,
     poll_interval: float = 3.0,
 ) -> None:
     """Take an exclusive advisory lock on ``<prelude_root>/instance.lock``.
@@ -63,6 +75,8 @@ def acquire_single_instance_lock(
     os.makedirs(prelude_root, exist_ok=True)
     lock_path = os.path.join(prelude_root, "instance.lock")
     fh = open(lock_path, "a+")
+    if retry_seconds is None:
+        retry_seconds = _default_retry_seconds()
     deadline = time.monotonic() + max(0.0, retry_seconds)
     warned = False
     while True:

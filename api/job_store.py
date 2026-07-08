@@ -240,6 +240,9 @@ RETRY_MAX       = _env_int("PRELUDE_RETRY_MAX", 3)
 # the (job_type, repo_key) idempotency check yields at most one job at a time.
 SENTINEL_CONFLICT_REPO_KEY = "__global__"
 DEFAULT_CONFLICT_CRON = os.environ.get("PRELUDE_CONFLICT_CRON", "30 3 * * *")
+# FAQ maintenance shares the sentinel pattern; staggered from the conflict
+# cron so one LLM job never starves the other for a whole night.
+DEFAULT_FAQ_CRON = os.environ.get("PRELUDE_FAQ_CRON", "20 2 * * *")
 
 
 # ---------------------------------------------------------------------------
@@ -738,10 +741,15 @@ class JobStore:
         return await self._run(self._list_events_sync, job_id, limit)
 
     def _list_events_sync(self, job_id, limit):
+        # Newest window, chronological order: a plain ASC LIMIT returns the
+        # OLDEST rows, hiding exactly the recent events debugging needs once
+        # a job exceeds `limit`.
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT * FROM job_events WHERE job_id = ? "
-                "ORDER BY id ASC LIMIT ?",
+                "SELECT * FROM ("
+                "  SELECT * FROM job_events WHERE job_id = ? "
+                "  ORDER BY id DESC LIMIT ?"
+                ") ORDER BY id ASC",
                 (job_id, limit),
             ).fetchall()
         return [_row_to_event(r) for r in rows]
@@ -1157,6 +1165,29 @@ class JobStore:
                 (repo_key, name),
             )
             return cur.rowcount > 0
+
+    async def delete_conflicts_for_repo(self, repo_key: str) -> int:
+        """Wiki delete cascade (P1): a deleted wiki's conflicts — open or
+        terminal — reference pages that no longer exist. Children first
+        (no FK cascade)."""
+        return await self._run(self._delete_conflicts_for_repo_sync, repo_key)
+
+    def _delete_conflicts_for_repo_sync(self, repo_key: str) -> int:
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "DELETE FROM wiki_conflict_events WHERE conflict_id IN "
+                    "(SELECT id FROM wiki_conflicts WHERE repo_key=?)",
+                    (repo_key,))
+                n = conn.execute(
+                    "DELETE FROM wiki_conflicts WHERE repo_key=?",
+                    (repo_key,)).rowcount
+                conn.execute("COMMIT")
+                return n
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
 
     async def has_secret(self, repo_key: str, name: str) -> bool:
         return await self._run(self._has_secret_sync, repo_key, name)
@@ -1872,6 +1903,38 @@ class JobStore:
                     jn += conn.execute("DELETE FROM jobs WHERE job_id = ?",
                                        (jid,)).rowcount
                 counts["jobs"] = jn
+
+                # wiki_conflicts PARENT rows (P1 growth audit: the one
+                # unbounded table). Terminal conflicts only — pending/
+                # processing/deferred are live state and are kept forever.
+                # Children (wiki_conflict_events) go first: no FK cascade.
+                conflict_days = _env_int(
+                    "PRELUDE_CONFLICT_RETENTION_DAYS", 180)
+                conflict_max = _env_int(
+                    "PRELUDE_CONFLICT_MAX_ROWS", 20_000)
+                conflict_cut = (
+                    now - timedelta(days=conflict_days)).isoformat()
+                from api.conflict_model import TERMINAL_CONFLICT_STATUSES
+                cterm = tuple(s.value for s in TERMINAL_CONFLICT_STATUSES)
+                cterm_ph = ",".join("?" * len(cterm))
+                dead = [r["id"] for r in conn.execute(
+                    f"SELECT id FROM wiki_conflicts WHERE status IN "
+                    f"({cterm_ph}) AND updated_at < ?",
+                    (*cterm, conflict_cut)).fetchall()]
+                dead += [r["id"] for r in conn.execute(
+                    f"SELECT id FROM wiki_conflicts WHERE status IN "
+                    f"({cterm_ph}) AND id NOT IN "
+                    f"(SELECT id FROM wiki_conflicts ORDER BY id DESC LIMIT ?)",
+                    (*cterm, conflict_max)).fetchall()]
+                cn = 0
+                for cid in set(dead):
+                    conn.execute(
+                        "DELETE FROM wiki_conflict_events WHERE conflict_id = ?",
+                        (cid,))
+                    cn += conn.execute(
+                        "DELETE FROM wiki_conflicts WHERE id = ?",
+                        (cid,)).rowcount
+                counts["wiki_conflicts"] = cn
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
