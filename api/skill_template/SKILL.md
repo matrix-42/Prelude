@@ -1,6 +1,7 @@
 ---
 name: prelude
 description: Look up pre-generated architectural context about this codebase. Invoke this skill whenever the user (1) pastes a diff or asks you to review code, (2) asks what a change could break or which modules a change affects, (3) asks how a module/service/entity works or relates to others, (4) asks about business flows, revisions, installs, or cross-module interactions, (5) asks a question containing specific class/service/entity names from this repo, or (6) is about to write code that modifies an existing module. The skill provides cross-module dependencies, reverse references, and business flows that are not obvious from grepping source.
+allowed-tools: Bash(bash *skills/prelude/scripts/prelude.sh*)
 ---
 
 # Prelude context skill
@@ -91,12 +92,15 @@ c. Match against the catalog, coarse to fine — only as fine as needed:
      priority. Unique winner → use it. Tie or nothing beyond whole-repo
      while the user is clearly asking about a scoped area → ask.
 
-d. Bind by the chosen entry's exact `key` — run every subsequent
-   prelude.sh command in this interaction with it exported (plus the
-   identity fields, which enrich telemetry):
-   `PRELUDE_DEFAULT_KEY=<key> PRELUDE_REPO=<repo> PRELUDE_BRANCH=<branch> \
-    PRELUDE_SUBFOLDER=<sub> PRELUDE_OWNER=<owner> PRELUDE_REPO_TYPE=<type> \
-    PRELUDE_LANGUAGE=<lang> bash .../prelude.sh sync --interaction-id "$iid"`
+d. Bind by the chosen entry's exact `key` — pass it to every subsequent
+   prelude.sh command in this interaction via the GLOBAL FLAGS (they go
+   BEFORE the subcommand; the identity flags enrich telemetry):
+   `bash .../prelude.sh --key <key> --repo <repo> --branch <branch> \
+    --subfolder <sub> --owner <owner> --repo-type <type> \
+    --language <lang> sync --interaction-id "$iid"`
+   Always use this flag form (never an environment-variable prefix like
+   `PRELUDE_DEFAULT_KEY=... bash ...` — commands must START with
+   `bash .../prelude.sh` for the platform's permission rule to match).
    The key is exact — two owners can have same-named repos, so never bind
    by repo/branch alone when you already hold the key. State the chosen
    wiki in one line to the user before answering, so a wrong pick is

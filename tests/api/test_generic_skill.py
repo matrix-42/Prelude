@@ -1042,7 +1042,7 @@ class TestPerKeyLayout:
             (state / f"sync-{KEY_A}.json").read_text())["default_key"] \
             == KEY_A
 
-    async def test_zip_ships_gitignore_and_version_2_3_0(self, client):
+    async def test_zip_ships_gitignore_and_version_2_3_1(self, client):
         """(g) The package grew a 4th file: prelude/.gitignore covering the
         runtime dirs — and config.env declares skill version 2.3.0."""
         r = await client.get("/api/wiki/skill-package-generic",
@@ -1054,7 +1054,7 @@ class TestPerKeyLayout:
         assert ".prelude-state/" in lines
         assert "pages/" in lines
         cfg = _cfg_map(_unzip_config(r.content))
-        assert cfg["PRELUDE_SKILL_VERSION"] == "2.3.0"
+        assert cfg["PRELUDE_SKILL_VERSION"] == "2.3.1"
 
     async def test_offline_bindings_serve_exact_identity_hits_only(
             self, client, stub_server, tmp_path, home):
@@ -1085,3 +1085,25 @@ class TestPerKeyLayout:
         r3 = _sh(skill, home, "sync",
                  env={"PRELUDE_REPO": "neverbound", "PRELUDE_BRANCH": "main"})
         assert r3.returncode == 1, (r3.returncode, r3.stderr)
+
+
+@pytest.mark.integration
+class TestGlobalBindingFlags:
+
+    async def test_flag_form_binds_and_matches_permission_prefix(
+            self, client, stub_server, tmp_path, home):
+        """The taught invocation is `bash .../prelude.sh --key K sync` (flags
+        BEFORE the subcommand): it must bind exactly like the env form, and
+        it exists so every command STARTS with `bash` — the shape both the
+        settings.json rule and the SKILL.md allowed-tools pattern match."""
+        port = stub_server.server_address[1]
+        _arm_wiki(stub_server, KEY_A, "rev-1", "ALPHA")
+        skill = await _install_generic(client, tmp_path / "gf1",
+                                       f"http://127.0.0.1:{port}")
+        r = _sh(skill, home, "--key", KEY_A, "sync")
+        assert r.returncode == 0, r.stderr
+        assert (skill / "pages" / KEY_A / "index.md").exists()
+        # a second flag-form sync hits the per-key fast path (same key)
+        r2 = _sh(skill, home, "--key", KEY_A, "sync")
+        assert r2.returncode == 0, r2.stderr
+        assert "up to date" in r2.stderr

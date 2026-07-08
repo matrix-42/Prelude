@@ -60,7 +60,7 @@ if [ -f "$CONFIG_FILE" ]; then
 fi
 
 PRELUDE_SOURCE="${PRELUDE_SOURCE:-http://localhost:8001}"
-PRELUDE_SKILL_VERSION="${PRELUDE_SKILL_VERSION:-2.3.0}"
+PRELUDE_SKILL_VERSION="${PRELUDE_SKILL_VERSION:-2.3.1}"
 PRELUDE_ANALYTICS_ENABLED="${_ENV_ANALYTICS_ENABLED:-${PRELUDE_ANALYTICS_ENABLED:-1}}"
 PRELUDE_DEFAULT_KEY="${_ENV_DEFAULT_KEY:-${PRELUDE_DEFAULT_KEY:-}}"
 PRELUDE_REPO="${_ENV_REPO:-${PRELUDE_REPO:-}}"
@@ -411,7 +411,7 @@ queue_event() {
 # ---------------------------------------------------------------------------
 
 usage() {
-    err "usage: prelude.sh start|sync|list|use|search|conflict|finish|flush|clean [options]  (see SKILL.md)"
+    err "usage: prelude.sh [--key K | --repo R --branch B [--subfolder S]] start|sync|list|use|search|conflict|finish|flush|clean [options]  (see SKILL.md)"
     exit 2
 }
 
@@ -1666,6 +1666,25 @@ PYD
 # ---------------------------------------------------------------------------
 
 [ $# -ge 1 ] || usage
+# Global binding flags BEFORE the subcommand — the flag form keeps every
+# invocation starting with `bash .../prelude.sh`, so ONE narrow permission
+# rule (and the SKILL.md allowed-tools pre-approval) covers all calls.
+# Env-var-prefix invocation still works, but permission patterns match on
+# the command's first word, so flags are the taught form.
+while [ $# -gt 1 ]; do
+    case "$1" in
+        --key)       PRELUDE_DEFAULT_KEY="${2:?}"; shift 2 ;;
+        --repo)      PRELUDE_REPO="${2:?}"; shift 2 ;;
+        --branch)    PRELUDE_BRANCH="${2:?}"; shift 2 ;;
+        --subfolder) PRELUDE_SUBFOLDER="${2:-}"; shift 2 ;;
+        --owner)     PRELUDE_OWNER="${2:?}"; shift 2 ;;
+        --repo-type) PRELUDE_REPO_TYPE="${2:?}"; shift 2 ;;
+        --language)  PRELUDE_LANGUAGE="${2:?}"; shift 2 ;;
+        *) break ;;
+    esac
+done
+export PRELUDE_DEFAULT_KEY PRELUDE_REPO PRELUDE_BRANCH PRELUDE_SUBFOLDER \
+    PRELUDE_OWNER PRELUDE_REPO_TYPE PRELUDE_LANGUAGE 2>/dev/null || true
 subcmd="$1"; shift
 case "$subcmd" in
     start)   cmd_start "$@" ;;
