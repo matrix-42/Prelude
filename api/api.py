@@ -3191,11 +3191,14 @@ async def wiki_skill_package(
     # grant on the agent platform. No legacy compat (locked decision).
     skill_md_path = os.path.join(_SKILL_TEMPLATE_DIR, "SKILL.md")
     prelude_sh_path = os.path.join(_SKILL_TEMPLATE_DIR, "scripts", "prelude.sh")
+    gitignore_path = os.path.join(_SKILL_TEMPLATE_DIR, ".gitignore")
     try:
         with open(skill_md_path, encoding="utf-8") as f:
             skill_md_content = f.read()
         with open(prelude_sh_path, encoding="utf-8") as f:
             prelude_sh_content = f.read()
+        with open(gitignore_path, encoding="utf-8") as f:
+            gitignore_content = f.read()
     except OSError as e:
         raise HTTPException(status_code=500, detail=f"skill template missing: {e}")
 
@@ -3204,6 +3207,9 @@ async def wiki_skill_package(
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("prelude/SKILL.md", skill_md_content)
         zf.writestr("prelude/config.env", config_rendered)
+        # Runtime artifacts (.prelude-state/, pages/) must never leak into
+        # the HOST repo's git history when the skill dir is committed.
+        zf.writestr("prelude/.gitignore", gitignore_content)
         info = zipfile.ZipInfo("prelude/scripts/prelude.sh")
         info.external_attr = 0o755 << 16  # executable bit
         zf.writestr(info, prelude_sh_content)
@@ -3244,6 +3250,7 @@ async def wiki_skill_package_generic(
     config_template_path = os.path.join(_SKILL_TEMPLATE_DIR, "config.env")
     skill_md_path = os.path.join(_SKILL_TEMPLATE_DIR, "SKILL.md")
     prelude_sh_path = os.path.join(_SKILL_TEMPLATE_DIR, "scripts", "prelude.sh")
+    gitignore_path = os.path.join(_SKILL_TEMPLATE_DIR, ".gitignore")
     try:
         with open(config_template_path, encoding="utf-8") as f:
             config_content = f.read()
@@ -3251,6 +3258,8 @@ async def wiki_skill_package_generic(
             skill_md_content = f.read()
         with open(prelude_sh_path, encoding="utf-8") as f:
             prelude_sh_content = f.read()
+        with open(gitignore_path, encoding="utf-8") as f:
+            gitignore_content = f.read()
     except OSError as e:
         raise HTTPException(status_code=500, detail=f"skill template missing: {e}")
 
@@ -3271,6 +3280,9 @@ async def wiki_skill_package_generic(
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("prelude/SKILL.md", skill_md_content)
         zf.writestr("prelude/config.env", config_rendered)
+        # Runtime artifacts (.prelude-state/, pages/) must never leak into
+        # the HOST repo's git history when the skill dir is committed.
+        zf.writestr("prelude/.gitignore", gitignore_content)
         info = zipfile.ZipInfo("prelude/scripts/prelude.sh")
         info.external_attr = 0o755 << 16
         zf.writestr(info, prelude_sh_content)

@@ -1,0 +1,6 @@
+# Prelude skill runtime artifacts — machine-local and regenerable.
+# SKILL.md / config.env / scripts/ are the skill itself and MAY be committed
+# (the repo-bound package is designed to travel with the repository).
+.prelude-state/
+pages/
+.sync-staging.*

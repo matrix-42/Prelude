@@ -5,8 +5,14 @@ description: Look up pre-generated architectural context about this codebase. In
 
 # Prelude context skill
 
-Pre-generated architectural context lives alongside this skill at `pages/`. It
-is produced by the Prelude generator and synced into this skill directory on
+Pre-generated architectural context lives alongside this skill under
+`pages/<wiki-key>/` — one subdirectory per synced wiki, so several wikis can
+be cached at once (a generic install serves multiple repositories; the cap
+is `PRELUDE_MAX_CACHED_WIKIS`, least-recently-synced evicted automatically;
+`scripts/prelude.sh clean --all` wipes the cache). The `<wiki-key>` is the
+key you bound in step 0 (or `PRELUDE_DEFAULT_KEY` from `config.env` for a
+pre-bound install) — every `pages/...` path below lives under that
+directory. Content is produced by the Prelude generator and synced on
 demand. Use it as the fast first-pass answer source, then verify details in
 live source code.
 
@@ -60,9 +66,23 @@ c. Match against the catalog, coarse to fine — only as fine as needed:
      from the working path), still use it — one wiki for the repo is an
      unambiguous pick — but SAY the difference in the one-line statement
      of 0d (e.g. "using the main wiki; you are on feature-x").
-   - Multiple entries: filter by branch, EXACT match only. No entry for
-     the current branch → list the branches that DO have wikis and ask;
-     NEVER substitute another branch.
+   - Multiple entries: filter by branch, EXACT match first. No entry for
+     the current branch → look for a TRUE ANCESTOR among the catalog
+     branches before asking blindly. For each candidate branch B (ref
+     `origin/B`, falling back to local `B`): B qualifies ONLY if
+     `git merge-base --is-ancestor <B-ref> HEAD` succeeds — B's tip is
+     literally in your history. (Comparing merge-bases alone is NOT
+     enough: it can crown a sibling feature branch or a branch that is
+     ahead of you — never auto-pick on merge-base ranking.) Among
+     qualifying ancestors, the nearest is the one whose tip descends
+     from every other qualifier's tip. A UNIQUE nearest true ancestor →
+     use its wiki and SAY the basis in 0d ("you are on feature-x, forked
+     from dev — using dev's wiki"). NO qualifier (typical when the base
+     branch has advanced since you forked), a tie, unrelated histories,
+     or unresolvable refs (shallow / single-branch clones) → ask, listing
+     the candidates ranked by merge-base recency where computable (that
+     ranking is good EVIDENCE for the user, just not proof). NEVER pick
+     without an exact match or a unique true ancestor.
    - Still multiple (same branch, different `subfolder` scopes): compare
      the user's working path (relative to the repo root) against each
      entry's `subfolder` using longest boundary-prefix match — path
@@ -119,7 +139,8 @@ skipped. Semantics:
   (pure source-code analysis) and mention the Prelude context isn't
   available.
 
-On exit 0, proceed to step 3 (`pages/index.md` will exist).
+On exit 0, proceed to step 3 (`pages/<wiki-key>/index.md` will exist —
+remember: all `pages/...` paths below are relative to that key directory).
 
 ### 3. FAQ index FIRST, then the atlas
 
@@ -243,5 +264,5 @@ do not paste the full response).
 - **Do NOT** paste large chunks of context content verbatim.
 - **Do NOT** reuse an interaction id across user messages; reuse the session,
   never the interaction.
-- If `pages/index.md` is missing after step 2, tell the user the Prelude
+- If `pages/<wiki-key>/index.md` is missing after step 2, tell the user the Prelude
   context isn't available and proceed with source-only analysis.

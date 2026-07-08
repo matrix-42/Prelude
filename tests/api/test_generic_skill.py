@@ -10,9 +10,9 @@ Covers, per the feature contract:
     None  = generation.yaml unreadable/invalid (clients must never
             auto-match such an entry; branch stays None too).
  2. `GET /api/wiki/skill-package-generic` — zip layout (SKILL.md +
-    config.env + executable prelude.sh), config.env with PRELUDE_SOURCE
-    filled and EVERY identity field empty, no unrendered `{{` markers,
-    Content-Disposition filename.
+    config.env + executable prelude.sh + .gitignore), config.env with
+    PRELUDE_SOURCE filled and EVERY identity field empty, no unrendered
+    `{{` markers, Content-Disposition filename.
  3. `_validate_skill_server_url` — the whitelist applies to BOTH package
     endpoints: shell metacharacters / non-http schemes / over-cap lengths
     are 400; legit URLs (IPv6 brackets, %-escapes, exactly-at-cap) pass
@@ -21,11 +21,20 @@ Covers, per the feature contract:
  4. `prelude.sh` (bash 3.2): the `list` subcommand, env-over-config
     identity precedence (the generic config ships EMPTY assignments that
     must not clobber a runtime binding), resolve_key hardening (unbound
-    refusal / offline identity match / offline mismatch / DEFAULT_KEY
-    short-circuit), and the no_change identity guard (rebinding to a
-    different wiki with an identical revision string must refresh).
+    refusal / offline identity match via bindings.json / offline mismatch
+    / DEFAULT_KEY short-circuit), and the no_change identity guard
+    (rebinding to a different wiki with an identical revision string must
+    refresh).
  5. Regression: the repo-bound `/api/wiki/skill-package/{key}` still
     renders a fully-filled config.env.
+ 6. PER-KEY cache layout (skill 2.3.0): each synced wiki lives in
+    pages/<5-part-key>/ with its own .prelude-state/sync-<key>.json —
+    several wikis coexist, rebinding is cheap, concurrent syncs (same or
+    different keys) leave no staging debris, an LRU cap
+    (PRELUDE_MAX_CACHED_WIKIS) prunes the least-recently-synced wikis,
+    `clean --key|--all` removes caches, pre-2.3 flat installs migrate on
+    first sync, and bindings.json answers OFFLINE identity resolution
+    (exact hits only).
 
 Shell tests drive the REAL bash script as a subprocess against an in-test
 stub HTTP server (pattern from test_prelude_script.py); the installs are
@@ -57,6 +66,7 @@ SCRIPT_SRC = (Path(__file__).resolve().parents[2]
 # bind at runtime (shape must satisfy the b-<hex> segment regex).
 KEY_A = "github__oa__ra__b-aaaaaaaaaaaaaaaa__en"
 KEY_B = "github__ob__rb__b-bbbbbbbbbbbbbbbb__en"
+KEY_C = "github__oc__rc__b-cccccccccccccccc__en"
 
 IDENTITY_FIELDS = (
     "PRELUDE_DEFAULT_KEY", "PRELUDE_REPO", "PRELUDE_BRANCH",
@@ -224,7 +234,7 @@ class TestGenericSkillPackage:
         with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
             assert set(zf.namelist()) == {
                 "prelude/SKILL.md", "prelude/config.env",
-                "prelude/scripts/prelude.sh",
+                "prelude/scripts/prelude.sh", "prelude/.gitignore",
             }
             mode = (zf.getinfo("prelude/scripts/prelude.sh")
                     .external_attr >> 16) & 0o777
@@ -472,24 +482,53 @@ def _sh(skill: Path, home: Path, *args, env=None):
         capture_output=True, text=True, timeout=60, env=base)
 
 
-def _seed_state(skill: Path, *, default_key: str, bound_repo: str = "",
-                bound_branch: str = "", bound_subfolder: str = ""):
-    """Fabricate a previous interaction's cache: usable pages/ + sync.json.
-    indent=2 keeps one field per line — the script's awk parser needs that."""
+def _seed_state(skill: Path, *, key: str,
+                bind_identity: tuple | None = None):
+    """Fabricate a previous interaction's PER-KEY cache: usable
+    pages/<key>/ + .prelude-state/sync-<key>.json (indent=2 keeps one field
+    per line — the script's awk parser needs that). `bind_identity` is the
+    (repo, branch, subfolder) triple an online resolve would have recorded
+    in bindings.json for this key."""
+    pages = skill / "pages" / key
+    pages.mkdir(parents=True, exist_ok=True)
+    (pages / "index.md").write_text("# stale index\n")
+    state = skill / ".prelude-state"
+    state.mkdir(parents=True, exist_ok=True)
+    (state / f"sync-{key}.json").write_text(json.dumps({
+        "source": "http://127.0.0.1:1",
+        "default_key": key,
+        "source_sig": "rev-old",
+        "multi_module": 0,
+        "mode": "api",
+        "pages_count": 1,
+        "branch": "",
+        "last_pulled": "2026-01-01T00:00:00Z",
+    }, indent=2))
+    if bind_identity is not None:
+        repo, branch, subfolder = bind_identity
+        (state / "bindings.json").write_text(json.dumps(
+            {"\x00".join((repo, branch, subfolder)): key}, indent=2))
+
+
+def _seed_legacy_flat(skill: Path, *, default_key: str):
+    """Fabricate a pre-2.3 install: ONE wiki flat under pages/ plus the
+    single-slot .prelude-state/sync.json (one field per line, bound_*
+    fields included) — exactly what a 2.2.x sync left behind."""
     (skill / "pages").mkdir(parents=True, exist_ok=True)
-    (skill / "pages" / "index.md").write_text("# stale index\n")
+    (skill / "pages" / "index.md").write_text("# legacy flat index\n")
+    (skill / "pages" / "auth.md").write_text("# legacy flat auth\n")
     state = skill / ".prelude-state"
     state.mkdir(parents=True, exist_ok=True)
     (state / "sync.json").write_text(json.dumps({
         "source": "http://127.0.0.1:1",
         "default_key": default_key,
-        "bound_repo": bound_repo,
-        "bound_branch": bound_branch,
-        "bound_subfolder": bound_subfolder,
+        "bound_repo": "",
+        "bound_branch": "",
+        "bound_subfolder": "",
         "source_sig": "rev-old",
         "multi_module": 0,
         "mode": "api",
-        "pages_count": 1,
+        "pages_count": 2,
         "branch": "",
         "last_pulled": "2026-01-01T00:00:00Z",
     }, indent=2))
@@ -572,9 +611,9 @@ class TestPreludeShGeneric:
                                        f"http://127.0.0.1:{port}")
         r = _sh(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_A})
         assert r.returncode == 0, r.stderr
-        assert "ALPHA" in (skill / "pages" / "auth.md").read_text()
-        state = json.loads((skill / ".prelude-state" / "sync.json")
-                           .read_text())
+        assert "ALPHA" in (skill / "pages" / KEY_A / "auth.md").read_text()
+        state = json.loads(
+            (skill / ".prelude-state" / f"sync-{KEY_A}.json").read_text())
         assert state["default_key"] == KEY_A
         assert all("/api/wiki/lookup/resolve" not in p
                    for p in stub_server.gets)        # short-circuited
@@ -594,7 +633,7 @@ class TestPreludeShGeneric:
         assert r.returncode == 0, r.stderr
         assert "/api/wiki/lookup/resolve?repo=ra&branch=main" \
             in stub_server.gets
-        assert "ALPHA" in (skill / "pages" / "index.md").read_text()
+        assert "ALPHA" in (skill / "pages" / KEY_A / "index.md").read_text()
 
     async def test_bound_config_wins_when_no_env(self, client, stub_server,
                                                  tmp_path, home, bound_wiki):
@@ -610,7 +649,8 @@ class TestPreludeShGeneric:
         r2 = _sh(skill, home, "sync")
         assert r2.returncode == 0, r2.stderr
         assert f"/api/wiki/lookup/list/{bound_wiki}" in stub_server.gets
-        assert "BOUNDPAGE" in (skill / "pages" / "auth.md").read_text()
+        assert "BOUNDPAGE" in \
+            (skill / "pages" / bound_wiki / "auth.md").read_text()
 
     async def test_env_overrides_filled_bound_config(self, client,
                                                      stub_server, tmp_path,
@@ -626,7 +666,7 @@ class TestPreludeShGeneric:
         skill = _install(r.content, tmp_path / "b2")
         r2 = _sh(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_B})
         assert r2.returncode == 0, r2.stderr
-        assert "BRAVO" in (skill / "pages" / "auth.md").read_text()
+        assert "BRAVO" in (skill / "pages" / KEY_B / "auth.md").read_text()
         assert all(bound_wiki not in p for p in stub_server.gets)
 
     # ---- resolve_key hardening -------------------------------------------
@@ -634,55 +674,58 @@ class TestPreludeShGeneric:
     async def test_unbound_generic_refuses_despite_stale_cache(
             self, client, tmp_path, home):
         """(a) Generic install, NO runtime binding: sync must exit 1 with the
-        'no wiki bound' refusal even though a cached sync.json AND usable
-        pages/ exist — the stale-cache lifeline must not serve pages that
-        belong to whatever wiki the PREVIOUS interaction bound."""
+        'no wiki bound' refusal even though per-key state AND usable
+        pages/<key>/ exist — the stale-cache lifeline must not serve pages
+        that belong to whatever wiki a PREVIOUS interaction bound."""
         skill = await _install_generic(client, tmp_path / "g6",
                                        "http://127.0.0.1:1")
-        _seed_state(skill, default_key=KEY_A, bound_repo="ra",
-                    bound_branch="main")
+        _seed_state(skill, key=KEY_A, bind_identity=("ra", "main", ""))
         r = _sh(skill, home, "sync")
         assert r.returncode == 1
         assert "generic skill: no wiki bound" in r.stderr
+        # The refusal touched nothing: the cached wiki is intact.
+        assert (skill / "pages" / KEY_A / "index.md").read_text() \
+            == "# stale index\n"
 
     async def test_offline_matching_identity_reuses_key_and_stale_cache(
             self, client, tmp_path, home):
-        """(b) Offline resolve + runtime binding that MATCHES sync.json's
-        bound_* identity: reuse the cached key (warn) and the stale-cache
-        lifeline still applies -> exit 0."""
+        """(b) Offline resolve + runtime binding with an EXACT bindings.json
+        hit: reuse the previously bound key (warn) and the per-key
+        stale-cache lifeline still applies -> exit 0."""
         skill = await _install_generic(client, tmp_path / "g7",
                                        "http://127.0.0.1:1")
-        _seed_state(skill, default_key=KEY_A, bound_repo="ra",
-                    bound_branch="main")
+        _seed_state(skill, key=KEY_A, bind_identity=("ra", "main", ""))
         r = _sh(skill, home, "sync",
                 env={"PRELUDE_REPO": "ra", "PRELUDE_BRANCH": "main"})
         assert r.returncode == 0, r.stderr
-        assert "using cached key" in r.stderr
+        assert "previously bound" in r.stderr
         assert "stale local cache" in r.stderr
 
     async def test_offline_mismatched_identity_refuses_to_guess(
             self, client, tmp_path, home):
         """(c) Offline + runtime binding for a DIFFERENT identity than the
-        cache was resolved for: exit 1 'refusing to guess' even though
-        pages/ is usable — those pages are some other wiki's."""
+        one bindings.json knows: exit 1 'refusing to guess' even though a
+        pages/<key>/ cache is usable — those pages are some other wiki's."""
         skill = await _install_generic(client, tmp_path / "g8",
                                        "http://127.0.0.1:1")
-        _seed_state(skill, default_key=KEY_A, bound_repo="ra",
-                    bound_branch="main")
+        _seed_state(skill, key=KEY_A, bind_identity=("ra", "main", ""))
         r = _sh(skill, home, "sync",
                 env={"PRELUDE_REPO": "other", "PRELUDE_BRANCH": "main"})
         assert r.returncode == 1
         assert "refusing to guess" in r.stderr
+        assert (skill / "pages" / KEY_A / "index.md").read_text() \
+            == "# stale index\n"
 
     async def test_offline_lifeline_survives_a_successful_online_sync(
             self, client, stub_server, tmp_path, home):
         """Organic version of (b): bind by repo+branch ONLINE (resolve
-        records bound_*), sync successfully, then go offline and sync with
-        the SAME binding — warn + cached key + stale cache (exit 0).
+        records the identity->key pair in bindings.json), sync
+        successfully, then go offline and sync with the SAME binding —
+        warn + previously bound key + stale cache (exit 0).
 
-        Pins write_sync_state's bound_*-preservation: the pull's state
-        rewrite must carry the identity trail resolve_key recorded, or the
-        offline same-identity fallback would refuse after every refresh."""
+        Pins bindings_record: the online resolve must persist the identity
+        trail, or the offline same-identity fallback would refuse after
+        every refresh."""
         port = stub_server.server_address[1]
         _arm_wiki(stub_server, KEY_A, "rev-1", "ALPHA")
         stub_server.wiki["/api/wiki/lookup/resolve?repo=ra&branch=main"] = \
@@ -692,29 +735,28 @@ class TestPreludeShGeneric:
         env = {"PRELUDE_REPO": "ra", "PRELUDE_BRANCH": "main"}
         r1 = _sh(skill, home, "sync", env=env)
         assert r1.returncode == 0, r1.stderr
-        assert "ALPHA" in (skill / "pages" / "index.md").read_text()
-        # The refresh's sync.json rewrite kept the identity trail.
-        state = json.loads((skill / ".prelude-state" / "sync.json")
-                           .read_text())
-        assert state["bound_repo"] == "ra"
-        assert state["bound_branch"] == "main"
+        assert "ALPHA" in (skill / "pages" / KEY_A / "index.md").read_text()
+        # The online resolve recorded the identity trail in bindings.json.
+        bindings = json.loads(
+            (skill / ".prelude-state" / "bindings.json").read_text())
+        assert bindings["\x00".join(("ra", "main", ""))] == KEY_A
         # Server goes away; same runtime binding must fall back gracefully.
         stub_server.shutdown()
         stub_server.server_close()
         r2 = _sh(skill, home, "sync", env=env)
         assert r2.returncode == 0, r2.stderr
-        assert "using cached key" in r2.stderr
+        assert "previously bound" in r2.stderr
         assert "stale local cache" in r2.stderr
 
     # ---- no_change identity guard ------------------------------------------
 
     async def test_rebind_same_revision_forces_refresh(
             self, client, stub_server, tmp_path, home):
-        """Sync-state carries default_key: an identical source signature may
-        short-circuit to no_change ONLY for the same wiki. Rebinding a
+        """Per-key state carries default_key: an identical source signature
+        may short-circuit to no_change ONLY for the same wiki. Rebinding a
         generic install from wiki A to wiki B that shares the revision
-        string must re-download — otherwise B's questions get answered
-        from A's pages."""
+        string must download B into ITS OWN pages/<KEY_B>/ — never treat
+        the collision as no_change (and never touch A's cache)."""
         port = stub_server.server_address[1]
         _arm_wiki(stub_server, KEY_A, "rev-1", "ALPHA")
         _arm_wiki(stub_server, KEY_B, "rev-1", "BRAVO")   # SAME revision
@@ -722,20 +764,20 @@ class TestPreludeShGeneric:
                                        f"http://127.0.0.1:{port}")
         r1 = _sh(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_A})
         assert r1.returncode == 0, r1.stderr
-        assert "ALPHA" in (skill / "pages" / "auth.md").read_text()
+        assert "ALPHA" in (skill / "pages" / KEY_A / "auth.md").read_text()
         # Same key + same revision -> the cheap no_change path still works.
         r2 = _sh(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_A})
         assert r2.returncode == 0, r2.stderr
         assert "up to date" in r2.stderr
         # Rebind to B (same revision string): must NOT be treated as
-        # no_change; pages/ must now be B's content.
+        # no_change; B's pages land under pages/<KEY_B>/, A's stay intact.
         r3 = _sh(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_B})
         assert r3.returncode == 0, r3.stderr
         assert "up to date" not in r3.stderr
-        assert "BRAVO" in (skill / "pages" / "auth.md").read_text()
-        assert "ALPHA" not in (skill / "pages" / "index.md").read_text()
-        state = json.loads((skill / ".prelude-state" / "sync.json")
-                           .read_text())
+        assert "BRAVO" in (skill / "pages" / KEY_B / "auth.md").read_text()
+        assert "ALPHA" in (skill / "pages" / KEY_A / "index.md").read_text()
+        state = json.loads(
+            (skill / ".prelude-state" / f"sync-{KEY_B}.json").read_text())
         assert state["default_key"] == KEY_B
 
 
@@ -750,20 +792,23 @@ class TestRound2Guards:
     async def test_failed_rebind_pull_refuses_previous_wikis_cache(
             self, client, stub_server, tmp_path, home):
         """fallback_or_fail must be same-wiki-only: after rebinding a generic
-        install from wiki A to an unknown wiki whose pull FAILS, the stale
-        pages/ (wiki A's) must not be offered — exit 1, pages untouched."""
+        install from wiki A to an unknown wiki whose pull FAILS, wiki A's
+        cache must not be offered — exit 1, A's pages untouched. Under the
+        per-key layout the foreign cache is STRUCTURALLY out of reach
+        (LOCAL_PAGES is scoped to the ghost key, whose dir never exists)."""
         port = stub_server.server_address[1]
         _arm_wiki(stub_server, KEY_A, "rev-1", "ALPHA")
         skill = await _install_generic(client, tmp_path / "g11",
                                        f"http://127.0.0.1:{port}")
         r1 = _sh(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_A})
         assert r1.returncode == 0, r1.stderr
-        ghost = "github__zz__ghost__b-cccccccccccccccc__en"
+        ghost = "github__zz__ghost__b-dddddddddddddddd__en"
         r2 = _sh(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": ghost})
         assert r2.returncode == 1, (r2.returncode, r2.stderr)
-        assert "different wiki" in r2.stderr
-        # A's pages are still on disk (not deleted) but were not offered.
-        assert "ALPHA" in (skill / "pages" / "index.md").read_text()
+        # No ghost cache dir materialized; A's pages are still on disk
+        # (not deleted) but were never offered as a stale lifeline.
+        assert not (skill / "pages" / ghost).exists()
+        assert "ALPHA" in (skill / "pages" / KEY_A / "index.md").read_text()
         assert "stale" not in r2.stderr.lower()
 
     async def test_conflict_unbound_generic_skips_cached_key(
@@ -774,8 +819,7 @@ class TestRound2Guards:
         port = stub_server.server_address[1]
         skill = await _install_generic(client, tmp_path / "g12",
                                        f"http://127.0.0.1:{port}")
-        _seed_state(skill, default_key=KEY_A,
-                    bound_repo="ra", bound_branch="main")
+        _seed_state(skill, key=KEY_A, bind_identity=("ra", "main", ""))
         posts_before = len([p for p in stub_server.gets])  # GETs only; POSTs not tracked
         r = _sh(skill, home, "conflict", "--page", "x", "--claim", "y")
         assert r.returncode == 0
@@ -821,3 +865,223 @@ class TestRound2Guards:
         assert p.returncode == 0, p.stderr
         assert p.stdout == hostile          # exact round-trip, pure data
         assert not (tmp_path / "pwned").exists()
+
+
+# ===========================================================================
+# 7. Per-key cache layout (skill 2.3.0) — one test per feature
+# ===========================================================================
+
+def _sh_popen(skill: Path, home: Path, *args, env=None):
+    """Popen twin of _sh (same scrubbed-environment contract) so a test can
+    run two prelude.sh invocations genuinely in parallel."""
+    base = {k: v for k, v in os.environ.items()
+            if not k.startswith("PRELUDE_")}
+    base["HOME"] = str(home)
+    base["PRELUDE_ANALYTICS_ENABLED"] = "0"
+    base.update(env or {})
+    return subprocess.Popen(
+        ["bash", str(skill / "scripts" / "prelude.sh"), *args],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=base)
+
+
+def _promotion_debris(skill: Path) -> list:
+    """Staging/backup leftovers anywhere under the install — a completed
+    sync (even a racing one) must leave none."""
+    return [p for p in skill.rglob("*")
+            if p.name.startswith(".sync-staging.") or ".old." in p.name]
+
+
+@pytest.mark.integration
+class TestPerKeyLayout:
+
+    async def test_wikis_coexist_and_rebinding_back_is_no_change(
+            self, client, stub_server, tmp_path, home):
+        """(a) Two wikis live side by side under pages/<key>/, each with its
+        own content — and rebinding A->B->A is CHEAP: the third sync is a
+        per-key no_change (zero page re-downloads), content intact."""
+        port = stub_server.server_address[1]
+        _arm_wiki(stub_server, KEY_A, "rev-a", "ALPHA")
+        _arm_wiki(stub_server, KEY_B, "rev-b", "BRAVO")
+        skill = await _install_generic(client, tmp_path / "pk1",
+                                       f"http://127.0.0.1:{port}")
+        r1 = _sh(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_A})
+        assert r1.returncode == 0, r1.stderr
+        r2 = _sh(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_B})
+        assert r2.returncode == 0, r2.stderr
+        assert "ALPHA" in (skill / "pages" / KEY_A / "auth.md").read_text()
+        assert "BRAVO" in (skill / "pages" / KEY_B / "auth.md").read_text()
+        page_gets_a = len([p for p in stub_server.gets
+                           if f"/api/wiki/lookup/page/{KEY_A}/" in p])
+        r3 = _sh(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_A})
+        assert r3.returncode == 0, r3.stderr
+        assert "up to date" in r3.stderr
+        assert len([p for p in stub_server.gets
+                    if f"/api/wiki/lookup/page/{KEY_A}/" in p]) \
+            == page_gets_a                       # nothing re-downloaded
+        assert "ALPHA" in (skill / "pages" / KEY_A / "auth.md").read_text()
+
+    async def test_concurrent_syncs_of_different_keys_do_not_collide(
+            self, client, stub_server, tmp_path, home):
+        """(b) Two parallel syncs on ONE install, bound to DIFFERENT wikis:
+        each lands complete in its own pages/<key>/, and no staging or .old
+        debris survives anywhere under the install."""
+        port = stub_server.server_address[1]
+        _arm_wiki(stub_server, KEY_A, "rev-a", "ALPHA")
+        _arm_wiki(stub_server, KEY_B, "rev-b", "BRAVO")
+        skill = await _install_generic(client, tmp_path / "pk2",
+                                       f"http://127.0.0.1:{port}")
+        pa = _sh_popen(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_A})
+        pb = _sh_popen(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_B})
+        out_a = pa.communicate(timeout=90)
+        out_b = pb.communicate(timeout=90)
+        assert pa.returncode == 0, out_a
+        assert pb.returncode == 0, out_b
+        assert "ALPHA" in (skill / "pages" / KEY_A / "auth.md").read_text()
+        assert "ALPHA" in (skill / "pages" / KEY_A / "index.md").read_text()
+        assert "BRAVO" in (skill / "pages" / KEY_B / "auth.md").read_text()
+        assert "BRAVO" in (skill / "pages" / KEY_B / "index.md").read_text()
+        assert _promotion_debris(skill) == []
+
+    async def test_concurrent_syncs_of_same_key_self_heal(
+            self, client, stub_server, tmp_path, home):
+        """(c) Two parallel syncs of the SAME key: whichever promotion wins,
+        the loser's mv-into-existing-dir self-heals — valid pages, zero
+        nested .sync-staging.* leftovers, both invocations exit 0."""
+        port = stub_server.server_address[1]
+        _arm_wiki(stub_server, KEY_A, "rev-a", "ALPHA")
+        skill = await _install_generic(client, tmp_path / "pk3",
+                                       f"http://127.0.0.1:{port}")
+        p1 = _sh_popen(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_A})
+        p2 = _sh_popen(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_A})
+        out_1 = p1.communicate(timeout=90)
+        out_2 = p2.communicate(timeout=90)
+        assert p1.returncode == 0, out_1
+        assert p2.returncode == 0, out_2
+        assert "ALPHA" in (skill / "pages" / KEY_A / "index.md").read_text()
+        assert "ALPHA" in (skill / "pages" / KEY_A / "auth.md").read_text()
+        assert _promotion_debris(skill) == []
+
+    async def test_lru_prune_evicts_least_recently_synced_wiki(
+            self, client, stub_server, tmp_path, home):
+        """(d) PRELUDE_MAX_CACHED_WIKIS=2: after syncing A, B, then C,
+        exactly 2 key dirs remain and A (the oldest) is gone — pages AND
+        its per-key state file."""
+        port = stub_server.server_address[1]
+        _arm_wiki(stub_server, KEY_A, "rev-a", "ALPHA")
+        _arm_wiki(stub_server, KEY_B, "rev-b", "BRAVO")
+        _arm_wiki(stub_server, KEY_C, "rev-c", "CHARLIE")
+        skill = await _install_generic(client, tmp_path / "pk4",
+                                       f"http://127.0.0.1:{port}")
+        for key in (KEY_A, KEY_B, KEY_C):
+            r = _sh(skill, home, "sync",
+                    env={"PRELUDE_DEFAULT_KEY": key,
+                         "PRELUDE_MAX_CACHED_WIKIS": "2"})
+            assert r.returncode == 0, r.stderr
+        dirs = sorted(p.name for p in (skill / "pages").iterdir()
+                      if p.is_dir())
+        assert dirs == sorted([KEY_B, KEY_C])
+        state = skill / ".prelude-state"
+        assert not (state / f"sync-{KEY_A}.json").exists()
+        assert (state / f"sync-{KEY_B}.json").exists()
+        assert (state / f"sync-{KEY_C}.json").exists()
+
+    async def test_clean_key_removes_one_clean_all_removes_everything(
+            self, client, stub_server, tmp_path, home):
+        """(e) `clean --key B` removes exactly B's cache + state; `clean
+        --all` empties the pages root and drops bindings.json too."""
+        port = stub_server.server_address[1]
+        _arm_wiki(stub_server, KEY_A, "rev-a", "ALPHA")
+        _arm_wiki(stub_server, KEY_B, "rev-b", "BRAVO")
+        stub_server.wiki["/api/wiki/lookup/resolve?repo=ra&branch=main"] = \
+            (200, json.dumps({"key": KEY_A}).encode())
+        skill = await _install_generic(client, tmp_path / "pk5",
+                                       f"http://127.0.0.1:{port}")
+        # A via resolve (creates bindings.json), B via key.
+        r1 = _sh(skill, home, "sync",
+                 env={"PRELUDE_REPO": "ra", "PRELUDE_BRANCH": "main"})
+        assert r1.returncode == 0, r1.stderr
+        r2 = _sh(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_B})
+        assert r2.returncode == 0, r2.stderr
+        state = skill / ".prelude-state"
+        assert (state / "bindings.json").exists()
+        rk = _sh(skill, home, "clean", "--key", KEY_B)
+        assert rk.returncode == 0, rk.stderr
+        assert not (skill / "pages" / KEY_B).exists()
+        assert not (state / f"sync-{KEY_B}.json").exists()
+        # A untouched by the targeted clean.
+        assert "ALPHA" in (skill / "pages" / KEY_A / "index.md").read_text()
+        assert (state / f"sync-{KEY_A}.json").exists()
+        assert (state / "bindings.json").exists()
+        ra = _sh(skill, home, "clean", "--all")
+        assert ra.returncode == 0, ra.stderr
+        assert list((skill / "pages").iterdir()) == []
+        assert not (state / f"sync-{KEY_A}.json").exists()
+        assert not (state / "bindings.json").exists()
+
+    async def test_legacy_flat_install_migrates_on_first_sync(
+            self, client, stub_server, tmp_path, home):
+        """(f) A pre-2.3 install (flat pages/ + single-slot sync.json naming
+        KEY_A) migrates on first sync: flat content moves under
+        pages/<KEY_A>/ (here immediately replaced by the fresh pull), the
+        legacy sync.json is GONE, and sync-<KEY_A>.json exists."""
+        port = stub_server.server_address[1]
+        _arm_wiki(stub_server, KEY_A, "rev-1", "ALPHA")
+        skill = await _install_generic(client, tmp_path / "pk6",
+                                       f"http://127.0.0.1:{port}")
+        _seed_legacy_flat(skill, default_key=KEY_A)
+        r = _sh(skill, home, "sync", env={"PRELUDE_DEFAULT_KEY": KEY_A})
+        assert r.returncode == 0, r.stderr
+        state = skill / ".prelude-state"
+        assert not (state / "sync.json").exists()          # legacy slot gone
+        assert (state / f"sync-{KEY_A}.json").exists()
+        # Nothing flat remains at the pages root; the key dir holds the wiki.
+        assert not (skill / "pages" / "index.md").exists()
+        assert not (skill / "pages" / "auth.md").exists()
+        assert "ALPHA" in (skill / "pages" / KEY_A / "index.md").read_text()
+        assert json.loads(
+            (state / f"sync-{KEY_A}.json").read_text())["default_key"] \
+            == KEY_A
+
+    async def test_zip_ships_gitignore_and_version_2_3_0(self, client):
+        """(g) The package grew a 4th file: prelude/.gitignore covering the
+        runtime dirs — and config.env declares skill version 2.3.0."""
+        r = await client.get("/api/wiki/skill-package-generic",
+                             params={"server_url": "http://127.0.0.1:8001"})
+        assert r.status_code == 200, r.text
+        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+            gitignore = zf.read("prelude/.gitignore").decode("utf-8")
+        lines = [ln.strip() for ln in gitignore.splitlines()]
+        assert ".prelude-state/" in lines
+        assert "pages/" in lines
+        cfg = _cfg_map(_unzip_config(r.content))
+        assert cfg["PRELUDE_SKILL_VERSION"] == "2.3.0"
+
+    async def test_offline_bindings_serve_exact_identity_hits_only(
+            self, client, stub_server, tmp_path, home):
+        """(h) bindings.json is the OFFLINE identity->key memory: after one
+        online resolve, the SAME identity syncs offline from the cached key
+        ('previously bound', exit 0); an identity never bound on this
+        install refuses (exit 1) — exact hits only."""
+        port = stub_server.server_address[1]
+        _arm_wiki(stub_server, KEY_A, "rev-1", "ALPHA")
+        stub_server.wiki["/api/wiki/lookup/resolve?repo=ra&branch=main"] = \
+            (200, json.dumps({"key": KEY_A}).encode())
+        skill = await _install_generic(client, tmp_path / "pk8",
+                                       f"http://127.0.0.1:{port}")
+        r1 = _sh(skill, home, "sync",
+                 env={"PRELUDE_REPO": "ra", "PRELUDE_BRANCH": "main"})
+        assert r1.returncode == 0, r1.stderr
+        # Point the INSTALL at a dead port via a re-rendered config.env
+        # (PRELUDE_SOURCE comes from config, not the caller env).
+        r = await client.get("/api/wiki/skill-package-generic",
+                             params={"server_url": "http://127.0.0.1:1"})
+        assert r.status_code == 200, r.text
+        (skill / "config.env").write_text(_unzip_config(r.content))
+        r2 = _sh(skill, home, "sync",
+                 env={"PRELUDE_REPO": "ra", "PRELUDE_BRANCH": "main"})
+        assert r2.returncode == 0, r2.stderr
+        assert "previously bound" in r2.stderr
+        assert "ALPHA" in (skill / "pages" / KEY_A / "index.md").read_text()
+        r3 = _sh(skill, home, "sync",
+                 env={"PRELUDE_REPO": "neverbound", "PRELUDE_BRANCH": "main"})
+        assert r3.returncode == 1, (r3.returncode, r3.stderr)
