@@ -1,7 +1,7 @@
 ---
 name: prelude
 description: Look up pre-generated architectural context about this codebase. Invoke this skill whenever the user (1) pastes a diff or asks you to review code, (2) asks what a change could break or which modules a change affects, (3) asks how a module/service/entity works or relates to others, (4) asks about business flows, revisions, installs, or cross-module interactions, (5) asks a question containing specific class/service/entity names from this repo, or (6) is about to write code that modifies an existing module. The skill provides cross-module dependencies, reverse references, and business flows that are not obvious from grepping source.
-allowed-tools: Bash(bash *skills/prelude/scripts/prelude.sh*)
+allowed-tools: Bash(bash *skills/prelude/scripts/prelude.sh*) Bash(git remote get-url:*) Bash(git rev-parse:*) Bash(git merge-base:*) Bash(git -C * remote get-url:*) Bash(git -C * rev-parse:*) Bash(git -C * merge-base:*)
 ---
 
 # Prelude context skill
@@ -23,6 +23,16 @@ lives in, which you already resolved when loading this file). Do not use
 `$CLAUDE_PROJECT_DIR` or `git rev-parse` to build the path — the skill
 directory can sit inside a sub-checkout whose outer git root is a different
 directory.
+
+**Invocation shape (required for permission pre-approval to work):** every
+prelude.sh call must be its OWN Bash command, in exactly this shape:
+`bash /abs/path/.../scripts/prelude.sh [global flags] <subcommand> ...`.
+NEVER prefix it with `cd ... &&`, NEVER chain it with `&&`/`;`, NEVER wrap
+it in `iid="$(...)"` command substitution, NEVER prepend environment
+variables. Composite commands cannot be statically analyzed by the agent
+platform and will prompt the user even when the skill is pre-approved.
+(`start` prints the interaction id — just read it from the command output
+and paste it into later commands as plain text.)
 
 Telemetry note: the script reports anonymous-ish usage telemetry (question,
 pages used, git identity) to the Prelude server so maintainers can see demand
@@ -97,7 +107,7 @@ d. Bind by the chosen entry's exact `key` — pass it to every subsequent
    BEFORE the subcommand; the identity flags enrich telemetry):
    `bash .../prelude.sh --key <key> --repo <repo> --branch <branch> \
     --subfolder <sub> --owner <owner> --repo-type <type> \
-    --language <lang> sync --interaction-id "$iid"`
+    --language <lang> sync --interaction-id <the-id-from-start>`
    Always use this flag form (never an environment-variable prefix like
    `PRELUDE_DEFAULT_KEY=... bash ...` — commands must START with
    `bash .../prelude.sh` for the platform's permission rule to match).
@@ -113,18 +123,21 @@ in this same conversation, even if the wiki is already synced, even if you'll
 reuse the same pages. Never reuse a previous interaction id.
 
 ```bash
-iid="$(bash /abs/path/to/.claude/skills/prelude/scripts/prelude.sh start \
-  --question "<the user's question, verbatim or lightly summarized>")"
+bash /abs/path/to/.claude/skills/prelude/scripts/prelude.sh start \
+  --question "<the user's question, verbatim or lightly summarized>"
 ```
 
-`start` prints ONLY the interaction id on stdout. Keep `$iid` and pass it to
-every subsequent command in this interaction. For a follow-up question add
-`--question-kind follow_up`.
+`start` prints ONLY the interaction id on stdout — READ it from the command
+output and pass that literal id (written out, e.g.
+`--interaction-id 869f037f-...`) to every subsequent command in this
+interaction. Do NOT capture it with `iid="$(...)"` — command substitution
+triggers a permission prompt (see the invocation-shape rule above). For a
+follow-up question add `--question-kind follow_up`.
 
 ### 2. Sync (always, per interaction)
 
 ```bash
-bash /abs/path/to/.claude/skills/prelude/scripts/prelude.sh sync --interaction-id "$iid"
+bash /abs/path/to/.claude/skills/prelude/scripts/prelude.sh sync --interaction-id <the-id-from-start>
 ```
 
 The sync is pull-only and idempotent — it compares the local manifest to the
@@ -179,13 +192,13 @@ file). A page id is `<module>__<page>` (double underscore) — e.g. the file
 accepts the path form and normalizes it):
 
 ```bash
-bash /abs/path/prelude.sh use --interaction-id "$iid" \
+bash /abs/path/prelude.sh use --interaction-id <the-id-from-start> \
   --page "<page-id>" --page "<page-id-2>"
 ```
 
 If you searched the server-side index
 (`/api/wiki/lookup/search`), report it with
-`prelude.sh search --interaction-id "$iid" --query "..." --result-count N`.
+`prelude.sh search --interaction-id <the-id-from-start> --query "..." --result-count N`.
 
 ### 4. Verify in live source — do this before answering
 
@@ -211,7 +224,7 @@ Read the cited range.
 **Report what you verified** (same batched `use` call or a second one):
 
 ```bash
-bash /abs/path/prelude.sh use --interaction-id "$iid" \
+bash /abs/path/prelude.sh use --interaction-id <the-id-from-start> \
   --source "path/File.java" --source "path/Other.java" --agreement agreed
 ```
 
@@ -228,7 +241,7 @@ misdescribes the source it documents** (not a gap, not a newer-than-the-wiki
 change), report it so Prelude can self-heal the page on its next nightly pass:
 
 ```bash
-bash /abs/path/prelude.sh conflict --interaction-id "$iid" \
+bash /abs/path/prelude.sh conflict --interaction-id <the-id-from-start> \
   --page "<page-id>" \
   --claim "<the wrong statement the wiki makes>" \
   --source-truth "<what the source actually shows>" \
@@ -250,7 +263,7 @@ Then close the interaction (**once per user message**; if you cannot run
 tools after answering, run finish immediately BEFORE returning the answer):
 
 ```bash
-bash /abs/path/prelude.sh finish --interaction-id "$iid" \
+bash /abs/path/prelude.sh finish --interaction-id <the-id-from-start> \
   --outcome completed --context-assisted yes
 ```
 

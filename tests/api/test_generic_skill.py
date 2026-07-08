@@ -1042,7 +1042,7 @@ class TestPerKeyLayout:
             (state / f"sync-{KEY_A}.json").read_text())["default_key"] \
             == KEY_A
 
-    async def test_zip_ships_gitignore_and_version_2_3_1(self, client):
+    async def test_zip_ships_gitignore_and_version_2_3_2(self, client):
         """(g) The package grew a 4th file: prelude/.gitignore covering the
         runtime dirs — and config.env declares skill version 2.3.0."""
         r = await client.get("/api/wiki/skill-package-generic",
@@ -1054,7 +1054,7 @@ class TestPerKeyLayout:
         assert ".prelude-state/" in lines
         assert "pages/" in lines
         cfg = _cfg_map(_unzip_config(r.content))
-        assert cfg["PRELUDE_SKILL_VERSION"] == "2.3.1"
+        assert cfg["PRELUDE_SKILL_VERSION"] == "2.3.2"
 
     async def test_offline_bindings_serve_exact_identity_hits_only(
             self, client, stub_server, tmp_path, home):
