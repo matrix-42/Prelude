@@ -35,6 +35,29 @@ function fmtTs(ts: string | null | undefined): string {
   return isNaN(d.getTime()) ? ts : d.toLocaleString();
 }
 
+// "type__owner__repo__b-hex__lang" → "owner/repo"; "__global__" → "global".
+function repoLabel(key: string | null | undefined): string {
+  if (!key) return '—';
+  if (key === '__global__') return 'global';
+  const parts = key.split('__');
+  return parts.length >= 3 ? `${parts[1]}/${parts[2]}` : key;
+}
+
+const JOB_STATUS_PILL: Record<string, string> = {
+  RATE_LIMITED: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300',
+  FAILED: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300',
+  CANCELLED: 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400',
+};
+
+function statusPill(status: string) {
+  const cls = JOB_STATUS_PILL[status] ?? JOB_STATUS_PILL.CANCELLED;
+  return (
+    <span className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold tracking-wide ${cls}`}>
+      {status}
+    </span>
+  );
+}
+
 interface Headline {
   available_wikis: number;
   active_installations: number;
@@ -405,23 +428,24 @@ export default function StatsPage() {
             {problemJobs.length === 0 ? (
               <p className="text-sm text-gray-500">No failed, rate-limited or cancelled jobs in the last 50.</p>
             ) : (
-              <ul className="space-y-2 text-sm">
+              <ul className="text-sm">
                 {problemJobs.map((j) => (
-                  <li key={j.job_id} className="border-b border-gray-100 dark:border-gray-800 pb-1">
-                    <div className="flex justify-between gap-2">
-                      <span className="font-mono text-xs">{j.job_id.slice(0, 8)}</span>
-                      <span>{j.job_type}</span>
-                      <span className={
-                        j.status === 'RATE_LIMITED'
-                          ? 'text-amber-600 dark:text-amber-400'
-                          : j.status === 'FAILED'
-                            ? 'text-red-600 dark:text-red-400'
-                            : 'text-gray-500'
-                      }>{j.status}</span>
-                      <span className="text-gray-500">{fmtTs(j.created_at)}</span>
+                  <li key={j.job_id}
+                      className="border-b border-gray-100 py-1.5 first:pt-0 last:border-b-0 last:pb-0 dark:border-gray-800">
+                    <div className="grid grid-cols-[4.5rem_minmax(0,1fr)_7.5rem_11rem] items-baseline gap-x-3">
+                      <span className="font-mono text-xs text-gray-500" title={j.job_id}>
+                        {j.job_id.slice(0, 8)}
+                      </span>
+                      <span className="truncate font-medium">{j.job_type}</span>
+                      <span>{statusPill(j.status)}</span>
+                      <span className="text-right text-xs tabular-nums text-gray-500">
+                        {fmtTs(j.created_at)}
+                      </span>
                     </div>
-                    <div className="truncate text-xs text-gray-500" title={j.error ?? ''}>
-                      {(j.repo_key ?? '').replace(/^.*__([^_]+__[^_]+)__.*$/, '$1')} — {j.error ? j.error.slice(0, 140) : 'no error detail'}
+                    <div className="truncate pl-[5.25rem] text-xs text-gray-500" title={j.error ?? ''}>
+                      <span className="font-mono">{repoLabel(j.repo_key)}</span>
+                      {' — '}
+                      {j.error ? j.error.slice(0, 140) : 'no error detail'}
                     </div>
                   </li>
                 ))}
