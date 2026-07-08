@@ -19,6 +19,8 @@ interface ActivityTableProps<T> {
   error?: string | null;
   emptyText?: string;
   testid?: string;
+  /** Collapse to this many rows with a Show-all toggle. Default 10; 0 = no cap. */
+  initialLimit?: number;
 }
 
 /**
@@ -28,8 +30,11 @@ interface ActivityTableProps<T> {
  */
 export function ActivityTable<T>({
   columns, rows, getRowKey, onRowClick, isLoading, error,
-  emptyText = 'Nothing yet.', testid,
+  emptyText = 'Nothing yet.', testid, initialLimit = 10,
 }: ActivityTableProps<T>) {
+  const [expanded, setExpanded] = React.useState(false);
+  const capped = initialLimit > 0 && !expanded && rows.length > initialLimit;
+  const visible = capped ? rows.slice(0, initialLimit) : rows;
   return (
     <div className="space-y-3" data-testid={testid}>
       {error && (
@@ -55,7 +60,7 @@ export function ActivityTable<T>({
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-              {rows.map((row, i) => (
+              {visible.map((row, i) => (
                 <tr
                   key={getRowKey(row, i)}
                   onClick={onRowClick ? () => onRowClick(row) : undefined}
@@ -75,6 +80,17 @@ export function ActivityTable<T>({
               ))}
             </tbody>
           </table>
+          {(capped || (expanded && rows.length > initialLimit)) && (
+            <button
+              type="button"
+              onClick={() => setExpanded(v => !v)}
+              className="w-full border-t border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/50 px-3 py-2 text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
+            >
+              {capped
+                ? `Show all ${rows.length} ↓  (showing ${initialLimit})`
+                : 'Show less ↑'}
+            </button>
+          )}
         </div>
       )}
     </div>

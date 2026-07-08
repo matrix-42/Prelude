@@ -35,6 +35,25 @@ function fmtTs(ts: string | null | undefined): string {
   return isNaN(d.getTime()) ? ts : d.toLocaleString();
 }
 
+// Partial masking for observed git identities (privacy): keep enough to
+// recognize a teammate, hide the rest. "Jane Doe" → "Ja••", "jane" → "j••".
+function maskName(name: string | null | undefined): string {
+  if (!name) return '—';
+  return name.trim().split(/\s+/).map(w =>
+    w.length <= 1 ? w : w.slice(0, Math.min(2, w.length - 1)) + '••'
+  ).join(' ');
+}
+
+// "jane.doe@corp.com" → "ja••@corp.com" (local part masked, domain kept).
+function maskEmail(email: string | null | undefined): string {
+  if (!email) return '—';
+  const at = email.indexOf('@');
+  if (at < 0) return maskName(email);
+  const local = email.slice(0, at), domain = email.slice(at);
+  const keep = local.slice(0, Math.min(2, local.length));
+  return `${keep}••${domain}`;
+}
+
 // "type__owner__repo__b-hex__lang" → "owner/repo"; "__global__" → "global".
 function repoLabel(key: string | null | undefined): string {
   if (!key) return '—';
@@ -463,8 +482,8 @@ export default function StatsPage() {
             <ActivityTable
               testid="actors-table"
               columns={[
-                { key: 'git_name', header: 'Name', render: (r) => r.git_name ?? '—' },
-                { key: 'git_email', header: 'Email', render: (r) => r.git_email ?? '—' },
+                { key: 'git_name', header: 'Name', render: (r) => maskName(r.git_name) },
+                { key: 'git_email', header: 'Email', render: (r) => maskEmail(r.git_email) },
                 { key: 'interactions', header: 'Interactions' },
                 { key: 'repos', header: 'Wikis used' },
                 { key: 'last_seen', header: 'Last active',
