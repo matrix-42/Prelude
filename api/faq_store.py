@@ -235,10 +235,12 @@ class FaqConfig:
     demote_after_failed_regens: int = 2
     # publish — Route 2 (relative top-up)
     topup_enabled: bool = True
-    topup_floor_freshness: float = 3.0
+    # 3.0 minus one night's decay: a prior-day single ask reads ~2.93 at the
+    # nightly run and must still qualify (§8: one genuine ask admits).
+    topup_floor_freshness: float = 2.9
     topup_floor_uniq_sessions: int = 1
-    topup_max_per_run: int = 15
-    topup_retry_cooldown_days: int = 1
+    topup_max_per_run: int = 5
+    topup_retry_cooldown_days: int = 7
     # intake
     max_new_per_repo_per_run: int = 200
     max_new_global_per_run: int = 2000
@@ -266,7 +268,10 @@ class FaqConfig:
     # retention
     merge_decisions_days: int = 180
     faq_runs_keep: int = 400
-    latent_ttl_days: int = 60
+    # ≥ lookback_days: the age TTL never archives a cluster whose asks are
+    # still inside the 100d ranking window (numeric caps may still evict
+    # weakest-first under overflow).
+    latent_ttl_days: int = 100
     archived_ttl_days: int = 365
     variants_per_cluster: int = 100
     intake_ledger_days: int = 100
