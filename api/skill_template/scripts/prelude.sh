@@ -44,6 +44,15 @@ OUTBOX_DIR="$STATE_DIR/outbox"
 # silently clobbered by the sourced assignment — found in real-env e2e C3).
 _ENV_ANALYTICS_ENABLED="${PRELUDE_ANALYTICS_ENABLED:-}"
 
+# Same clobber problem for the wiki identity: the GENERIC package ships these
+# as EMPTY assignments in config.env, and the agent binds a wiki at runtime by
+# exporting them (SKILL.md Step 0d) — sourcing would silently wipe that
+# binding. Caller env wins over config for the whole identity set.
+_ENV_DEFAULT_KEY="${PRELUDE_DEFAULT_KEY:-}"
+_ENV_REPO="${PRELUDE_REPO:-}"
+_ENV_BRANCH="${PRELUDE_BRANCH:-}"
+_ENV_SUBFOLDER="${PRELUDE_SUBFOLDER:-}"
+
 CONFIG_FILE="$SKILL_DIR/config.env"
 if [ -f "$CONFIG_FILE" ]; then
     # shellcheck disable=SC1090
@@ -51,8 +60,12 @@ if [ -f "$CONFIG_FILE" ]; then
 fi
 
 PRELUDE_SOURCE="${PRELUDE_SOURCE:-http://localhost:8001}"
-PRELUDE_SKILL_VERSION="${PRELUDE_SKILL_VERSION:-2.1.3}"
+PRELUDE_SKILL_VERSION="${PRELUDE_SKILL_VERSION:-2.2.0}"
 PRELUDE_ANALYTICS_ENABLED="${_ENV_ANALYTICS_ENABLED:-${PRELUDE_ANALYTICS_ENABLED:-1}}"
+PRELUDE_DEFAULT_KEY="${_ENV_DEFAULT_KEY:-${PRELUDE_DEFAULT_KEY:-}}"
+PRELUDE_REPO="${_ENV_REPO:-${PRELUDE_REPO:-}}"
+PRELUDE_BRANCH="${_ENV_BRANCH:-${PRELUDE_BRANCH:-}}"
+PRELUDE_SUBFOLDER="${_ENV_SUBFOLDER:-${PRELUDE_SUBFOLDER:-}}"
 PRELUDE_ANALYTICS_CONNECT_TIMEOUT_SECONDS="${PRELUDE_ANALYTICS_CONNECT_TIMEOUT_SECONDS:-1}"
 PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS="${PRELUDE_ANALYTICS_TOTAL_TIMEOUT_SECONDS:-2}"
 PRELUDE_SESSION_IDLE_MINUTES="${PRELUDE_SESSION_IDLE_MINUTES:-120}"
@@ -398,8 +411,49 @@ queue_event() {
 # ---------------------------------------------------------------------------
 
 usage() {
-    err "usage: prelude.sh start|sync|use|search|conflict|finish|flush [options]  (see SKILL.md)"
+    err "usage: prelude.sh start|sync|list|use|search|conflict|finish|flush [options]  (see SKILL.md)"
     exit 2
+}
+
+
+# ---------------------------------------------------------------------------
+# list — print the server's full wiki catalog (generic-skill resolution).
+# Pure mechanics: fetching and printing only. WHICH wiki applies is the
+# AGENT's judgment, made locally per SKILL.md Step 0 (git remote + branch +
+# working-path vs subfolder). Never sends local context to the server.
+# ---------------------------------------------------------------------------
+cmd_list() {
+    if ! have_curl || ! have_python; then
+        err "list: curl/python3 required"
+        exit 1
+    fi
+    local base="${PRELUDE_SOURCE%/}"
+    local out
+    out="$(curl -sf --max-time 15 "$base/api/wiki/lookup/list" 2>/dev/null)" || {
+        err "list: cannot reach $base (offline?)"
+        exit 1
+    }
+    printf '%s' "$out" | python3 -c '
+import json, sys
+wikis = json.load(sys.stdin).get("wikis", [])
+if not wikis:
+    print("NO WIKIS on this server yet — onboard one first.")
+    sys.exit(0)
+print(f"{len(wikis)} wiki(s) on the server:")
+for w in sorted(wikis, key=lambda x: (x.get("repo_type") or "",
+                                      x.get("owner") or "",
+                                      x.get("repo") or "",
+                                      x.get("branch") or "",
+                                      x.get("subfolder") or "")):
+    # subfolder is three-valued: "" = whole repo, "path" = scoped,
+    # null = metadata unreadable (never auto-match) — pass through as-is.
+    print(json.dumps({
+        "repo_type": w.get("repo_type"), "owner": w.get("owner"),
+        "repo": w.get("repo"), "branch": w.get("branch"),
+        "subfolder": w.get("subfolder"),
+        "language": w.get("language"), "key": w.get("key"),
+    }, ensure_ascii=False))
+'
 }
 
 
@@ -626,14 +680,33 @@ have_usable_cache() {
 fallback_or_fail() {
     local reason="$1"
     if have_usable_cache; then
-        local stale_hint="(unknown)"
+        # The stale cache is a lifeline ONLY for the SAME wiki. On a generic
+        # install, pages/ may belong to the previously bound wiki — if this
+        # (failed) pull was for a different one, serving the cache would
+        # answer from the wrong repo (codex generic-skill review round 2).
+        local last_key="" last_source="" same=1
         if [ -f "$SYNC_STATE_FILE" ]; then
-            stale_hint="$(awk -F'"' '/"last_pulled"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '?')"
+            last_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+            last_source="$(awk -F'"' '/"source"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
         fi
-        warn "$reason"
-        warn "Using stale local cache from $stale_hint — upstream was unavailable."
-        SYNC_OUTCOME="stale_cache"
-        return 0
+        case "$PRELUDE_SOURCE" in
+            file://*) [ "$last_source" = "$PRELUDE_SOURCE" ] || same=0 ;;
+            *) { [ -n "${DEFAULT_KEY:-}" ] && [ "$last_key" = "$DEFAULT_KEY" ]; } || same=0 ;;
+        esac
+        if [ $same -eq 1 ]; then
+            local stale_hint="(unknown)"
+            if [ -f "$SYNC_STATE_FILE" ]; then
+                stale_hint="$(awk -F'"' '/"last_pulled"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '?')"
+            fi
+            warn "$reason"
+            warn "Using stale local cache from $stale_hint — upstream was unavailable."
+            SYNC_OUTCOME="stale_cache"
+            return 0
+        fi
+        err "$reason"
+        err "Local cache belongs to a different wiki (${last_key:-no key recorded}) — not usable here."
+        SYNC_OUTCOME="failed_no_cache"
+        return 1
     fi
     err "$reason"
     err "No local cache to fall back to — skill will run without pre-generated context."
@@ -642,12 +715,28 @@ fallback_or_fail() {
 }
 
 resolve_key() {
+    # RESOLVE_REFUSED=1 marks identity-level refusals (unbound generic install
+    # / cache bound to a different wiki) — callers must NOT fall back to the
+    # local stale cache then, because pages/ belongs to some other wiki.
+    RESOLVE_REFUSED=0
     if [ -n "${PRELUDE_DEFAULT_KEY:-}" ]; then
         DEFAULT_KEY="$PRELUDE_DEFAULT_KEY"
         return 0
     fi
     local cached_key=""
     if [ -z "${PRELUDE_REPO:-}" ] || [ -z "${PRELUDE_BRANCH:-}" ]; then
+        # GENERIC install (config identity entirely empty): the cached key is
+        # whatever wiki the PREVIOUS interaction bound — reusing it for an
+        # unknown target would silently answer from the wrong wiki. Refuse and
+        # demand a Step-0 binding instead (never guess).
+        if [ -z "${PRELUDE_OWNER:-}" ] && [ -z "${PRELUDE_REPO_TYPE:-}" ] \
+            && [ -z "${PRELUDE_LANGUAGE:-}" ]; then
+            err "generic skill: no wiki bound for this call."
+            err "Resolve the target wiki first (SKILL.md Step 0) and export"
+            err "PRELUDE_DEFAULT_KEY (or PRELUDE_REPO + PRELUDE_BRANCH)."
+            RESOLVE_REFUSED=1
+            return 1
+        fi
         if [ -f "$SYNC_STATE_FILE" ]; then
             cached_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
         fi
@@ -676,28 +765,59 @@ resolve_key() {
     resolved="$(curl -sf --max-time 10 $CORR_ARGS "$resolve_url" 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin)['key'])" 2>/dev/null || echo '')"
     if [ -n "$resolved" ]; then
         DEFAULT_KEY="$resolved"
+        # Record WHICH identity this key was resolved from — the offline
+        # fallback below may only reuse the key for the SAME identity (a
+        # generic install rebinding to another repo must not inherit it).
         if [ -f "$SYNC_STATE_FILE" ]; then
             python3 -c "
 import json, sys
 with open(sys.argv[1]) as f:
     d = json.load(f)
 d['default_key'] = sys.argv[2]
+d['bound_repo'] = sys.argv[3]
+d['bound_branch'] = sys.argv[4]
+d['bound_subfolder'] = sys.argv[5]
 with open(sys.argv[1], 'w') as f:
     json.dump(d, f, indent=2)
-" "$SYNC_STATE_FILE" "$resolved" 2>/dev/null || true
+" "$SYNC_STATE_FILE" "$resolved" "$PRELUDE_REPO" "$PRELUDE_BRANCH" "${PRELUDE_SUBFOLDER:-}" 2>/dev/null || true
         else
             ensure_state_dir
-            printf '{"default_key":"%s","last_pulled":"never"}\n' "$resolved" > "$SYNC_STATE_FILE"
+            # ONE FIELD PER LINE — the awk -F'"' readers key on the field name
+            # per line; a squeezed single-line object would make every lookup
+            # return the first string (codex generic-skill review round 2).
+            printf '{\n  "default_key": "%s",\n  "bound_repo": "%s",\n  "bound_branch": "%s",\n  "bound_subfolder": "%s",\n  "last_pulled": "never"\n}\n' \
+                "$resolved" "$PRELUDE_REPO" "$PRELUDE_BRANCH" "${PRELUDE_SUBFOLDER:-}" > "$SYNC_STATE_FILE"
         fi
         return 0
     fi
+    local cached_repo="" cached_branch="" cached_sub=""
     if [ -f "$SYNC_STATE_FILE" ]; then
         cached_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        cached_repo="$(awk -F'"' '/"bound_repo"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        cached_branch="$(awk -F'"' '/"bound_branch"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        cached_sub="$(awk -F'"' '/"bound_subfolder"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
     fi
     if [ -n "$cached_key" ]; then
-        warn "resolve endpoint unreachable — using cached key: $cached_key"
-        DEFAULT_KEY="$cached_key"
-        return 0
+        # Offline fallback ONLY for the identity the key was resolved from.
+        # Legacy state files (no bound_* fields) predate runtime binding: they
+        # were written by a config-bound install whose identity never changes,
+        # so allow them ONLY when the identity came from config.env rather
+        # than a runtime export (codex generic-skill review, finding 2).
+        if [ "$cached_repo" = "$PRELUDE_REPO" ] && [ "$cached_branch" = "$PRELUDE_BRANCH" ] \
+            && [ "$cached_sub" = "${PRELUDE_SUBFOLDER:-}" ]; then
+            warn "resolve endpoint unreachable — using cached key: $cached_key"
+            DEFAULT_KEY="$cached_key"
+            return 0
+        fi
+        if [ -z "$cached_repo$cached_branch$cached_sub" ] && [ -z "${_ENV_REPO:-}${_ENV_BRANCH:-}" ]; then
+            warn "resolve endpoint unreachable — using cached key (legacy state): $cached_key"
+            DEFAULT_KEY="$cached_key"
+            return 0
+        fi
+        err "Could not resolve '$PRELUDE_REPO'@'$PRELUDE_BRANCH': server offline and the"
+        err "cached key belongs to a different wiki ($cached_key) — refusing to guess."
+        RESOLVE_REFUSED=1
+        return 1
     fi
     err "Could not resolve wiki key: server offline and no cached key."
     return 1
@@ -721,11 +841,33 @@ write_sync_state() {
     # requires each field on its own line (a squeezed line would make $4 the
     # wrong value), exactly like the original sync.sh format.
     ensure_state_dir
+    # Preserve the bound_* identity trail (written by resolve_key) across the
+    # pull's state rewrite — but ONLY when the key is unchanged: a rebind to a
+    # different wiki must not inherit the previous identity (the offline
+    # fallback compares against these fields).
+    local _keep_bound=""
+    local _new_key
+    _new_key="$(printf '%s\n' "$1" | awk -F'"' '/"default_key"/ {print $4; exit}' 2>/dev/null || echo '')"
+    if [ -n "$_new_key" ] && [ -f "$SYNC_STATE_FILE" ]; then
+        local _old_key _br _bb _bs
+        _old_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        if [ "$_old_key" = "$_new_key" ]; then
+            _br="$(awk -F'"' '/"bound_repo"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+            _bb="$(awk -F'"' '/"bound_branch"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+            _bs="$(awk -F'"' '/"bound_subfolder"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+            if [ -n "$_br$_bb$_bs" ]; then
+                _keep_bound="  \"bound_repo\": \"$_br\",
+  \"bound_branch\": \"$_bb\",
+  \"bound_subfolder\": \"$_bs\",
+"
+            fi
+        fi
+    fi
     cat >"$SYNC_STATE_FILE" <<EOF
 {
   "source": "$PRELUDE_SOURCE",
 $1
-  "pages_count": $SYNC_PAGES,
+${_keep_bound}  "pages_count": $SYNC_PAGES,
   "branch": "$REPO_BRANCH",
   "last_pulled": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
@@ -748,12 +890,15 @@ pull_file_source() {
     fi
     local src_sig
     src_sig="$(stat -f '%m:%z' "$sig_file" 2>/dev/null || stat -c '%Y:%s' "$sig_file")"
-    local last_sig=""
+    local last_sig="" last_source=""
     if [ -f "$SYNC_STATE_FILE" ]; then
         last_sig="$(awk -F'"' '/"source_sig"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        last_source="$(awk -F'"' '/"source"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
     fi
     SYNC_SIG="$src_sig"   # visible to telemetry even on the no-change path
-    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && have_usable_cache; then
+    # Same-wiki guard: for file:// the identity IS the source path — a mtime:size
+    # signature can collide across two different wikis.
+    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && [ "$last_source" = "$PRELUDE_SOURCE" ] && have_usable_cache; then
         log "up to date (source unchanged: $src_sig)"
         SYNC_OUTCOME="no_change"
         return 0
@@ -857,12 +1002,16 @@ print(m.get('revision') or m.get('generated_at') or '')
                        || stat -c '%Y:%s' "$staging/manifest.json")"
         fi
     fi
-    local last_sig=""
+    local last_sig="" last_key=""
     if [ -f "$SYNC_STATE_FILE" ]; then
         last_sig="$(awk -F'"' '/"source_sig"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        last_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
     fi
     SYNC_SIG="$src_sig"   # visible to telemetry even on the no-change path
-    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && have_usable_cache; then
+    # no_change requires the SAME WIKI, not just the same signature: a generic
+    # install rebinding to another wiki must refresh even when both wikis
+    # happen to share a signature (codex generic-skill review, finding 2).
+    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && [ "$last_key" = "$key" ] && have_usable_cache; then
         log "up to date (sync signature (revision) unchanged: $src_sig)"
         SYNC_OUTCOME="no_change"
         return 0
@@ -951,12 +1100,15 @@ pull_http_source() {
     local src_sig
     src_sig="$(printf '%s' "$head" | awk 'BEGIN{IGNORECASE=1} /^(Last-Modified|ETag):/ {gsub(/\r/,""); print; exit}')"
     src_sig="${src_sig:-no-signature}"
-    local last_sig=""
+    local last_sig="" last_key=""
     if [ -f "$SYNC_STATE_FILE" ]; then
         last_sig="$(awk -F'"' '/"source_sig"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        last_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
     fi
     SYNC_SIG="$src_sig"   # visible to telemetry even on the no-change path
-    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && have_usable_cache; then
+    # Same-wiki guard as pull_api_source: rebinding to another wiki must
+    # refresh even on a signature collision (e.g. both "no-signature").
+    if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && [ "$last_key" = "$DEFAULT_KEY" ] && have_usable_cache; then
         log "up to date (server signature unchanged: $src_sig)"
         SYNC_OUTCOME="no_change"
         return 0
@@ -1051,7 +1203,13 @@ cmd_sync() {
     local rc=0
     if ! resolve_key; then
         SYNC_OUTCOME="failed_no_cache"
-        have_usable_cache && SYNC_OUTCOME="stale_cache"
+        # The stale-cache lifeline only applies when the cache is FOR the
+        # requested wiki. When resolve REFUSED (unbound generic install, or
+        # the cache is bound to a different wiki), pages/ belongs to some
+        # other repo — offering it would answer from the wrong wiki.
+        if [ "${RESOLVE_REFUSED:-0}" != "1" ]; then
+            have_usable_cache && SYNC_OUTCOME="stale_cache"
+        fi
         rc=1
         [ "$SYNC_OUTCOME" = "stale_cache" ] && rc=0
     else
@@ -1068,7 +1226,9 @@ cmd_sync() {
     # FAQ-first banner (LIFE P3 finding: agents that skip SKILL.md step 3a
     # still read the atlas — put the redirect on their unavoidable path).
     # Injected idempotently into the LOCAL copy only; server files stay pure.
-    inject_faq_banner
+    # Skipped on an identity refusal: pages/ belongs to a different wiki and
+    # must not be touched (or legitimized) by this invocation.
+    [ "${RESOLVE_REFUSED:-0}" != "1" ] && inject_faq_banner
     if [ -n "$iid" ] && telemetry_enabled; then
         local dur=$(( ($(date +%s) - t0) * 1000 ))
         local detail="{\"sync_outcome\": $(json_str "${SYNC_OUTCOME:-failed_no_cache}"), \"pages_downloaded\": $SYNC_PAGES, \"pages_failed\": $SYNC_PAGES_FAILED, \"pages_available\": $SYNC_PAGES_AVAILABLE, \"source_signature\": $(json_str "$SYNC_SIG")}"
@@ -1132,12 +1292,21 @@ cmd_conflict() {
         warn "conflict: curl/python3 unavailable; skipping"
         return 0
     fi
-    # Identity: configured key → cached key from sync state → repo+branch
-    # (+subfolder — ALWAYS sent in fallback mode so a whole-repo and a
-    # subfolder wiki of the same repo+branch never both match).
+    # Identity: configured/bound key → repo+branch (+subfolder — ALWAYS sent
+    # in that mode so a whole-repo and a subfolder wiki of the same
+    # repo+branch never both match) → cached key from sync state. The cached
+    # key comes LAST and never for an unbound generic install: it may belong
+    # to the previously bound wiki (codex generic-skill review round 2).
     local key="${PRELUDE_DEFAULT_KEY:-}"
-    if [ -z "$key" ] && [ -f "$SYNC_STATE_FILE" ]; then
-        key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+    if [ -z "$key" ] && [ -z "${PRELUDE_REPO:-}${PRELUDE_BRANCH:-}" ]; then
+        if [ -z "${PRELUDE_OWNER:-}" ] && [ -z "${PRELUDE_REPO_TYPE:-}" ] \
+            && [ -z "${PRELUDE_LANGUAGE:-}" ]; then
+            warn "conflict: generic skill with no wiki bound (SKILL.md Step 0); skipping"
+            return 0
+        fi
+        if [ -f "$SYNC_STATE_FILE" ]; then
+            key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$SYNC_STATE_FILE" 2>/dev/null || echo '')"
+        fi
     fi
     if [ -z "$key" ] && { [ -z "${PRELUDE_REPO:-}" ] || [ -z "${PRELUDE_BRANCH:-}" ]; }; then
         warn "conflict: no wiki key and no PRELUDE_REPO/PRELUDE_BRANCH; skipping"
@@ -1217,6 +1386,7 @@ subcmd="$1"; shift
 case "$subcmd" in
     start)   cmd_start "$@" ;;
     sync)    cmd_sync "$@" ;;
+    list)    cmd_list "$@" ;;
     use)     cmd_use "$@" ;;
     conflict) cmd_conflict "$@" ;;
     search) cmd_search "$@" ;;

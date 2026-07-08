@@ -25,6 +25,63 @@ answer.**
 
 ## Procedure (follow this for EVERY relevant user message)
 
+### 0. Resolve WHICH wiki (only when this skill is not pre-bound)
+
+Check `config.env`: if `PRELUDE_DEFAULT_KEY` (or `PRELUDE_REPO` +
+`PRELUDE_BRANCH`) is filled in, this skill is PRE-BOUND to one wiki — skip
+this step entirely and go to step 1.
+
+If those are EMPTY, this is the GENERIC skill and you must resolve the
+target wiki yourself, locally, before anything else. The rule is: **be dumb
+but never wrong** — when anything is ambiguous, STOP and ask the user;
+never guess, never silently fall back.
+
+a. Get the catalog:
+   `bash /abs/path/to/prelude/scripts/prelude.sh list`
+   Each line is one wiki: repo_type/owner/repo/branch/subfolder/language.
+
+b. Determine the user's repository: prefer what the user explicitly said;
+   otherwise inspect the directory the user is working in (or asked about):
+   `git remote get-url origin` → derive owner/repo (strip `.git`, handle
+   ssh and https forms); `git rev-parse --abbrev-ref HEAD` → branch.
+   If the path is not a git repo and the user named none — ask.
+
+c. Match against the catalog, coarse to fine — only as fine as needed:
+   - Filter to entries whose owner/repo match the remote (case-insensitive).
+     ZERO entries → tell the user this repository has no wiki on Prelude
+     yet (suggest onboarding) — this is DIFFERENT from ambiguity; stop.
+   - Set aside entries with a `null` branch or subfolder FIRST: null means
+     the server could not read that wiki's metadata — such an entry is
+     NEVER auto-picked (null is not "" and matches nothing). If, after the
+     rules below, the auto-pick would rest on ignoring a set-aside entry
+     that plausibly matches, ask instead — mention it.
+   - If exactly ONE entry remains → use it. Done — no further checks.
+     If its branch differs from the user's current branch (or its scope
+     from the working path), still use it — one wiki for the repo is an
+     unambiguous pick — but SAY the difference in the one-line statement
+     of 0d (e.g. "using the main wiki; you are on feature-x").
+   - Multiple entries: filter by branch, EXACT match only. No entry for
+     the current branch → list the branches that DO have wikis and ask;
+     NEVER substitute another branch.
+   - Still multiple (same branch, different `subfolder` scopes): compare
+     the user's working path (relative to the repo root) against each
+     entry's `subfolder` using longest boundary-prefix match — path
+     `src/api/x` matches scope `src/api` but NOT `src/api2`; the
+     whole-repo entry (`subfolder` empty) matches everything at lowest
+     priority. Unique winner → use it. Tie or nothing beyond whole-repo
+     while the user is clearly asking about a scoped area → ask.
+
+d. Bind by the chosen entry's exact `key` — run every subsequent
+   prelude.sh command in this interaction with it exported (plus the
+   identity fields, which enrich telemetry):
+   `PRELUDE_DEFAULT_KEY=<key> PRELUDE_REPO=<repo> PRELUDE_BRANCH=<branch> \
+    PRELUDE_SUBFOLDER=<sub> PRELUDE_OWNER=<owner> PRELUDE_REPO_TYPE=<type> \
+    PRELUDE_LANGUAGE=<lang> bash .../prelude.sh sync --interaction-id "$iid"`
+   The key is exact — two owners can have same-named repos, so never bind
+   by repo/branch alone when you already hold the key. State the chosen
+   wiki in one line to the user before answering, so a wrong pick is
+   immediately visible.
+
 ### 1. Start an interaction (every question, including follow-ups)
 
 **Every relevant user message starts a NEW interaction** — even a follow-up
@@ -56,10 +113,13 @@ skipped. Semantics:
   exists under `pages/`. It may be stale, but it is still the best
   pre-generated answer source — **use it**. Note the staleness in your answer
   if the user asks about very recent changes.
-- **Exit 1** — no usable cache at all. Skip to step 5 (pure source-code
-  analysis) and mention the Prelude context isn't available.
+- **Exit 1** — no usable cache FOR THIS WIKI. Do NOT read `pages/` even if
+  it exists — on a generic install it may hold a previously bound wiki's
+  pages (the error output says so when that is the case). Skip to step 5
+  (pure source-code analysis) and mention the Prelude context isn't
+  available.
 
-Always proceed to step 3 as long as `pages/index.md` exists.
+On exit 0, proceed to step 3 (`pages/index.md` will exist).
 
 ### 3. FAQ index FIRST, then the atlas
 

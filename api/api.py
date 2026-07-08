@@ -1,6 +1,7 @@
 import io
 import os
 import logging
+import re
 import zipfile
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -3098,6 +3099,42 @@ async def wiki_pages_zip(key: str):
     )
 
 
+# config.env is SOURCED by bash on the agent's machine — a server_url like
+# `http://h; rm -rf ~` would execute on every skill command. Whitelist, don't
+# escape: plain http(s), host/port/path characters only, no shell metachars,
+# no whitespace, no query/fragment (codex generic-skill review, finding 3).
+_SKILL_SERVER_URL_RE = re.compile(r"^https?://[A-Za-z0-9._~%\-:/\[\]]+$")
+
+
+def _validate_skill_server_url(server_url: str) -> str:
+    server_url = server_url.strip().rstrip("/")
+    if len(server_url) > 500 or not _SKILL_SERVER_URL_RE.match(server_url):
+        raise HTTPException(
+            status_code=400,
+            detail="server_url must be a plain http(s) base URL "
+                   "(no spaces, quotes, or shell metacharacters)",
+        )
+    return server_url
+
+
+def _skill_config_fill(value: str) -> str:
+    """Escape a value for the single-quoted assignments in config.env.
+
+    config.env is SOURCED by bash on the agent's machine; branch/subfolder
+    names are user-controlled at onboarding and may contain shell
+    metacharacters. Single-quoting in the template plus this escape keeps
+    them pure data; control characters are refused outright (they could
+    break the line-oriented format or smuggle new lines past the quoting).
+    """
+    value = value or ""
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in value):
+        raise HTTPException(
+            status_code=400,
+            detail="control characters are not allowed in skill package fields",
+        )
+    return value.replace("'", "'\\''")
+
+
 @app.get("/api/wiki/skill-package/{key}")
 async def wiki_skill_package(
     key: str,
@@ -3121,7 +3158,7 @@ async def wiki_skill_package(
     rt, ow, rp, _bid, lg = p5
 
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    server_url = server_url.rstrip("/")
+    server_url = _validate_skill_server_url(server_url)
 
     # Render config.env from template
     config_template_path = os.path.join(_SKILL_TEMPLATE_DIR, "config.env")
@@ -3137,14 +3174,14 @@ async def wiki_skill_package(
     subfolder = _ws.subfolder_for_key(key)
     config_rendered = (
         config_content
-        .replace("{{SERVER_URL}}", server_url)
-        .replace("{{KEY}}", key)
-        .replace("{{REPO}}", rp)
-        .replace("{{BRANCH}}", branch or "")
-        .replace("{{SUBFOLDER}}", subfolder)
-        .replace("{{OWNER}}", ow)
-        .replace("{{REPO_TYPE}}", rt)
-        .replace("{{LANGUAGE}}", lg)
+        .replace("{{SERVER_URL}}", _skill_config_fill(server_url))
+        .replace("{{KEY}}", _skill_config_fill(key))
+        .replace("{{REPO}}", _skill_config_fill(rp))
+        .replace("{{BRANCH}}", _skill_config_fill(branch or ""))
+        .replace("{{SUBFOLDER}}", _skill_config_fill(subfolder))
+        .replace("{{OWNER}}", _skill_config_fill(ow))
+        .replace("{{REPO_TYPE}}", _skill_config_fill(rt))
+        .replace("{{LANGUAGE}}", _skill_config_fill(lg))
         .replace("{{TIMESTAMP}}", timestamp)
     )
 
@@ -3184,6 +3221,71 @@ async def wiki_skill_package(
         buf,
         media_type="application/zip",
         headers={"Content-Disposition": "attachment; filename=prelude-skill.zip"},
+    )
+
+
+@app.get("/api/wiki/skill-package-generic")
+async def wiki_skill_package_generic(
+    request: Request,
+    server_url: str = Query(..., description="Base URL agents will use to reach this server"),
+):
+    """Repo-UNBOUND skill ZIP (generic skill).
+
+    Same SKILL.md + prelude.sh as the repo-level package (single shared
+    template — user DRY decision); config.env carries ONLY the server URL.
+    All repo-identity fields stay empty, which SKILL.md Step 0 detects and
+    resolves at runtime: the agent pulls the catalog (`prelude.sh list`)
+    and matches git remote + branch + working-path LOCALLY (never sends
+    local context to the server), asking the user on any ambiguity.
+    """
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    server_url = _validate_skill_server_url(server_url)
+
+    config_template_path = os.path.join(_SKILL_TEMPLATE_DIR, "config.env")
+    skill_md_path = os.path.join(_SKILL_TEMPLATE_DIR, "SKILL.md")
+    prelude_sh_path = os.path.join(_SKILL_TEMPLATE_DIR, "scripts", "prelude.sh")
+    try:
+        with open(config_template_path, encoding="utf-8") as f:
+            config_content = f.read()
+        with open(skill_md_path, encoding="utf-8") as f:
+            skill_md_content = f.read()
+        with open(prelude_sh_path, encoding="utf-8") as f:
+            prelude_sh_content = f.read()
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"skill template missing: {e}")
+
+    config_rendered = (
+        config_content
+        .replace("{{SERVER_URL}}", _skill_config_fill(server_url))
+        .replace("{{KEY}}", "")
+        .replace("{{REPO}}", "")
+        .replace("{{BRANCH}}", "")
+        .replace("{{SUBFOLDER}}", "")
+        .replace("{{OWNER}}", "")
+        .replace("{{REPO_TYPE}}", "")
+        .replace("{{LANGUAGE}}", "")
+        .replace("{{TIMESTAMP}}", timestamp)
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("prelude/SKILL.md", skill_md_content)
+        zf.writestr("prelude/config.env", config_rendered)
+        info = zipfile.ZipInfo("prelude/scripts/prelude.sh")
+        info.external_attr = 0o755 << 16
+        zf.writestr(info, prelude_sh_content)
+    buf.seek(0)
+
+    from api import analytics as _an
+    await _an.record(event_type=_an.E.PACKAGE_DOWNLOADED, request=request,
+                     repo_key=None, outcome="ok",
+                     detail={"flavor": "generic"},
+                     bytes_value=buf.getbuffer().nbytes)
+
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": "attachment; filename=prelude-skill-generic.zip"},
     )
 
 

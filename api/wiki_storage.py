@@ -1352,20 +1352,53 @@ def list_all_wikis() -> List[Dict[str, Any]]:
         rt, ow, rp, bid, lg = p5
         if "." in lg:  # skip archive/backup dirs
             continue
-        # Recover the human-readable branch from generation.yaml when present.
+        # Recover the human-readable branch AND the subfolder scope from
+        # generation.yaml. subfolder is exposed (generic-skill support) so a
+        # local agent can match its working path to the right scope — it is
+        # otherwise baked opaquely into branch_id and unrecoverable by the
+        # client. Three-valued: '' = confirmed whole-repo (parsed yaml with no
+        # subfolder, or a pre-subfolder manifest-only wiki — whole-repo by
+        # construction); None = metadata UNREADABLE — clients must never
+        # auto-match such an entry (fail-open-as-whole-repo would let a
+        # corrupt scoped wiki shadow the real whole-repo one).
         branch_name: Optional[str] = None
+        subfolder: Optional[str] = ""
         try:
             import yaml as _yaml
             gen_path = os.path.join(full, "generation.yaml")
             if os.path.isfile(gen_path):
                 with open(gen_path, encoding="utf-8") as _f:
-                    gen = _yaml.safe_load(_f) or {}
-                branch_name = (
-                    (gen.get("init") or {}).get("branch")
-                    or (gen.get("git") or {}).get("branch")
-                )
+                    gen = _yaml.safe_load(_f)
+                # Structural validation, not just parseability: a yaml that
+                # parses to the wrong SHAPE (top-level list, init as a list,
+                # subfolder as 0/list/dict) is corrupt metadata and must land
+                # on the None/None path, never fail open as whole-repo.
+                if gen is None:
+                    gen = {}
+                if not isinstance(gen, dict):
+                    raise ValueError("generation.yaml is not a mapping")
+                _init = gen.get("init")
+                if _init is None:
+                    _init = {}
+                if not isinstance(_init, dict):
+                    raise ValueError("init is not a mapping")
+                _git = gen.get("git")
+                if _git is None:
+                    _git = {}
+                if not isinstance(_git, dict):
+                    raise ValueError("git is not a mapping")
+                _b = _init.get("branch") or _git.get("branch")
+                branch_name = _b if isinstance(_b, str) and _b else None
+                _sf = _init.get("subfolder")
+                if _sf in (None, ""):
+                    subfolder = ""
+                elif isinstance(_sf, str):
+                    subfolder = _sf
+                else:
+                    raise ValueError("subfolder is not a string")
         except Exception:
-            pass
+            branch_name = None
+            subfolder = None
         wikis.append({
             "key": entry,
             "repo_type": rt,
@@ -1374,6 +1407,7 @@ def list_all_wikis() -> List[Dict[str, Any]]:
             "language": lg,
             "branch_id": bid,
             "branch": branch_name,
+            "subfolder": subfolder,
             "multi_module": True,
         })
     return wikis
