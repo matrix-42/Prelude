@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from api import wiki_prompts
 from api.faq_store import utc_now, utc_now_iso, FaqConfig, FAQStore
-from api.git_log import read_file_at_commit
+from api.git_log import read_file_at_commit, resolve_basenames_at_commit
 from api.job_model import now_aware
 from api.jobs.stale_update import _shrink_guard
 from api.wiki_llm import call_llm
@@ -68,6 +68,59 @@ def faq_page_relpath(slug: str) -> str:
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Pre-gate citation repair (user decision 2026-07-08): the model sometimes
+# cites a bare filename (`Foo.java:12`) instead of the repo-relative path
+# (`src/.../Foo.java:12`). The file is real; only the path is incomplete, and
+# the consuming agent resolves it anyway — so repair it ONCE (bare → unique
+# full path) before the gate, then let the page through. Ambiguous or absent
+# basenames are left untouched (the gate then judges them).
+# ---------------------------------------------------------------------------
+
+def repair_bare_citations(md: str, repo_path: str, commit: str,
+                          subfolder: str = "") -> Tuple[str, int]:
+    """Rewrite bare-filename citations to their UNIQUE repo-relative path at
+    `commit`. Returns (repaired_md, n_repaired). Only rewrites a bare name
+    that (a) does not already resolve at the repo/subfolder root and (b) maps
+    to exactly one file in the tree; everything else is left verbatim."""
+    body = md or ""
+    bare: set = set()
+    for raw in _TOKEN_SPLIT_RE.split(body):
+        token = raw.strip(".,:;!?*")
+        if not token or not _LINEISH_TAIL_RE.search(token):
+            continue
+        if "://" in token or "?" in token or "=" in token or "#" in token:
+            continue
+        if ("\\" in token or "\x00" in token or _DRIVE_RE.match(token)
+                or token.startswith("/")):
+            continue
+        m = _STRICT_CITATION_RE.match(token)
+        if m is None:
+            continue
+        path = m.group(1)
+        if "/" in path:
+            continue                        # already has a directory
+        rel = f"{subfolder}/{path}" if subfolder else path
+        if read_file_at_commit(repo_path, commit, rel) is not None:
+            continue                        # bare name already resolves
+        if subfolder and read_file_at_commit(repo_path, commit, path) is not None:
+            continue
+        bare.add(path)
+    if not bare:
+        return body, 0
+    resolved = resolve_basenames_at_commit(repo_path, commit, bare)
+    n = 0
+    for base, full in resolved.items():
+        if full == base:
+            continue
+        # Replace `base` only in citation position: not preceded by a path/word
+        # char, and immediately followed by `:<digit>`.
+        pat = re.compile(r"(?<![\w/.])" + re.escape(base) + r"(?=:\d)")
+        body, k = pat.subn(full, body)
+        n += k
+    return body, n
 
 
 # ---------------------------------------------------------------------------

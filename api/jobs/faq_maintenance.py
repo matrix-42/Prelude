@@ -43,6 +43,7 @@ from api.faq_publish import (
     faq_page_relpath,
     faq_pages_dir,
     generate_faq_answer,
+    repair_bare_citations,
     publish_page,
     reconcile_artifacts,
     refresh_variant_blocks,
@@ -272,6 +273,14 @@ async def _generate_one(job, store, fstore: FAQStore, rk: str, item: dict,
         provider=job.provider, model=job.params_dict().get("model"),
         canonical=row["canonical"], variants=variants,
         repo_path=repo_path, head_sha=head)
+    # Repair bare-filename citations to full repo-relative paths BEFORE the
+    # gate (one pass), so a real-but-under-specified citation is fixed rather
+    # than rejected; the published page then carries the full path.
+    text, n_repaired = await asyncio.to_thread(
+        repair_bare_citations, text, repo_path, head, subfolder)
+    if n_repaired:
+        logger.info(f"[{job.job_id}] faq repaired {n_repaired} bare "
+                    f"citation(s) for {row['id']}")
     gate = await asyncio.to_thread(          # git-show per citation (S5R #6)
         validate_citations, text, repo_path, head, subfolder,
         min_chars=cfg.page_min_chars)

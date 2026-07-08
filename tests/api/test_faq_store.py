@@ -750,14 +750,31 @@ def test_route1_respects_failed_gen_cooldown(store):
     ids = [c.cluster_id for c in plan]
     assert hot_failed not in ids            # cooldown holds
     assert fresh_hot in ids                 # untainted candidate unaffected
-    # After the cooldown expires it may retry.
+    # After the tiered cooldown expires it may retry (failed_regens=3 → 5d).
+    from api.faq_store import retry_cooldown_days
+    cd = retry_cooldown_days(3, CFG)
     conn = sqlite3.connect(store._db_path)
     conn.execute(
         "UPDATE clusters SET last_gen_attempt_at=? WHERE id=?",
-        ((NOW - timedelta(days=CFG.topup_retry_cooldown_days + 1)).isoformat(),
-         hot_failed))
+        ((NOW - timedelta(days=cd + 1)).isoformat(), hot_failed))
     conn.commit(); conn.close()
     assert hot_failed in [c.cluster_id for c in _admissions(store)]
+
+
+def test_retry_cooldown_tiered_and_giveup(store):
+    """Backoff schedule [1,1,5]: retry after 1d/1d/5d for failures 1/2/3, then
+    GIVE UP (no retry) from the 4th failure — bounded quota on dead questions."""
+    from api.faq_store import retry_cooldown_days, in_retry_cooldown
+    assert retry_cooldown_days(1, CFG) == 1
+    assert retry_cooldown_days(2, CFG) == 1
+    assert retry_cooldown_days(3, CFG) == 5
+    assert retry_cooldown_days(4, CFG) is None          # exhausted → give up
+    assert retry_cooldown_days(0, CFG) == 1             # attempt w/o count → tier 1
+    two_days = (NOW - timedelta(days=2)).isoformat()
+    assert not in_retry_cooldown(two_days, 1, CFG, NOW)  # 2d ago > 1d tier → free
+    assert in_retry_cooldown(two_days, 3, CFG, NOW)      # tier 5d → still cooling
+    assert in_retry_cooldown(two_days, 4, CFG, NOW)      # given up → held
+    assert not in_retry_cooldown(None, 9, CFG, NOW)      # no attempt → free
 
 
 def test_cap_shrink_demotes_weakest_first_in_order(store):

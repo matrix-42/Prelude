@@ -401,3 +401,37 @@ def read_file_at_commit(
     if len(out) > max_bytes:
         out = out[:max_bytes] + f"\n[... truncated; full was {len(out)} bytes]\n"
     return out
+
+
+def resolve_basenames_at_commit(
+    repo_path: str, commit: str, basenames,
+) -> dict:
+    """Map each bare filename in `basenames` to its UNIQUE repo-relative path
+    at `commit`, via one `git ls-tree -r`. A basename with zero or more than
+    one match is OMITTED (ambiguous → not safely repairable). Best-effort:
+    never raises; returns {} on any git failure.
+    """
+    wanted = {b for b in basenames if b}
+    if not wanted or not commit:
+        return {}
+    try:
+        result = subprocess.run(
+            ["git", "-C", repo_path, "ls-tree", "-r", "--name-only", commit],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return {}
+    if result.returncode != 0:
+        return {}
+    matches: dict = {}
+    ambiguous: set = set()
+    for line in result.stdout.splitlines():
+        b = line.rsplit("/", 1)[-1]
+        if b not in wanted or b in ambiguous:
+            continue
+        if b in matches:
+            del matches[b]          # second sighting → ambiguous, drop
+            ambiguous.add(b)
+        else:
+            matches[b] = line
+    return matches

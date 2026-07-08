@@ -102,6 +102,53 @@ def test_gate_zero_citations_fails(repo):
     assert not r.ok and r.reason == "no file:line citations"
 
 
+# ---------------------------------------------------------------------------
+# Pre-gate bare-citation repair (user decision 2026-07-08)
+# ---------------------------------------------------------------------------
+
+def test_repair_bare_filename_to_full_path(repo):
+    """A real file cited by bare name is rewritten to its unique repo-relative
+    path, so the gate then validates it (was: rejected as invalid)."""
+    from api.faq_publish import repair_bare_citations
+    md = _md("TaxService.java:3")
+    assert not validate_citations(md, repo["path"], repo["head"]).ok  # before
+    fixed, n = repair_bare_citations(md, repo["path"], repo["head"])
+    assert n == 1 and "src/TaxService.java:3" in fixed
+    assert validate_citations(fixed, repo["path"], repo["head"]).ok   # after
+
+
+def test_repair_ambiguous_basename_left_untouched(repo, tmp_path):
+    """Two files with the same basename → ambiguous → not repaired (the gate
+    then judges the bare form, i.e. rejects it). Never guess."""
+    from api.faq_publish import repair_bare_citations
+    def git(*a):
+        subprocess.run(["git", "-C", repo["path"], *a], check=True,
+                       capture_output=True)
+    other = os.path.join(repo["path"], "lib")
+    os.makedirs(other)
+    with open(os.path.join(other, "TaxService.java"), "w") as f:
+        f.write("dup\n")
+    git("add", "."); git("commit", "-qm", "dup")
+    head = subprocess.run(["git", "-C", repo["path"], "rev-parse", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()
+    fixed, n = repair_bare_citations(_md("TaxService.java:3"), repo["path"], head)
+    assert n == 0                       # ambiguous → untouched
+
+
+def test_repair_absent_basename_left_untouched(repo):
+    from api.faq_publish import repair_bare_citations
+    fixed, n = repair_bare_citations(_md("Nope.java:3"), repo["path"],
+                                     repo["head"])
+    assert n == 0
+
+
+def test_repair_noop_when_path_already_full(repo):
+    from api.faq_publish import repair_bare_citations
+    md = _md("src/TaxService.java:3")
+    fixed, n = repair_bare_citations(md, repo["path"], repo["head"])
+    assert n == 0 and fixed == md
+
+
 def test_gate_unanswerable_fails_closed(repo):
     r = validate_citations("UNANSWERABLE", repo["path"], repo["head"])
     assert not r.ok and r.unanswerable

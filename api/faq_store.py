@@ -240,7 +240,13 @@ class FaqConfig:
     topup_floor_freshness: float = 2.9
     topup_floor_uniq_sessions: int = 1
     topup_max_per_run: int = 5
-    topup_retry_cooldown_days: int = 7
+    # Gate-failure retry backoff, in days, indexed by failed_regens (1-based):
+    # 1st/2nd failure → retry next day (transient failures like an
+    # under-specified citation recover fast), 3rd → 5 days; beyond the list a
+    # question is GIVEN UP (no more retries — it stops burning quota). A later
+    # source change re-opens it (STALE_UPDATE resets failed_regens).
+    topup_retry_cooldown_schedule: List[int] = field(
+        default_factory=lambda: [1, 1, 5])
     # intake
     max_new_per_repo_per_run: int = 200
     max_new_global_per_run: int = 2000
@@ -369,6 +375,28 @@ def window_sum(
         if 0 <= (today - d).days < window_days:
             total += sig
     return total
+
+
+def retry_cooldown_days(failed_regens: int, cfg: FaqConfig) -> Optional[int]:
+    """Days to wait before re-attempting a gate-failed cluster, indexed by
+    failed_regens (1-based). Returns None when retries are exhausted (give up).
+    failed_regens 0 with a recorded attempt is treated as the first tier."""
+    sched = cfg.topup_retry_cooldown_schedule or [1]
+    n = max(1, int(failed_regens or 0))
+    return sched[n - 1] if n <= len(sched) else None
+
+
+def in_retry_cooldown(last_gen_attempt_at: Optional[str], failed_regens: int,
+                      cfg: FaqConfig, now: datetime) -> bool:
+    """True → this cluster must not be (re)admitted yet. No prior attempt →
+    never in cooldown; retries exhausted → permanently held until a source
+    change resets failed_regens (via STALE_UPDATE)."""
+    if not last_gen_attempt_at:
+        return False
+    days = retry_cooldown_days(failed_regens, cfg)
+    if days is None:
+        return True                                     # given up
+    return last_gen_attempt_at > (now - timedelta(days=days)).isoformat()
 
 
 def make_cluster_id(repo_key: str, slug: str) -> str:
@@ -946,18 +974,17 @@ class FAQStore:
                    if not r["pinned"]
                    and not (r["grace_until"] and r["grace_until"] > now_iso)]
         used_victims: set = set()
-        cooldown_cutoff = (
-            now - timedelta(days=cfg.topup_retry_cooldown_days)).isoformat()
 
         # Route 1 — absolute gate. The failed-gen cooldown applies here too
         # (LIFE finding: hot-but-unanswerable questions retried the gate every
         # run — attempt 9 observed — burning 2 LLM calls each; topup already
-        # had the cooldown, Route 1 lacked it).
+        # had the cooldown, Route 1 lacked it). Backoff is now tiered by
+        # failed_regens (see in_retry_cooldown).
         route1 = [r for r in latent
                   if r["freshness"] >= cfg.min_freshness
                   and r["uniq_sessions_100d"] >= cfg.min_uniq_sessions
-                  and not (r["failed_regens"] and r["last_gen_attempt_at"]
-                           and r["last_gen_attempt_at"] > cooldown_cutoff)]
+                  and not in_retry_cooldown(
+                      r["last_gen_attempt_at"], r["failed_regens"], cfg, now)]
         free = cfg.served_limit - served_count
         for r in route1:
             if free > 0:
@@ -986,9 +1013,9 @@ class FAQStore:
                     continue
                 if r["uniq_sessions_100d"] < cfg.topup_floor_uniq_sessions:
                     continue
-                if (r["last_gen_attempt_at"]
-                        and r["last_gen_attempt_at"] > cooldown_cutoff):
-                    continue  # failed-top-up cooldown (r4 #6)
+                if in_retry_cooldown(r["last_gen_attempt_at"],
+                                     r["failed_regens"], cfg, now):
+                    continue  # tiered failed-top-up cooldown (r4 #6)
                 plan.append(AdmissionCandidate(r["id"], 2, None))
                 free -= 1
                 topup_left -= 1
