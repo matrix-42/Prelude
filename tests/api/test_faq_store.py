@@ -269,11 +269,23 @@ def test_route2_topup_free_slots_only(store):
     cfg = FaqConfig(served_limit=2)
     _seed_cluster(store, slug="served1", status="served", freshness=9.0)
     one_ask = _seed_cluster(store, slug="one-ask", freshness=3.0, uniq=1)
-    _seed_cluster(store, slug="noise", freshness=2.9, uniq=1)   # below floor
+    _seed_cluster(store, slug="noise", freshness=2.8, uniq=1)   # below floor (2.9)
     plan = _admissions(store, cfg)
     r2 = [c for c in plan if c.route == 2]
     assert [c.cluster_id for c in r2] == [one_ask]
     assert all(c.victim_id is None for c in r2)  # top-up NEVER evicts
+
+
+def test_route2_floor_admits_prior_day_single_ask(store):
+    """Floor 2.9 exists precisely so a single genuine ask from the previous
+    calendar day (signal 3.0 decayed one night: 3.0 * 0.5**(1/30) ≈ 2.93)
+    still qualifies — the documented §8 cold-start intent. Two nights out
+    (≈2.86) stays below the floor."""
+    cfg = FaqConfig(served_limit=10)
+    prior_day = _seed_cluster(store, slug="prior-day", freshness=2.93, uniq=1)
+    _seed_cluster(store, slug="two-days", freshness=2.86, uniq=1)
+    r2 = [c.cluster_id for c in _admissions(store, cfg) if c.route == 2]
+    assert r2 == [prior_day]
 
 
 def test_route2_respects_cooldown_and_cap(store):
@@ -299,12 +311,13 @@ def test_route2_disabled_when_full(store):
 
 
 def test_latent_cold_archives_and_slims(store):
-    old = (NOW - timedelta(days=61)).isoformat()
+    old = (NOW - timedelta(days=CFG.latent_ttl_days + 1)).isoformat()
     cid = _mk_cluster(store)
     conn = sqlite3.connect(store._db_path)
     conn.execute("UPDATE clusters SET last_seen = ?, freshness = 1 WHERE id = ?",
                  (old, cid))
-    conn.execute("INSERT INTO daily_signals VALUES (?, ?, 1, 1)", (cid, day(70)))
+    conn.execute("INSERT INTO daily_signals VALUES (?, ?, 1, 1)",
+                 (cid, day(CFG.latent_ttl_days + 9)))
     conn.commit(); conn.close()
     res = run(store.run_state_machine(RK, CFG, NOW))
     assert cid in res.archived
@@ -739,8 +752,10 @@ def test_route1_respects_failed_gen_cooldown(store):
     assert fresh_hot in ids                 # untainted candidate unaffected
     # After the cooldown expires it may retry.
     conn = sqlite3.connect(store._db_path)
-    conn.execute("UPDATE clusters SET last_gen_attempt_at=? WHERE id=?",
-                 ((NOW - timedelta(days=2)).isoformat(), hot_failed))
+    conn.execute(
+        "UPDATE clusters SET last_gen_attempt_at=? WHERE id=?",
+        ((NOW - timedelta(days=CFG.topup_retry_cooldown_days + 1)).isoformat(),
+         hot_failed))
     conn.commit(); conn.close()
     assert hot_failed in [c.cluster_id for c in _admissions(store)]
 

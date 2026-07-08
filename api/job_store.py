@@ -741,10 +741,15 @@ class JobStore:
         return await self._run(self._list_events_sync, job_id, limit)
 
     def _list_events_sync(self, job_id, limit):
+        # Newest window, chronological order: a plain ASC LIMIT returns the
+        # OLDEST rows, hiding exactly the recent events debugging needs once
+        # a job exceeds `limit`.
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT * FROM job_events WHERE job_id = ? "
-                "ORDER BY id ASC LIMIT ?",
+                "SELECT * FROM ("
+                "  SELECT * FROM job_events WHERE job_id = ? "
+                "  ORDER BY id DESC LIMIT ?"
+                ") ORDER BY id ASC",
                 (job_id, limit),
             ).fetchall()
         return [_row_to_event(r) for r in rows]
