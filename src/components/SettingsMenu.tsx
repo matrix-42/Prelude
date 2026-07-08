@@ -165,7 +165,7 @@ export function SettingsMenu() {
               editable, mirroring the repo-page Download Skill modal. */}
           <div className="mt-3 pt-3 border-t border-gray-200 dark:border-gray-800">
             <div className="text-sm font-medium text-gray-900 dark:text-gray-100">
-              Generic Skill
+              Download Skill
             </div>
             <div className="text-xs text-gray-500 mt-0.5 mb-2">
               One skill package for all wikis on this server — agents pick the
@@ -187,7 +187,7 @@ export function SettingsMenu() {
             />
             <a
               href={`/api/wiki/skill-package-generic?server_url=${encodeURIComponent(skillServerUrl)}`}
-              download="prelude-skill-generic.zip"
+              download="prelude-skill.zip"
               data-testid="generic-skill-download"
               aria-disabled={!skillUrlValid}
               onClick={e => {
@@ -216,7 +216,7 @@ export function SettingsMenu() {
                   strokeLinejoin="round"
                 />
               </svg>
-              Download generic skill
+              Download Skill
             </a>
           </div>
         </div>

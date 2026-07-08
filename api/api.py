@@ -3226,7 +3226,7 @@ async def wiki_skill_package(
     return StreamingResponse(
         buf,
         media_type="application/zip",
-        headers={"Content-Disposition": "attachment; filename=prelude-skill.zip"},
+        headers={"Content-Disposition": "attachment; filename=prelude-skill-bound.zip"},
     )
 
 
@@ -3297,7 +3297,7 @@ async def wiki_skill_package_generic(
     return StreamingResponse(
         buf,
         media_type="application/zip",
-        headers={"Content-Disposition": "attachment; filename=prelude-skill-generic.zip"},
+        headers={"Content-Disposition": "attachment; filename=prelude-skill.zip"},
     )
 
 

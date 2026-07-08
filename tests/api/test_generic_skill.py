@@ -230,7 +230,7 @@ class TestGenericSkillPackage:
         assert r.status_code == 200, r.text
         assert r.headers["content-type"] == "application/zip"
         assert r.headers["content-disposition"] == \
-            "attachment; filename=prelude-skill-generic.zip"
+            "attachment; filename=prelude-skill.zip"
         with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
             assert set(zf.namelist()) == {
                 "prelude/SKILL.md", "prelude/config.env",
@@ -351,7 +351,7 @@ class TestBoundPackageRegression:
                              params={"server_url": "http://127.0.0.1:8001"})
         assert r.status_code == 200, r.text
         assert r.headers["content-disposition"] == \
-            "attachment; filename=prelude-skill.zip"
+            "attachment; filename=prelude-skill-bound.zip"
         text = _unzip_config(r.content)
         cfg = _cfg_map(text)
         assert cfg["PRELUDE_SOURCE"] == "http://127.0.0.1:8001"

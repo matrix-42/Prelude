@@ -1913,7 +1913,7 @@ export default function RepoWikiPage() {
                     className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 border border-[var(--border-color)] transition-colors"
                   >
                     <FaDownload className="mr-2" />
-                    Download Skill
+                    Download Bound Skill
                   </button>
                 </div>
               )}
@@ -2052,7 +2052,7 @@ export default function RepoWikiPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
           <div className="bg-[var(--card-bg)] border border-[var(--border-color)] rounded-lg shadow-xl w-full max-w-md mx-4 p-6">
             <div className="flex items-center justify-between mb-4">
-              <h3 className="text-base font-semibold text-[var(--foreground)] font-serif">Download Skill</h3>
+              <h3 className="text-base font-semibold text-[var(--foreground)] font-serif">Download Bound Skill</h3>
               <button onClick={() => setSkillModalOpen(false)} className="text-[var(--muted)] hover:text-[var(--foreground)]">
                 <FaTimes />
               </button>
@@ -2090,7 +2090,7 @@ export default function RepoWikiPage() {
               </button>
               <a
                 href={`/api/wiki/skill-package/${effectiveRepoKey}?server_url=${encodeURIComponent(skillServerUrl)}`}
-                download="prelude-skill.zip"
+                download="prelude-skill-bound.zip"
                 onClick={() => setSkillModalOpen(false)}
                 className="btn-japanese px-4 py-2 text-sm rounded-md flex items-center gap-2"
               >
