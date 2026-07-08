@@ -1,7 +1,7 @@
 ---
 name: prelude
 description: Look up pre-generated architectural context about this codebase. Invoke this skill whenever the user (1) pastes a diff or asks you to review code, (2) asks what a change could break or which modules a change affects, (3) asks how a module/service/entity works or relates to others, (4) asks about business flows, revisions, installs, or cross-module interactions, (5) asks a question containing specific class/service/entity names from this repo, or (6) is about to write code that modifies an existing module. The skill provides cross-module dependencies, reverse references, and business flows that are not obvious from grepping source.
-allowed-tools: Bash(bash *skills/prelude/scripts/prelude.sh*)
+allowed-tools: Bash(bash *skills/prelude/scripts/prelude.sh*) Bash(git remote get-url:*) Bash(git rev-parse:*) Bash(git merge-base:*) Bash(git -C * remote get-url:*) Bash(git -C * rev-parse:*) Bash(git -C * merge-base:*)
 ---
 
 # Prelude context skill
@@ -207,8 +207,10 @@ reading wiki pages, open the actual source files for every concrete claim.
 This is mandatory, not optional.
 
 Turn every `Sources: [File.java:55-64]()` citation into a source read:
-find the file (`find $CLAUDE_PROJECT_DIR -name "File.java" | head -1`), then
-Read the cited range.
+locate the file with your platform's file-search tool (Glob pattern
+`**/File.java`) and Read the cited range. Prefer your platform's native
+Glob/Grep/Read tools over raw `find`/`grep` shell commands throughout this
+step — they need no shell permission and won't prompt the user.
 
 **Mandatory source check for these claim types:**
 
