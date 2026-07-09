@@ -691,8 +691,8 @@ def test_clone_dir_is_per_branch():
     branch_id, so each (repo, branch) gets its own checkout.
     """
     from api.wiki_fetch import clone_dir_for
-    main = clone_dir_for("github", "fortinac", "FortiNAC", branch="main")
-    rel76 = clone_dir_for("github", "fortinac", "FortiNAC", branch="7.6")
+    main = clone_dir_for("github", "acme", "AcmeApp", branch="main")
+    rel76 = clone_dir_for("github", "acme", "AcmeApp", branch="7.6")
     assert main != rel76, (
         "branch-blind clone_dir_for would have collapsed both branches "
         "onto the same checkout — the exact bug observed in production"
@@ -701,7 +701,7 @@ def test_clone_dir_is_per_branch():
     assert "b-" in str(main) and "b-" in str(rel76)
     # No-branch call (legacy) returns the old shape — kept for
     # migration / direct callers that don't yet know the branch.
-    legacy = clone_dir_for("github", "fortinac", "FortiNAC")
+    legacy = clone_dir_for("github", "acme", "AcmeApp")
     assert "b-" not in str(legacy)
 
 

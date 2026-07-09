@@ -35,7 +35,7 @@ REPO = "acme"
 REPO_TYPE = "github"
 LANG = "en"
 BRANCH = "main"
-SUB = "fortincm"
+SUB = "subrepo"
 
 
 # ---------------------------------------------------------------------------
@@ -67,16 +67,16 @@ def test_storage_dir_whole_repo_is_golden(tmp_path, monkeypatch):
     known repo reproduces the pre-change path exactly. Pin the prelude root so
     the assertion is environment-independent."""
     monkeypatch.setattr(wiki_storage, "get_prelude_root", lambda: str(tmp_path))
-    got = wiki_storage.get_storage_dir("fortinac", "FortiNAC", "github", "en", "main")
+    got = wiki_storage.get_storage_dir("acme", "AcmeApp", "github", "en", "main")
     expected = os.path.join(
         str(tmp_path), "wikicache",
-        "github__fortinac__FortiNAC__b-0d6e4079e36703eb__en",
+        "github__acme__AcmeApp__b-0d6e4079e36703eb__en",
     )
     assert got == expected
     # All whole-repo aliases collapse to the same golden dir.
     for alias in ("", ".", "/"):
         assert wiki_storage.get_storage_dir(
-            "fortinac", "FortiNAC", "github", "en", "main", alias) == expected
+            "acme", "AcmeApp", "github", "en", "main", alias) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -137,35 +137,35 @@ def _mk_module(parent: Path, name: str, n: int = 6, token: str = "X") -> None:
 
 
 def _acme_fixture(root: Path) -> Path:
-    """Model FortiNAC + FortinCM: an outer multi-module repo containing a
-    subfolder (`fortincm`) that is ITSELF multi-module."""
+    """Model AcmeApp + SubRepo: an outer multi-module repo containing a
+    subfolder (`subrepo`) that is ITSELF multi-module."""
     repo = root / "acme"
     repo.mkdir()
     (repo / "README.md").write_text("# acme\n")
     _mk_module(repo, "gui", token="GUI")            # top-level module
     _mk_module(repo, "lib", token="LIB")            # top-level module
     # The subfolder, itself multi-module:
-    _mk_module(repo / "fortincm", "common", token="CM_COMMON")
-    _mk_module(repo / "fortincm", "device_support", token="CM_DEV")
-    _mk_module(repo / "fortincm", "webservice", token="CM_WEB")
-    (repo / "fortincm" / "cm_secret.py").write_text("# CM_SECRET\n")
+    _mk_module(repo / "subrepo", "common", token="CM_COMMON")
+    _mk_module(repo / "subrepo", "device_support", token="CM_DEV")
+    _mk_module(repo / "subrepo", "webservice", token="CM_WEB")
+    (repo / "subrepo" / "cm_secret.py").write_text("# CM_SECRET\n")
     return repo
 
 
 def test_discover_modules_root_sees_subfolder_as_one_flat_module(tmp_path):
     repo = _acme_fixture(tmp_path)
     mods = {m["name"] for m in discover_modules(repo)}
-    # Root discovery: gui, lib, and fortincm — fortincm is ONE flat top-level
+    # Root discovery: gui, lib, and subrepo — subrepo is ONE flat top-level
     # module (multi-module is single-layer); its children are NOT top-level.
-    assert mods == {"gui", "lib", "fortincm"}
+    assert mods == {"gui", "lib", "subrepo"}
     assert "common" not in mods and "device_support" not in mods
 
 
 def test_discover_modules_at_scope_root_sees_child_modules(tmp_path):
     repo = _acme_fixture(tmp_path)
-    scope_root = repo / "fortincm"   # = clone_root + normalize_subfolder("fortincm")
+    scope_root = repo / "subrepo"   # = clone_root + normalize_subfolder("subrepo")
     mods = {m["name"] for m in discover_modules(scope_root)}
-    # Scoped discovery roots at fortincm/ → its three children become modules:
+    # Scoped discovery roots at subrepo/ → its three children become modules:
     # full multi-module of the subfolder, exactly like standalone onboarding.
     assert mods == {"common", "device_support", "webservice"}
     # gui/lib live OUTSIDE the scope root → not seen.
@@ -179,10 +179,10 @@ def test_scope_root_join_matches_subfolder_dir(tmp_path):
     repo = _acme_fixture(tmp_path)
     clone_root = str(repo)
     # Aliases all normalize to the same scope_root.
-    for alias in ("fortincm", "fortincm/", "./fortincm", "fortincm//"):
+    for alias in ("subrepo", "subrepo/", "./subrepo", "subrepo//"):
         sub = normalize_subfolder(alias)
         scope_root = os.path.join(clone_root, sub) if sub else clone_root
-        assert Path(scope_root) == repo / "fortincm"
+        assert Path(scope_root) == repo / "subrepo"
     # Empty subfolder → scope_root IS the clone root (no-op).
     assert (os.path.join(clone_root, normalize_subfolder("")) if normalize_subfolder("")
             else clone_root) == clone_root
@@ -210,13 +210,13 @@ def test_module_repo_name_whole_repo_is_golden():
 
 
 def test_module_override_keys_distinct_across_scopes():
-    """Root acme (whole repo) and acme/fortincm both have a `common` module.
+    """Root acme (whole repo) and acme/subrepo both have a `common` module.
     Their override keys (and thus the registered nested dirs) must differ, else
     one sub-job's pages cross-write the other's."""
     root_key = wiki_storage.make_module_key(
         REPO_TYPE, OWNER, REPO, "common", LANG, BRANCH, "")          # whole repo
     sub_key = wiki_storage.make_module_key(
-        REPO_TYPE, OWNER, REPO, "common", LANG, BRANCH, "fortincm")  # scoped
+        REPO_TYPE, OWNER, REPO, "common", LANG, BRANCH, "subrepo")  # scoped
     sibling_key = wiki_storage.make_module_key(
         REPO_TYPE, OWNER, REPO, "common", LANG, BRANCH, "gui")       # other scope
     assert root_key != sub_key
@@ -231,7 +231,7 @@ def test_module_override_dirs_distinct_across_scopes(tmp_path, monkeypatch):
     to DISTINCT default storage dirs (when no override is registered)."""
     monkeypatch.setattr(wiki_storage, "get_prelude_root", lambda: str(tmp_path))
     root_key = wiki_storage.make_module_key(REPO_TYPE, OWNER, REPO, "common", LANG, BRANCH, "")
-    sub_key = wiki_storage.make_module_key(REPO_TYPE, OWNER, REPO, "common", LANG, BRANCH, "fortincm")
+    sub_key = wiki_storage.make_module_key(REPO_TYPE, OWNER, REPO, "common", LANG, BRANCH, "subrepo")
     assert wiki_storage.get_storage_dir_by_key(root_key) != wiki_storage.get_storage_dir_by_key(sub_key)
 
 
@@ -239,7 +239,7 @@ def test_module_override_registration_isolated():
     """Registering an override for the scoped `common` must NOT shadow the
     whole-repo `common` (the bug: identical keys → second registration wins)."""
     root_key = wiki_storage.make_module_key(REPO_TYPE, OWNER, REPO, "common", LANG, BRANCH, "")
-    sub_key = wiki_storage.make_module_key(REPO_TYPE, OWNER, REPO, "common", LANG, BRANCH, "fortincm")
+    sub_key = wiki_storage.make_module_key(REPO_TYPE, OWNER, REPO, "common", LANG, BRANCH, "subrepo")
     try:
         wiki_storage.set_storage_dir_override(root_key, "/tmp/root-common")
         wiki_storage.set_storage_dir_override(sub_key, "/tmp/sub-common")
@@ -284,9 +284,9 @@ def test_symlink_escape_subfolder_rejected(tmp_path):
 
 def test_in_repo_subfolder_accepted(tmp_path):
     clone = tmp_path / "clone"
-    (clone / "fortincm").mkdir(parents=True)
-    got = _scope_root_or_raise(str(clone), "fortincm")
-    assert Path(got) == clone / "fortincm"
+    (clone / "subrepo").mkdir(parents=True)
+    got = _scope_root_or_raise(str(clone), "subrepo")
+    assert Path(got) == clone / "subrepo"
 
 
 def test_symlink_within_repo_accepted(tmp_path):

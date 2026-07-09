@@ -21,8 +21,8 @@ pytestmark = pytest.mark.unit
 
 def test_golden_wholerepo_key_unchanged():
     # Literal value computed from PRE-change behavior — must be reproduced.
-    assert (make_repo_key("github", "fortinac", "FortiNAC", "en", "main")
-            == "github__fortinac__FortiNAC__b-0d6e4079e36703eb__en")
+    assert (make_repo_key("github", "acme", "AcmeApp", "en", "main")
+            == "github__acme__AcmeApp__b-0d6e4079e36703eb__en")
 
 
 def test_scope_id_empty_is_branch_id_verbatim():
@@ -43,35 +43,35 @@ def test_make_repo_key_default_arg_equals_explicit_empty():
 # --- subfolder makes a DISTINCT identity ------------------------------------
 
 def test_subfolder_key_is_distinct_and_well_shaped():
-    whole = make_repo_key("github", "o", "FortiNAC", "en", "main")
-    sub = make_repo_key("github", "o", "FortiNAC", "en", "main", "fortincm")
+    whole = make_repo_key("github", "o", "AcmeApp", "en", "main")
+    sub = make_repo_key("github", "o", "AcmeApp", "en", "main", "subrepo")
     assert sub != whole
     # shape unchanged → still parses as 5-part, segment is b-<hex>
     p5 = _try_split_5part(sub)
     assert p5 is not None and p5[3].startswith("b-")
-    assert parse_repo_key(sub) == ("github", "o", "FortiNAC", "en")  # lang intact
+    assert parse_repo_key(sub) == ("github", "o", "AcmeApp", "en")  # lang intact
     # different subfolders → different keys
-    assert (make_repo_key("github", "o", "FortiNAC", "en", "main", "gui")
+    assert (make_repo_key("github", "o", "AcmeApp", "en", "main", "gui")
             != sub)
     # same subfolder, different branch → different key
-    assert (make_repo_key("github", "o", "FortiNAC", "en", "7.6", "fortincm")
+    assert (make_repo_key("github", "o", "AcmeApp", "en", "7.6", "subrepo")
             != sub)
 
 
 # --- normalization ----------------------------------------------------------
 
 def test_aliases_collapse_to_same_identity():
-    base = scope_id("main", "fortincm")
-    for alias in ("fortincm/", "./fortincm", "fortincm//", "fortincm/./"):
+    base = scope_id("main", "subrepo")
+    for alias in ("subrepo/", "./subrepo", "subrepo//", "subrepo/./"):
         assert scope_id("main", alias) == base
 
 
 def test_case_is_not_folded():
-    assert scope_id("main", "Fortincm") != scope_id("main", "fortincm")
+    assert scope_id("main", "Subrepo") != scope_id("main", "subrepo")
 
 
 def test_nested_subfolder_distinct_from_parent():
-    assert scope_id("main", "fortincm/common") != scope_id("main", "fortincm")
+    assert scope_id("main", "subrepo/common") != scope_id("main", "subrepo")
 
 
 @pytest.mark.parametrize("bad", ["/abs", "C:/x", "C:\\x", "a/../b", "../x", ".."])
@@ -85,6 +85,6 @@ def test_normalize_examples():
     assert normalize_subfolder(None) == ""
     assert normalize_subfolder(".") == ""
     assert normalize_subfolder("/") == ""  # all-separators → whole repo
-    assert normalize_subfolder("./fortincm/") == "fortincm"
+    assert normalize_subfolder("./subrepo/") == "subrepo"
     assert normalize_subfolder("a\\b\\c") == "a/b/c"
     assert normalize_subfolder("a//b") == "a/b"

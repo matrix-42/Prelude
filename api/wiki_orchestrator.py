@@ -207,7 +207,7 @@ async def _generate_module(
     parent_branch = getattr(parent_job, "branch", None) or getattr(request, "branch", None)
     # The parent's subfolder scope is folded into the module's synthetic repo
     # name so same-named modules of DIFFERENT scopes (same repo+branch) — e.g.
-    # root-acme's `common` AND acme/fortincm's `common` — get DISTINCT override
+    # root-acme's `common` AND acme/subrepo's `common` — get DISTINCT override
     # keys + nested dirs (no cross-write). Whole-repo parent ("") ⇒ byte-
     # identical to today. The module sub-job itself keeps subfolder="" and
     # inherits the parent's scoped dir via the override below; the scope is

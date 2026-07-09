@@ -391,7 +391,7 @@ def _pick_readme_intro(module_abs_path: Path, max_chars: int = 400) -> str:
             # README whose closing fence sits after a blank line used to get
             # its opening fence + body picked as the "first paragraph",
             # leaking an unclosed fence that broke the whole atlas render
-            # from that module on (live: FortiDataSyncer SQL setup block).
+            # from that module on (live: a module README whose SQL setup block leaked).
             text = _strip_fenced_blocks(text)
             paras = [p.strip() for p in text.split("\n\n") if p.strip()]
             for p in paras:

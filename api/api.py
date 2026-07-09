@@ -2047,7 +2047,7 @@ def _parse_wiki_key_branch(key: str) -> tuple:
 @app.get("/api/wiki/lookup/resolve")
 async def wiki_lookup_resolve(
     request: Request,
-    repo: str = Query(..., description="Repository name (e.g. 'fortincm')"),
+    repo: str = Query(..., description="Repository name (e.g. 'myrepo')"),
     branch: str = Query(..., description="Branch name (the wiki's branch identity)"),
     subfolder: str = Query(
         "",
@@ -2296,7 +2296,7 @@ async def report_wiki_conflict(body: _ConflictReport, request: Request):
     # branch alone — omitting it recomputed the WHOLE-REPO dir and 404'd
     # every conflict report from a subfolder-scoped wiki (live finding
     # 2026-07-03: two real agent conflict reports silently lost to
-    # fail-open on the fortincm_repo wiki).
+    # fail-open on a subfolder wiki).
     subfolder = _ws.subfolder_for_key(resolved_key)
 
     # 3. Page must exist; hash current content for change-detection.

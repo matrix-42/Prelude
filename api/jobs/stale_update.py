@@ -90,7 +90,7 @@ def _page_diff_with_fallback(
     """Return (page_diff, diff_scope) for the updater.
 
     Primary: diff restricted to the page's manifest filePaths. When that
-    yields nothing (103/115 FortiNAC pages have EMPTY filePaths — the
+    yields nothing (103/115 pages in the live case have EMPTY filePaths — the
     selector can pick them but a sources-only diff starves the updater of
     evidence), fall back to the diff of all changed files under the page's
     MODULE, so the updater sees real evidence instead of silently emitting
@@ -142,7 +142,7 @@ def _sources_to_repo_relative(page_id: str, sources: list) -> list:
     `path`/`synthetic_root` metadata the handler can read (generation does not
     persist it where this code can see it), so it is out of P6's subfolder scope
     and tracked separately; it is LLM-compensated today. The scoped MULTI-MODULE
-    case (real module dirs, e.g. ``fortincm/gui``) is correct via this slug
+    case (real module dirs, e.g. ``subrepo/gui``) is correct via this slug
     prefix combined with `--relative` at scope_root.
     """
     if page_id.startswith("__repo__"):

@@ -1,6 +1,6 @@
 """Regression: Claude Code CLI silent exit-1 must classify as RateLimitError.
 
-Bug history (user-reported, 2026-04-30): a long fortinac_mvn run hit
+Bug history (user-reported, 2026-04-30): a long acme_mvn run hit
 the Claude subscription quota wall. The CLI returned exit 1 with empty
 stdout and empty stderr — no rate-limit text to match against
 RATE_LIMIT_SIGNALS. The code raised RuntimeError, the orchestrator

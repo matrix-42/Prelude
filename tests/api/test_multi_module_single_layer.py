@@ -1,6 +1,6 @@
 """Regression: multi-module is single-layer.
 
-Bug history (user-reported, 2026-04-29): the fortinac_mvn run produced
+Bug history (user-reported, 2026-04-29): the acme_mvn run produced
 nested wikis under modules/device-profiling/modules/dp-db/ — the legacy
 run_wiki_generation had no way to know it was already running inside
 a multi-module orchestration, so when an inner module's tree happened

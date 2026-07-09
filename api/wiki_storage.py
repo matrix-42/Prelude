@@ -85,7 +85,7 @@ def module_scope_tag(branch: Optional[str], parent_subfolder: str = "") -> str:
     **No-op when the parent is whole-repo** (`parent_subfolder == ""`): returns
     "" so the module repo name is byte-identical to today. When the parent is a
     subfolder wiki, returns the parent's FULL `scope_id` + "_" (e.g.
-    `b-<16hex>_`), so e.g. root-acme's `common` module and acme/fortincm's
+    `b-<16hex>_`), so e.g. root-acme's `common` module and acme/subrepo's
     `common` module get DISTINCT override keys + nested dirs (no cross-write).
 
     We embed the full 64-bit scope_id (not a truncated 8-hex tag) with its

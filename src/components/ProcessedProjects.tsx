@@ -295,7 +295,7 @@ export default function ProcessedProjects({
                     </span>
                     {/* Subfolder scope chip — makes a subfolder-scoped wiki
                         visually distinct from the whole-repo card (the
-                        headline FortiNAC vs fortincm case). Absent for
+                        headline whole-repo vs subfolder case). Absent for
                         whole-repo entries. */}
                     {project.subfolder && (
                       <span

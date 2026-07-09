@@ -5,7 +5,7 @@
 // is NO host-specific path baked anywhere (unlike a hardcoded `docker build
 // /Users/...`). Everything host-specific is a PARAMETER or a CREDENTIAL.
 //
-// Persistence model (see DEVOPS.md): ALL durable state — jobs.db, secret.key,
+// Persistence model (README § Deployment): ALL durable state — jobs.db, secret.key,
 // wikicache, clones — lives on the Docker NAMED VOLUME `${VOLUME_NAME}`, NOT in
 // the image and NOT in the container's writable layer. This pipeline ATTACHES
 // the volume (`-v`) but NEVER creates or deletes it: the volume's lifecycle

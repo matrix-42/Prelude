@@ -671,7 +671,7 @@ async def audit_backfill_sweep(store) -> int:
 
     # Hygiene repair walks wikis ON DISK — a wiki with no job history
     # (generated before the job store, or restored from backup) still gets
-    # repaired (live gap: the fortincm wiki had no GENERATE_WIKI rows and
+    # repaired (live gap: a subfolder wiki had no GENERATE_WIKI rows and
     # the sweep skipped it entirely). Backfill enqueueing below still keys
     # off job rows, because a successor needs the original job's params.
     def _disk_keys() -> list:

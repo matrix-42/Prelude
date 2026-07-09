@@ -38,7 +38,7 @@ cp .env.docker.example .env.docker   # set CLAUDE_CODE_OAUTH_TOKEN (+ optional p
 docker compose --env-file .env.docker up -d --build
 ```
 
-Secrets are injected at runtime, never baked. The `prelude-data` volume holds all durable context + state and survives `docker rm`/redeploys. For the Jenkins-host deploy (graceful redeploy, `safe_to_redeploy` gate, secret injection), see `DOCKER.md` / `DEVOPS.md` and the repo's `Jenkinsfile`.
+Secrets are injected at runtime, never baked. The `prelude-data` volume holds all durable context + state and survives `docker rm`/redeploys. For the Jenkins-host deploy (graceful redeploy, `safe_to_redeploy` gate, secret injection), wire the repo's **`Jenkinsfile`** as a Jenkins "Pipeline from SCM" job — see [Deployment](#deployment).
 
 ---
 
@@ -136,7 +136,8 @@ Each repo+branch gets its **own** context, identified by a 5-part, branch-aware 
 │   ├── manifest.json   generation.yaml   pages/*.md
 │   ├── modules/<name>/{manifest.json, generation.yaml, pages/*.md}
 │   └── rounds/<page_id>/...  per-page round cache
-├── clones/<key>/   jobs.db   secret.key   guidance/<type>__<owner>__<repo>.md
+├── clones/<key>/   jobs.db   analytics.db   faq.db   secret.key
+├── guidance/<type>__<owner>__<repo>.md   faq_config/<type>__<owner>__<repo>.yaml
 ```
 
 Module output nests under the parent via a **storage-dir override**: the orchestrator computes a 5-part module key (carrying the parent branch) and maps it to `<parent>/modules/<name>/`; because the sub-job threads the same branch through every storage call, its writes land there rather than in a separate top-level corpus.
@@ -166,18 +167,21 @@ All long work runs as jobs in a SQLite store (`docs/SCHEDULER.md`); `job_store.p
 
 ## Keeping context fresh & correct
 
-This is the *management* half — two self-maintaining loops.
+This is the *management* half — three self-maintaining loops.
 
 ```mermaid
 flowchart LR
     commit["source commit"] --> stale["STALE_UPDATE<br/>diff → refresh changed pages"] --> ctx[("context corpus")]
     ctx --> agent["agent reads + verifies<br/>against live source"]
     agent -- "page wrong" --> report["report conflict"] --> auto["Auto Correction<br/>verify at baseline → fix"] --> ctx
+    agent -- "questions asked" --> faq["FAQ maintenance<br/>cluster → answer from source → gate"] --> ctx
 ```
 
 **`STALE_UPDATE`** (`api/jobs/stale_update.py`, usually a daily cron per corpus) keeps it current: branch-drift guard → `git pull` (reusing the stored token — the `git pull ok | token=yes | HEAD a -> b` log is the proof) → diff changed files since the baseline commit → LLM **selector** picks affected pages → **updater** applies edits or a full rewrite (shrink-guarded, error-contained per page) → advance the baseline commit + `git` block.
 
 **Auto Correction** is the `CONFLICT_RECONCILE` schedule (default `30 3 * * *`, toggle at `/api/settings/auto-correction`, on by default). Conflict reports (`POST /api/wiki/conflicts`) are **untrusted hints**. When the job fires (`api/jobs/conflict_reconcile.py`): reclaim stale leases → cheaply dismiss invalid reports (page gone, bad key) → for each survivor, load the **baseline source** and ask the model whether the page actually contradicts it; verdict `fix` edits the page, others dismiss. A genuinely-wrong page is corrected; a bogus report is dismissed.
+
+**Usage-driven FAQ** is the third loop (`FAQ_MAINTENANCE`, default `20 2 * * *`): the corpus grows toward what people *actually ask*. Skill usage reports real questions; the nightly job clusters them (an LLM merge pass with no tools), scores each cluster by decayed asking frequency, and admits the top questions into a bounded served set (≤100 per wiki, two admission routes with an eviction margin so the list can't thrash). Each admitted question gets a **source-only answer**: a read-only `claude` pass over the live clone — never over generated pages, so generated artifacts can't feed on each other — and the answer must survive a **deterministic citation gate** (every `file:line` verified against the commit blob; bare filenames are repaired to unique full paths first; a failed answer stays unpublished and retries on a backoff schedule, then gives up). Published FAQ pages appear in the wiki under `prelude-faq/` with an index the skill reads **first** — a matching FAQ entry answers dramatically faster than an atlas walk (paired A/B: −109 s median on covered questions), and every claim still carries its source citation for verification. A `/faq` dashboard shows served/latent clusters, rankings, and per-repo settings.
 
 ---
 
@@ -186,7 +190,7 @@ flowchart LR
 Context is meant to be consumed by other agents. The backend exposes a **lookup API** and ships a ready-to-use Claude Code **skill package**.
 
 - `GET /api/wiki/lookup/resolve?repo=&branch=` → 5-part key; `…/list`, `…/list/{key}` (index), `…/page/{key}/{page_id}`, `…/search/{key}?q=`.
-- `GET /api/wiki/skill-package/{key}?server_url=` → a ZIP with `SKILL.md`, a pre-filled `config.env`, and `scripts/{sync.sh, report-conflict.sh}`. The skill's loop: **sync** (idempotent, pull-only — *prefill the local context*) → read index + overview → read task-relevant pages → **verify claims against live source** → optionally **report a conflict**.
+- `GET /api/wiki/skill-package/{key}?server_url=` → a ZIP with `SKILL.md`, a pre-filled `config.env`, and `scripts/{sync.sh, report-conflict.sh}`. The skill's loop: **sync** (idempotent, pull-only — *prefill the local context*) → **FAQ index first** (real previously-asked questions with source-verified answers — the fast path) → read index + overview → read task-relevant pages → **verify claims against live source** → optionally **report a conflict**. A repo-unbound **generic** package (`GET /api/wiki/skill-package-generic`) resolves which wiki to use from the agent's own git remote/branch at question time.
 - `GET /api/wiki/pages-zip/{key}` → the whole corpus as a ZIP.
 
 ---
@@ -206,9 +210,9 @@ All under `api/api.py`; write paths that take a `repo_key` require the 5-part fo
 
 ## Deployment
 
-**One container** (`Dockerfile`, multi-stage: Next standalone → Python venv via `uv` → runtime with Node + `claude` CLI + `git`), both processes under `supervisord` with `tini` as PID 1. Non-root, `cap_drop: ALL`, `no-new-privileges`, resource + log-rotation caps; publishes `3000`/`8001`; `HEALTHCHECK` → `/health`.
+**One container** (`Dockerfile`, multi-stage: Next standalone → Python venv via `uv` → runtime with Node + `claude` CLI + `git`), both processes under `supervisord` with `tini` as PID 1. Non-root, `cap_drop: ALL`, `no-new-privileges`, resource + log-rotation caps; `HEALTHCHECK` → `/health`. **Single ingress: exactly one published port** — `3000` serves the UI *and* forwards `/api/*` to the backend, which binds loopback-only inside the container (`8001` is never published).
 
-**All durable state on one named volume** at `/home/prelude/.prelude` — it survives `docker rm` + new image, so a redeploy **preserves the context corpus, jobs, schedules, and tokens** (the deploy only attaches the volume; it never creates or deletes it — DevOps owns its lifecycle and backups). The repo's **`Jenkinsfile`** is a DevOps-ready "Pipeline from SCM": checkout → build → **`safe_to_redeploy` gate** → **graceful `docker stop -t`** (so in-flight jobs are rescued) → run with `--restart unless-stopped` → verify. You wire it once (Pipeline-from-SCM → this repo's `Jenkinsfile`), supply the `claude-oauth-token` credential, and set its parameters (image/volume/ports/bind); secrets come from Jenkins credentials, never baked. **`DEVOPS.md`** is the full deploy contract (parameters, volume lifecycle, backups); `DOCKER.md` covers local usage.
+**All durable state on one named volume** at `/home/prelude/.prelude` — it survives `docker rm` + new image, so a redeploy **preserves the context corpus, jobs, schedules, and tokens** (the deploy only attaches the volume; it never creates or deletes it — its lifecycle, backups included, belongs to whoever operates the host; back it up like a database, and never run two containers against one volume). The repo's **`Jenkinsfile`** is the deploy contract, ready to wire as a Jenkins "Pipeline from SCM" job: checkout → build (git SHA baked into the image for `/api/diagnostics`) → **`safe_to_redeploy` gate** (never replaces a container mid-generation unless `FORCE_REDEPLOY`) → **graceful `docker stop -t`** (in-flight jobs are rescued and resume) → run with `--restart unless-stopped` → verify (health, diagnostics through the front port, a live `claude` auth check that treats a temporary rate-limit as non-fatal). It needs two Jenkins credentials — `claude-oauth-token` and `prelude-diag-token` — plus optional `prelude-secret-key` when `INJECT_SECRET_KEY` is set; everything host-specific (image/volume/port/bind/memory) is a job parameter. Egress required: the Anthropic API and your git host. If the build network sits behind a TLS-inspecting firewall, drop the site's root CA into `deploy/certs/` before building (empty by default; the build installs any `.crt` found there).
 
 ---
 
@@ -226,7 +230,7 @@ Pytest markers: `unit`, `api`, `integration`, `real_llm` (opt out of the disarme
 
 ## Configuration
 
-Ports come from `.env` / `.env.local`. Common runtime env vars (see `DEVOPS.md` + code for the full set):
+Ports come from `.env` / `.env.local`. Common runtime env vars (see code for the full set):
 
 | Var | Purpose |
 |---|---|

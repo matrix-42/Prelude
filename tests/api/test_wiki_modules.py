@@ -81,15 +81,15 @@ class TestEnsureModules:
 
 
 def test_readme_intro_never_leaks_fences(tmp_path):
-    """USER live report (FortiNCM atlas): a README whose closing fence sits
+    """USER live report (live atlas): a README whose closing fence sits
     after a blank line got its opening fence + SQL body picked as the intro —
     the unclosed fence broke the atlas render from that module onward and
     leaked CREATE USER credentials text into the index."""
     from api.wiki_modules import _pick_readme_intro
-    mod = tmp_path / "FortiDataSyncer"
+    mod = tmp_path / "DataSyncer"
     mod.mkdir()
     (mod / "README.md").write_text(
-        "# FortiNCM\n\n\n## DataSyncer\n\n### Create user\n\n"
+        "# AcmeApp\n\n\n## DataSyncer\n\n### Create user\n\n"
         "```\nCREATE USER data_syncer@'localhost' IDENTIFIED BY 'x';\n"
         "GRANT ALL PRIVILEGES ON *.* TO data_syncer@'localhost';\n\n```\n\n"
         "The syncer replicates MySQL binlog events to peer nodes.\n")

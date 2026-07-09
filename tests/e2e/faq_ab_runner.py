@@ -3,7 +3,7 @@
 
 Arm A: full skill package (FAQ fast path present).
 Arm B: identical copy with pages/prelude-faq/ REMOVED (feature hidden).
-Both arms run inside the REAL FortiNAC clone (so source verification works),
+Both arms run inside the REAL target clone (so source verification works),
 same model, same read-only tools, alternating A/B order per question.
 
 Metrics per run (JSON rows in docs/FAQ_LIFE_P3_RESULTS.json):
@@ -19,8 +19,8 @@ import subprocess
 import sys
 import time
 
-RK = "github__fortinac__FortiNAC__b-3bc77bf96558e814__en"
-CLONE = os.path.expanduser("~/.prelude/clones/github__fortinac__FortiNAC")
+RK = os.environ["PRELUDE_E2E_REPO_KEY"]          # e.g. github__owner__repo__b-<16hex>__en
+CLONE = os.path.expanduser(os.environ["PRELUDE_E2E_CLONE"])  # the target repo clone
 WORK = os.path.expanduser("~/tmp/faq-ab")
 OUT = "docs/FAQ_LIFE_P3_RESULTS.json"
 PROMPT = (

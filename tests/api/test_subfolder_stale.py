@@ -60,7 +60,7 @@ OWNER = "acme-org"
 REPO = "acme"
 LANG = "en"
 BRANCH = "main"
-SUB = "fortincm"
+SUB = "subrepo"
 PROVIDER = "claude-code-subscription"
 
 
@@ -76,7 +76,7 @@ def _git(repo, *args):
 
 @pytest.fixture
 def clone(tmp_path):
-    """A real git checkout (the clone_root / whole repo) with a `fortincm`
+    """A real git checkout (the clone_root / whole repo) with a `subrepo`
     subfolder (the scope_root)."""
     p = tmp_path / "clone_root"
     p.mkdir()
@@ -178,7 +178,7 @@ def _stub_llm(monkeypatch, responses):
 def test_repo_toplevel_from_clone_root_and_scope_root(clone):
     """repo_toplevel resolves the clone root whether handed clone_root
     (local-style local_path) or scope_root (remote-style, = init.repo_path)."""
-    _commit(clone, {"fortincm/gui/a.py": "x\n"}, "init")
+    _commit(clone, {"subrepo/gui/a.py": "x\n"}, "init")
     scope_root = clone / SUB
     assert scope_root.is_dir()
 
@@ -229,11 +229,11 @@ def test_changed_files_since_scope_relative_at_subdir(clone):
     """At scope_root, --relative yields ONLY files under the subfolder, with the
     subfolder prefix stripped (scope-relative)."""
     base = _commit(clone, {
-        "fortincm/gui/a.py": "1\n",
+        "subrepo/gui/a.py": "1\n",
         "other/b.py": "1\n",
     }, "init")
     _commit(clone, {
-        "fortincm/gui/a.py": "2\n",        # under scope -> included, stripped
+        "subrepo/gui/a.py": "2\n",        # under scope -> included, stripped
         "other/b.py": "2\n",               # outside scope -> excluded
     }, "edit both")
 
@@ -244,7 +244,7 @@ def test_changed_files_since_scope_relative_at_subdir(clone):
 
     # At clone_root it is root-relative / sees everything (whole-repo behavior).
     changed_root = sorted(git_log.changed_files_since(str(clone), since=base))
-    assert changed_root == ["fortincm/gui/a.py", "other/b.py"]
+    assert changed_root == ["other/b.py", "subrepo/gui/a.py"]
 
 
 # ---------------------------------------------------------------------------
@@ -287,17 +287,17 @@ async def test_scoped_stale_update_isolates_storage(clone, store, monkeypatch):
     NEVER the whole-repo wiki. Seed both; change a file under the subfolder; run
     the scoped job; assert only the scoped baseline + page changed."""
     base = _commit(clone, {
-        "fortincm/gui/auth.py": "old\n",
+        "subrepo/gui/auth.py": "old\n",
         "other/unrelated.py": "x\n",
     }, "init")
 
     # Whole-repo wiki: baseline at `base`. Sources are repo-relative. Bare page
     # ids land in pages/<id>.md (read_page resolves them the same way).
     _seed_wiki(base, "",
-               {"auth": ["fortincm/gui/auth.py"]},
+               {"auth": ["subrepo/gui/auth.py"]},
                {"auth": "# WHOLE auth\n\nwhole body\n"},
                str(clone))
-    # Scoped wiki (rooted at fortincm): sources are SCOPE-relative
+    # Scoped wiki (rooted at subrepo): sources are SCOPE-relative
     # (`gui/auth.py`), matching the `--relative` diff output at scope_root.
     _seed_wiki(base, SUB,
                {"auth": ["gui/auth.py"]},
@@ -305,7 +305,7 @@ async def test_scoped_stale_update_isolates_storage(clone, store, monkeypatch):
                str(clone / SUB))
 
     # A real change UNDER the subfolder so the scope-relative diff is non-empty.
-    _commit(clone, {"fortincm/gui/auth.py": "new JWT impl\n"}, "switch to JWT")
+    _commit(clone, {"subrepo/gui/auth.py": "new JWT impl\n"}, "switch to JWT")
 
     selector = json.dumps({
         "to_update": [{"page_id": "auth", "priority": 1, "reason": "JWT"}],
@@ -351,10 +351,10 @@ async def test_scoped_stale_update_out_of_scope_change_is_noop_but_advances(
     (the documented zero-edit-advances-baseline behavior) and the whole-repo
     wiki is untouched."""
     base = _commit(clone, {
-        "fortincm/gui/a.py": "x\n",
+        "subrepo/gui/a.py": "x\n",
         "other/b.py": "1\n",
     }, "init")
-    _seed_wiki(base, "", {"p": ["fortincm/gui/a.py"]}, {"p": "# whole\n"},
+    _seed_wiki(base, "", {"p": ["subrepo/gui/a.py"]}, {"p": "# whole\n"},
                str(clone))
     _seed_wiki(base, SUB, {"a": ["gui/a.py"]}, {"a": "# scoped\n"},
                str(clone / SUB))
@@ -423,7 +423,7 @@ def test_wiki_context_scoped_resolves_scoped_dir(clone):
     """_wiki_context for a SCOPED repo_key recovers subfolder via
     subfolder_for_key and returns the SCOPED storage_dir + baseline — never the
     whole-repo wiki's."""
-    base = _commit(clone, {"fortincm/x.py": "x\n"}, "init")
+    base = _commit(clone, {"subrepo/x.py": "x\n"}, "init")
     _seed_wiki("whole-base", "", {"p": ["a.py"]}, {"p": "# whole\n"}, str(clone))
     _seed_wiki(base, SUB, {"a": ["x.py"]}, {"a": "# scoped\n"},
                str(clone / SUB))
@@ -502,12 +502,12 @@ async def test_scheduled_scoped_stale_update_targets_own_scope(
     STALE_UPDATE that advances only the SCOPED baseline (proves the recovered
     subfolder threads all the way through)."""
     from api.job_scheduler import _enrich_scheduled_params
-    base = _commit(clone, {"fortincm/gui/a.py": "old\n"}, "init")
-    _seed_wiki(base, "", {"p": ["fortincm/gui/a.py"]}, {"p": "# whole\n"},
+    base = _commit(clone, {"subrepo/gui/a.py": "old\n"}, "init")
+    _seed_wiki(base, "", {"p": ["subrepo/gui/a.py"]}, {"p": "# whole\n"},
                str(clone))
     _seed_wiki(base, SUB, {"a": ["gui/a.py"]}, {"a": "# scoped\n"},
                str(clone / SUB))
-    _commit(clone, {"fortincm/gui/a.py": "new\n"}, "edit")
+    _commit(clone, {"subrepo/gui/a.py": "new\n"}, "edit")
 
     selector = json.dumps({
         "to_update": [{"page_id": "a", "priority": 1, "reason": "x"}],
@@ -580,7 +580,7 @@ async def test_conflict_baseline_source_prefixes_subfolder(clone, monkeypatch):
     scope-relative citation must be prefixed with the subfolder. Assert the path
     handed to read_file_at_commit is `<subfolder>/<citation>`."""
     import api.jobs.conflict_reconcile as cr
-    base = _commit(clone, {"fortincm/gui/auth.py": "real source\n"}, "init")
+    base = _commit(clone, {"subrepo/gui/auth.py": "real source\n"}, "init")
     _seed_wiki(base, SUB, {"a": ["gui/auth.py"]}, {"a": "# scoped\n"},
                str(clone / SUB))
     scoped_key = make_repo_key(REPO_TYPE, OWNER, REPO, LANG, BRANCH, SUB)
@@ -674,7 +674,7 @@ def test_wiki_context_scoped_fails_closed_when_subfolder_unrecoverable(
     return None (skip → dismissed_invalid), NEVER fall back to the whole-repo
     wiki."""
     import api.jobs.conflict_reconcile as cr
-    base = _commit(clone, {"fortincm/x.py": "x\n"}, "init")
+    base = _commit(clone, {"subrepo/x.py": "x\n"}, "init")
     _seed_wiki(base, SUB, {"a": ["x.py"]}, {"a": "# scoped\n"}, str(clone / SUB))
     scoped_key = make_repo_key(REPO_TYPE, OWNER, REPO, LANG, BRANCH, SUB)
 
@@ -692,7 +692,7 @@ def test_wiki_context_scoped_fails_closed_when_subfolder_mismatches(
     """A recovered subfolder that does NOT hash back to the key segment is
     rejected (cross-check, mirroring P4)."""
     import api.jobs.conflict_reconcile as cr
-    base = _commit(clone, {"fortincm/x.py": "x\n"}, "init")
+    base = _commit(clone, {"subrepo/x.py": "x\n"}, "init")
     _seed_wiki(base, SUB, {"a": ["x.py"]}, {"a": "# scoped\n"}, str(clone / SUB))
     scoped_key = make_repo_key(REPO_TYPE, OWNER, REPO, LANG, BRANCH, SUB)
 
@@ -732,7 +732,7 @@ def test_wiki_context_whole_repo_ignores_corrupt_nonempty_subfolder(
 def test_sources_to_repo_relative_real_module_prefixes():
     """Real module page (`<mod>__<stem>`): the module name is prefixed so the
     module-relative source becomes root-relative and intersects the diff. This
-    is the scoped MULTI-MODULE case (real dirs like fortincm/gui) and is the
+    is the scoped MULTI-MODULE case (real dirs like subrepo/gui) and is the
     pre-P6 behavior, unchanged."""
     from api.jobs.stale_update import _sources_to_repo_relative
     assert _sources_to_repo_relative("gui__auth", ["auth.py"]) == ["gui/auth.py"]
@@ -767,10 +767,10 @@ async def test_handler_remote_style_repo_path_is_scope_root(
     """Remote onboard: _enrich sets local_path = init.repo_path = scope_root.
     repo_toplevel must recover clone_root from it; git-metadata (HEAD) runs at
     clone_root; analysis (diff + LLM cwd) at scope_root; baseline scoped."""
-    base = _commit(clone, {"fortincm/gui/a.py": "old\n"}, "init")
+    base = _commit(clone, {"subrepo/gui/a.py": "old\n"}, "init")
     _seed_wiki(base, SUB, {"a": ["gui/a.py"]}, {"a": "# scoped\n"},
                str(clone / SUB))
-    _commit(clone, {"fortincm/gui/a.py": "new\n"}, "edit")
+    _commit(clone, {"subrepo/gui/a.py": "new\n"}, "edit")
 
     selector = json.dumps({
         "to_update": [{"page_id": "a", "priority": 1, "reason": "x"}],
@@ -868,7 +868,7 @@ async def test_scoped_stale_update_fails_when_pull_deletes_scope(
     the pull removes it upstream → the post-pull check fails with the clear
     diagnostic instead of diffing a missing dir and advancing the baseline."""
     import shutil
-    base = _commit(clone, {"fortincm/gui/a.py": "x\n"}, "init")
+    base = _commit(clone, {"subrepo/gui/a.py": "x\n"}, "init")
     _seed_wiki(base, SUB, {"a": ["gui/a.py"]}, {"a": "# scoped\n"},
                str(clone / SUB))
     _stub_llm(monkeypatch, [])
@@ -904,7 +904,7 @@ async def test_scoped_key_with_empty_params_subfolder_fails_closed(
     (e.g. _enrich left it unset because recovery didn't validate) must FAIL with
     a scope-mismatch — it must NOT fall through to reading/writing the WHOLE-REPO
     wiki. This is the authoritative handler guard (independent of _enrich)."""
-    base = _commit(clone, {"fortincm/gui/a.py": "x\n"}, "init")
+    base = _commit(clone, {"subrepo/gui/a.py": "x\n"}, "init")
     # Seed the WHOLE-REPO wiki so a fail-OPEN bug would find storage to corrupt.
     _seed_wiki(base, "", {"a": ["gui/a.py"]}, {"a": "# whole\n"}, str(clone))
     _stub_llm(monkeypatch, [])
@@ -932,15 +932,15 @@ async def test_scoped_key_with_wrong_params_subfolder_fails_closed(
     """A non-empty but WRONG params.subfolder (e.g. a stale schedule value that
     bypassed _enrich validation) that doesn't reconstruct the key segment also
     fails closed rather than mis-scoping."""
-    base = _commit(clone, {"fortincm/gui/a.py": "x\n", "other/b.py": "y\n"}, "init")
+    base = _commit(clone, {"subrepo/gui/a.py": "x\n", "other/b.py": "y\n"}, "init")
     _stub_llm(monkeypatch, [])
-    scoped_key = make_repo_key(REPO_TYPE, OWNER, REPO, LANG, BRANCH, SUB)  # "fortincm"
+    scoped_key = make_repo_key(REPO_TYPE, OWNER, REPO, LANG, BRANCH, SUB)  # "subrepo"
     job = await store.create_job(
         job_type=JobType.STALE_UPDATE, repo_key=scoped_key,
         trigger=TriggerType.MANUAL, priority=Priority.NORMAL, provider=PROVIDER,
         params={"owner": OWNER, "repo": REPO, "repo_type": REPO_TYPE,
                 "language": LANG, "local_path": str(clone), "branch": BRANCH,
-                "subfolder": "other"},   # wrong: key was built with "fortincm"
+                "subfolder": "other"},   # wrong: key was built with "subrepo"
     )
     await store.transition(job.job_id, JobStatus.RUNNING)
     fresh = await store.get_job(job.job_id)

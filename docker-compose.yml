@@ -1,7 +1,7 @@
 # Build + run Prelude on one host (the chosen Jenkins model). Usage:
 #   docker compose --env-file .env.docker up -d --build
 # On Jenkins the deploy job injects the secret env vars (from credentials)
-# instead of --env-file. See DOCKER.md / DEVOPS.md.
+# instead of --env-file. See README.md § Deployment.
 
 services:
   prelude:

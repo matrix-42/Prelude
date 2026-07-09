@@ -1,7 +1,7 @@
 # NOTE: no `# syntax=docker/dockerfile:1` directive on purpose. That directive
 # makes BuildKit pull the Dockerfile *frontend* image from Docker Hub over HTTPS
 # at the start of every build — which behind a TLS-inspecting firewall (the same
-# FortiGate that re-signs github/npm certs) hangs on a cert the Docker daemon
+# TLS-inspecting firewall that re-signs github/npm certs) hangs on a cert the Docker daemon
 # doesn't trust. This Dockerfile uses only standard instructions (multi-stage,
 # COPY --from, ARG/ENV, HEALTHCHECK) supported by BuildKit's built-in frontend,
 # so dropping the directive removes that external dependency with no feature loss.
@@ -11,7 +11,7 @@
 # the frontend proxies /api to http://127.0.0.1:8001 (loopback, pinned in
 # next.config.ts) — they must share a network namespace. Generation shells out
 # to the `claude` CLI and `git`, so the runtime carries node + claude + git.
-# See DOCKER.md (usage) and DEVOPS.md (deploy contract).
+# See README.md § Deployment for the deploy contract.
 
 # ---- Stage 1: build the Next.js standalone frontend ----
 FROM node:20-bookworm-slim AS web-build
@@ -78,7 +78,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git tini supervisor gnupg
 
 # Extra trust anchors for corporate / self-hosted TLS interception (e.g. a
-# FortiGate doing SSL deep-inspection re-signs HTTPS with a private root CA that
+# firewall doing SSL deep-inspection re-signs HTTPS with a private root CA that
 # public bundles don't carry). This MUST come before any HTTPS fetch below — the
 # *build* network is behind the same firewall, so the nodesource setup script
 # and `npm install` (and at runtime, `git clone`) all hit the re-signed certs;

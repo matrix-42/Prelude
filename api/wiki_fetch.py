@@ -57,7 +57,7 @@ def clone_dir_for(
     onboarding repo X on branch `main` and then on branch `7.6`
     silently REUSES main's checkout — the wiki for "7.6" ends up
     generated from main's tree, mislabeled. Bug observed May 2026
-    when the user onboarded fortinac/FortiNAC on 7.6 and got main's
+    when the user onboarded a repo on 7.6 and got main's
     content under a 7.6-keyed wikicache dir.
     """
     if branch:

@@ -6,7 +6,7 @@ The clean proof that guidance is keyed by the FULL wiki identity (not repo-level
 not repo+branch-level, not repo+subfolder-level) is a 4-cell matrix over
 branch × subfolder of the SAME repo:
 
-    | | root ("")  | subfolder ("fortincm") |
+    | | root ("")  | subfolder ("subrepo") |
     | main | GA      | GB                     |
     | 7.6  | GC      | GD                     |
 
@@ -33,15 +33,15 @@ RT, OWNER, REPO = "github", "acme", "acme"
 # The 4 identities: (branch, subfolder).
 CELLS = [
     ("main", ""),
-    ("main", "fortincm"),
+    ("main", "subrepo"),
     ("7.6", ""),
-    ("7.6", "fortincm"),
+    ("7.6", "subrepo"),
 ]
 TEXTS = {
     ("main", ""): "GA: whole repo on main",
-    ("main", "fortincm"): "GB: fortincm subfolder on main",
+    ("main", "subrepo"): "GB: subrepo subfolder on main",
     ("7.6", ""): "GC: whole repo on 7.6",
-    ("7.6", "fortincm"): "GD: fortincm subfolder on 7.6",
+    ("7.6", "subrepo"): "GD: subrepo subfolder on 7.6",
 }
 
 
@@ -115,7 +115,7 @@ def test_edit_isolation_other_cells_byte_unchanged():
     }
     before = {cell: paths[cell].read_bytes() for cell in CELLS}
 
-    target = ("main", "fortincm")
+    target = ("main", "subrepo")
     write_guidance_file(RT, OWNER, REPO, "GB EDITED — totally different bytes",
                         branch=target[0], subfolder=target[1])
 
@@ -153,7 +153,7 @@ def test_migration_legacy_fallback_whole_repo_only():
         "LEGACY repo-level guidance"
 
     # A subfolder wiki does NOT inherit the legacy file → empty.
-    assert read_guidance_file(RT, OWNER, REPO, branch="main", subfolder="fortincm") == ""
+    assert read_guidance_file(RT, OWNER, REPO, branch="main", subfolder="subrepo") == ""
 
     # Once the whole-repo identity file is written, it SHADOWS the legacy file.
     write_guidance_file(RT, OWNER, REPO, "NEW whole-repo identity guidance",
@@ -216,11 +216,11 @@ def test_subfolder_without_branch_is_rejected_not_legacy_overwrite():
     legacy_path.write_text("WHOLE-REPO legacy — must survive", encoding="utf-8")
 
     with _pytest.raises(ValueError):
-        guidance_file_path(RT, OWNER, REPO, branch=None, subfolder="fortincm")
+        guidance_file_path(RT, OWNER, REPO, branch=None, subfolder="subrepo")
     with _pytest.raises(ValueError):
-        write_guidance_file(RT, OWNER, REPO, "evil", branch=None, subfolder="fortincm")
+        write_guidance_file(RT, OWNER, REPO, "evil", branch=None, subfolder="subrepo")
     with _pytest.raises(ValueError):
-        read_guidance_file(RT, OWNER, REPO, branch=None, subfolder="fortincm")
+        read_guidance_file(RT, OWNER, REPO, branch=None, subfolder="subrepo")
 
     # Legacy file untouched.
     assert legacy_path.read_text(encoding="utf-8") == "WHOLE-REPO legacy — must survive"
@@ -233,7 +233,7 @@ def test_subfolder_without_branch_is_rejected_not_legacy_overwrite():
 async def test_api_subfolder_without_branch_400(client):
     """The guidance endpoints reject subfolder-without-branch with 400, not 500
     or a silent legacy overwrite."""
-    body = {"owner": OWNER, "repo": REPO, "repo_type": RT, "subfolder": "fortincm"}
+    body = {"owner": OWNER, "repo": REPO, "repo_type": RT, "subfolder": "subrepo"}
     post = await client.post("/api/wiki/guidance", json={**body, "text": "x"})
     assert post.status_code == 400, post.text
     get = await client.get("/api/wiki/guidance", params=body)
@@ -246,14 +246,14 @@ def test_guidance_exists_semantics():
     fallback), independent of emptiness — distinct from 'resolved text empty'."""
     # Nothing written yet.
     assert guidance_exists(RT, OWNER, REPO, branch="main", subfolder="") is False
-    assert guidance_exists(RT, OWNER, REPO, branch="main", subfolder="fortincm") is False
+    assert guidance_exists(RT, OWNER, REPO, branch="main", subfolder="subrepo") is False
 
     # Legacy file present → whole-repo exists (fallback), subfolder does NOT.
     legacy_path = guidance_file_path(RT, OWNER, REPO)
     legacy_path.parent.mkdir(parents=True, exist_ok=True)
     legacy_path.write_text("legacy", encoding="utf-8")
     assert guidance_exists(RT, OWNER, REPO, branch="main", subfolder="") is True
-    assert guidance_exists(RT, OWNER, REPO, branch="main", subfolder="fortincm") is False
+    assert guidance_exists(RT, OWNER, REPO, branch="main", subfolder="subrepo") is False
 
     # An empty identity file still counts as existing.
     write_guidance_file(RT, OWNER, REPO, "", branch="7.6", subfolder="lib")
@@ -309,10 +309,10 @@ async def test_api_level_distinct_cells_round_trip(client):
     cell_a = {"owner": OWNER, "repo": REPO, "repo_type": RT,
               "branch": "main", "subfolder": ""}
     cell_b = {"owner": OWNER, "repo": REPO, "repo_type": RT,
-              "branch": "main", "subfolder": "fortincm"}
+              "branch": "main", "subfolder": "subrepo"}
 
     ra = await client.post("/api/wiki/guidance", json={**cell_a, "text": "API-A whole repo"})
-    rb = await client.post("/api/wiki/guidance", json={**cell_b, "text": "API-B fortincm"})
+    rb = await client.post("/api/wiki/guidance", json={**cell_b, "text": "API-B subrepo"})
     assert ra.status_code == 200, ra.text
     assert rb.status_code == 200, rb.text
     # Distinct storage paths reported by the endpoint.
@@ -321,7 +321,7 @@ async def test_api_level_distinct_cells_round_trip(client):
     ga = await client.get("/api/wiki/guidance", params=cell_a)
     gb = await client.get("/api/wiki/guidance", params=cell_b)
     assert ga.json()["text"] == "API-A whole repo"
-    assert gb.json()["text"] == "API-B fortincm"
+    assert gb.json()["text"] == "API-B subrepo"
     assert ga.json()["text"] != gb.json()["text"]
     assert ga.json()["exists"] is True and gb.json()["exists"] is True
 
@@ -391,7 +391,7 @@ async def test_api_subfolder_does_not_inherit_legacy(client):
         "owner": OWNER, "repo": REPO, "repo_type": RT, "branch": "main", "subfolder": ""})
     sub = await client.get("/api/wiki/guidance", params={
         "owner": OWNER, "repo": REPO, "repo_type": RT, "branch": "main",
-        "subfolder": "fortincm"})
+        "subfolder": "subrepo"})
 
     assert whole.json()["text"] == "LEGACY via API test"
     assert whole.json()["exists"] is True

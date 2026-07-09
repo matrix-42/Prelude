@@ -1,7 +1,7 @@
 """Regression: a multi-module wiki must produce generation.yaml at the
 wiki root, even when the orchestrator gets no git_info.
 
-Bug history (user-reported, 2026-04-29): the fortinac_mvn run completed
+Bug history (user-reported, 2026-04-29): the acme_mvn run completed
 successfully but never appeared on the home page. Root cause: the only
 code path that wrote `generation.yaml` lived inside the `if git_info:`
 block at the *end* of run_multi_module_wiki, and was further gated on

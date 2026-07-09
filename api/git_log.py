@@ -136,7 +136,7 @@ def is_git_repo(repo_path: str) -> bool:
 
 def _pull_timeout_default() -> int:
     """Env-tunable pull timeout. The old fixed 30s guaranteed failure on
-    large catch-up fetches (live finding 2026-07-03: a shallow FortiNAC
+    large catch-up fetches (live finding 2026-07-03: a shallow large-repo
     clone owed a ~982k-object pack at ~6 MiB/s ≈ 3-5 min; every scheduled
     stale-update pull died at 30s and was mislabeled network/auth)."""
     try:
@@ -261,7 +261,7 @@ def commits_since(
     `first_parent=True` walks only the mainline (`git log --first-parent`):
     merge commits and direct pushes on the branch, hiding the individual
     commits inside merged feature branches. On merge-based repos this
-    collapses the noise to the meaningful changelog (e.g. FortiNAC 7.6:
+    collapses the noise to the meaningful changelog (live 7.6 example:
     73k reachable commits → 202 mainline merges for the same window).
     """
     if not since:

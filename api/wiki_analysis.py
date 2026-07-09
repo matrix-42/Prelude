@@ -30,7 +30,7 @@ def fetch_local_repo_structure(path: str, excluded_dirs: list = None,
     """Fetch file tree and README from a local path. Returns (file_tree, readme).
 
     excluded_dirs: list of top-level or path-prefix directory names to skip
-    (e.g. ['fortincm', 'gui']). Matched against directory NAMES during os.walk.
+    (e.g. ['subrepo', 'gui']). Matched against directory NAMES during os.walk.
     file_filter: optional FileFilter applying the included_files/excluded_files
     UI filters at the file level (no-op when inactive).
     """

@@ -409,7 +409,7 @@ def test_pull_never_raises(tmp_path):
 def test_commits_since_first_parent_excludes_feature_branch_commits(repo):
     """`first_parent=True` walks only the mainline: the merge commit and
     direct pushes, NOT the individual commits inside a --no-ff merged
-    feature branch (FortiNAC: 73k reachable vs 202 mainline)."""
+    feature branch (a large repo: 73k reachable vs 202 mainline)."""
     base = _write_and_commit(repo, {"a.txt": "base\n"}, "base")
     _git(repo, "checkout", "-q", "-b", "feat")
     _write_and_commit(repo, {"f1.txt": "1\n"}, "feat 1")

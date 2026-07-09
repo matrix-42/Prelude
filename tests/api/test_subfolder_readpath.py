@@ -8,11 +8,11 @@ subfolder is BYTE-IDENTICAL to today — it resolves the plain branch dir, query
 params default "", model fields default None/"".
 
 Covered here:
-- cache round-trip: POST /api/wiki_cache whole-repo vs subfolder="fortincm"
+- cache round-trip: POST /api/wiki_cache whole-repo vs subfolder="subrepo"
   (same owner/repo/branch, DIFFERENT content) → each GET returns its own; the
   whole-repo GET (no subfolder param) does NOT return the subfolder wiki.
-- DELETE scoped is isolated: deleting subfolder="fortincm" leaves whole-repo.
-- status scoped: a job whose params carry subfolder="fortincm" reads the scoped
+- DELETE scoped is isolated: deleting subfolder="subrepo" leaves whole-repo.
+- status scoped: a job whose params carry subfolder="subrepo" reads the scoped
   manifest/pages.
 - /api/branch/canonical returns the SCOPED key (and != whole-repo key).
 - /api/processed_projects carries subfolder + correct attribution (proves the
@@ -45,7 +45,7 @@ REPO = "acme"
 REPO_TYPE = "github"
 LANG = "en"
 BRANCH = "main"
-SUB = "fortincm"
+SUB = "subrepo"
 
 
 # ---------------------------------------------------------------------------
@@ -114,7 +114,7 @@ def _cache_body(page_content: str, *, subfolder: str | None = None) -> dict:
 # ---------------------------------------------------------------------------
 
 async def test_cache_round_trip_whole_repo_and_subfolder_distinct(client):
-    """POST whole-repo and subfolder="fortincm" (same repo+branch) with DIFFERENT
+    """POST whole-repo and subfolder="subrepo" (same repo+branch) with DIFFERENT
     page content; each GET returns its own; the two are distinct; and the
     whole-repo GET does NOT return the subfolder wiki."""
     # POST whole-repo (no subfolder key → byte-identical to a pre-feature write).
@@ -178,7 +178,7 @@ async def test_cache_post_subfolder_records_init_subfolder(client):
 # ---------------------------------------------------------------------------
 
 async def test_delete_scoped_leaves_whole_repo(client):
-    """Seed a whole-repo AND a scoped wiki; DELETE subfolder="fortincm" →
+    """Seed a whole-repo AND a scoped wiki; DELETE subfolder="subrepo" →
     the scoped wiki is gone, the whole-repo wiki SURVIVES."""
     _seed_wiki(_storage_dir(""), "WHOLE-REPO-MARKER")
     _seed_wiki(_storage_dir(SUB), "SUBFOLDER-MARKER", subfolder=SUB)
@@ -234,7 +234,7 @@ async def test_delete_scoped_removes_only_its_schedule(client, app, db_path):
 # ---------------------------------------------------------------------------
 
 async def test_status_reads_scoped_manifest_and_pages(client, app, db_path):
-    """A job whose params carry subfolder="fortincm" → status reads the SCOPED
+    """A job whose params carry subfolder="subrepo" → status reads the SCOPED
     manifest/pages (the scoped page surfaces)."""
     from api.job_model import JobType, Priority, TriggerType
     from api.job_store import JobStore
@@ -325,8 +325,8 @@ async def test_status_subfolder_recovered_from_generation_yaml(client, app, db_p
 # ---------------------------------------------------------------------------
 
 async def test_branch_canonical_returns_scoped_key(client, tmp_path):
-    """POST /api/branch/canonical with subfolder="fortincm" → repo_key folds the
-    subfolder in (== make_repo_key(...,"fortincm")) and != the whole-repo key.
+    """POST /api/branch/canonical with subfolder="subrepo" → repo_key folds the
+    subfolder in (== make_repo_key(...,"subrepo")) and != the whole-repo key.
     Explicit branch + local_path avoids any real git (mirrors
     test_e_branch_canonical_returns_matching_5part_key)."""
     body = {
@@ -358,7 +358,7 @@ async def test_branch_canonical_no_subfolder_is_whole_repo_key(client, tmp_path)
 
 async def test_processed_projects_carries_subfolder_and_attribution(client):
     """Seed a scoped wiki (generation.yaml init.subfolder + a manifest); the
-    /api/processed_projects entry for that key has subfolder=="fortincm" and the
+    /api/processed_projects entry for that key has subfolder=="subrepo" and the
     right branch — proving get_storage_dir_by_key resolves the SCOPED dir (the
     bug fix: the old code rebuilt the dir from parts and dropped the subfolder)."""
     # Seed BOTH so the list has two entries for the same repo+branch.
@@ -377,7 +377,7 @@ async def test_processed_projects_carries_subfolder_and_attribution(client):
     # Whole-repo entry: subfolder is "" / None.
     assert not by_id[root_key].get("subfolder")
     assert by_id[root_key]["branch"] == BRANCH
-    # Scoped entry: subfolder == "fortincm", correct branch + title.
+    # Scoped entry: subfolder == "subrepo", correct branch + title.
     assert by_id[sub_key]["subfolder"] == SUB
     assert by_id[sub_key]["branch"] == BRANCH
     # Title comes from the scoped dir's generation.yaml (capitalized repo name).
@@ -453,7 +453,7 @@ async def test_delete_whole_repo_leaves_scoped(client):
 # ---------------------------------------------------------------------------
 
 async def test_filters_scoped_isolation_and_noop(client, tmp_path):
-    """POST /api/wiki/filters for whole-repo and for subfolder="fortincm" (same
+    """POST /api/wiki/filters for whole-repo and for subfolder="subrepo" (same
     repo+branch) → each set of filters lands in its OWN dir (load_file_filters
     reads them back distinctly); the whole-repo filters dir is the pre-feature
     one (no-op). Explicit branch + local_path avoids real git."""
@@ -517,7 +517,7 @@ async def test_cache_post_unsafe_subfolder_400(client):
 
 async def test_delete_audit_detail_subfolder_conditional(client, app, db_path):
     """A whole-repo DELETE audit row carries NO 'subfolder' key (byte-identical
-    to pre-feature); a scoped DELETE records subfolder="fortincm"."""
+    to pre-feature); a scoped DELETE records subfolder="subrepo"."""
     from api.job_store import JobStore
     store = JobStore(db_path=str(db_path))
     app.state.store = store

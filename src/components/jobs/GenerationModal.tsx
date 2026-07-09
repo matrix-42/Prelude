@@ -475,7 +475,7 @@ export function GenerationModal({
                 type="text"
                 value={subfolder}
                 onChange={(e) => onSubfolderChange?.(e.target.value)}
-                placeholder="e.g. fortincm — leave blank for the whole repo"
+                placeholder="e.g. services/api — leave blank for the whole repo"
                 // See the Branch input above — identity field, autofill OFF so a
                 // stale subfolder is never re-injected on a fresh whole-repo onboard.
                 autoComplete="off"

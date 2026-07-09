@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LIFE 3-phase lifecycle e2e on the FortiNAC wiki (task #50).
+"""LIFE 3-phase lifecycle e2e on the target wiki (task #50).
 
 Phase 1 (this driver, `p1`): mass REAL-question usage with weight-pattern
 variety, gradually filling the 7/30/100d boards; >40 served pages; latent >
@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(__file__))
 import faq_matrix_driver as m
 
-RK = "github__fortinac__FortiNAC__b-3bc77bf96558e814__en"
+RK = os.environ["PRELUDE_E2E_REPO_KEY"]          # e.g. github__owner__repo__b-<16hex>__en
 LEDGER = "docs/FAQ_LIFE_LEDGER.json"
 QFILE = "docs/FAQ_LIFE_QUESTIONS.txt"
 rng = random.Random(42)
@@ -31,7 +31,7 @@ def save(st):
 
 
 def ident(session, actor):
-    return {"repo_key": RK, "repo_name": "FortiNAC", "repo_owner": "fortinac",
+    return {"repo_key": RK, "repo_name": RK.split("__")[2], "repo_owner": RK.split("__")[1],
             "branch": "main", "subfolder": "", "installation_id": "faq-life",
             "machine_id": "m-life", "actor_id": actor, "session_id": session,
             "session_provenance": "best_effort_local", "skill_version": "2.1.0"}

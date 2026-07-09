@@ -604,7 +604,7 @@ async def test_startup_sweep_skips_clean_capped_and_active(
 
 
 def test_strip_llm_preamble_live_findings_2026_07_03():
-    """Wrapper fence + preamble phrasings observed on the completed FortiNAC
+    """Wrapper fence + preamble phrasings observed on a completed live
     wiki: whole-page ```markdown wrapper (repo landing arch-overview) and
     'Here is the generated…' / 'I have enough…' / 'I have sufficient…'
     narration (gui/nacos synthesis pages). A page that legitimately STARTS

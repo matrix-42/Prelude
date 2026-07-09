@@ -346,7 +346,7 @@ async def test_root_and_subfolder_same_branch_are_distinct_jobs(
 
     b = await client.post(
         "/api/wiki/generate",
-        json={**BASE_REQUEST, "branch": "main", "subfolder": "fortincm"},
+        json={**BASE_REQUEST, "branch": "main", "subfolder": "subrepo"},
     )
     try:
         assert b.status_code == 200, b.text          # distinct identity → no 409
@@ -354,7 +354,7 @@ async def test_root_and_subfolder_same_branch_are_distinct_jobs(
         assert a_id != b_id
 
         root_rk = make_repo_key("github", "alice", "myrepo", "en", "main")
-        sub_rk = make_repo_key("github", "alice", "myrepo", "en", "main", "fortincm")
+        sub_rk = make_repo_key("github", "alice", "myrepo", "en", "main", "subrepo")
         assert root_rk != sub_rk                     # subfolder changes the key
         # Each job row was created under its own scoped repo_key.
         ja, jb = await store.get_job(a_id), await store.get_job(b_id)
@@ -413,15 +413,15 @@ async def test_subfolder_job_persists_normalized_subfolder(
 
     resp = await client.post(
         "/api/wiki/generate",
-        json={**BASE_REQUEST, "branch": "main", "subfolder": "fortincm/"},
+        json={**BASE_REQUEST, "branch": "main", "subfolder": "subrepo/"},
     )
     try:
         assert resp.status_code == 200, resp.text
         await _wait_for(lambda: "job" in captured, timeout=3.0)
         job = captured["job"]
-        assert json.loads(job.params)["subfolder"] == "fortincm"  # normalized
+        assert json.loads(job.params)["subfolder"] == "subrepo"  # normalized
         assert job.repo_key == make_repo_key(
-            "github", "alice", "myrepo", "en", "main", "fortincm")
+            "github", "alice", "myrepo", "en", "main", "subrepo")
     finally:
         proceed.set()
 
@@ -464,12 +464,12 @@ async def test_trigger_generate_scoped_key_includes_subfolder(
         await proceed.wait()
     _install(app, stub)
 
-    sub_key = make_repo_key("github", "alice", "myrepo", "en", "main", "fortincm")
+    sub_key = make_repo_key("github", "alice", "myrepo", "en", "main", "subrepo")
     resp = await client.post(
         "/api/jobs/trigger/GENERATE_WIKI",
         json={"repo_key": sub_key, "params": {
             "repo_type": "github", "owner": "alice", "repo": "myrepo",
-            "language": "en", "branch": "main", "subfolder": "fortincm",
+            "language": "en", "branch": "main", "subfolder": "subrepo",
             "repo_url": "https://github.com/alice/myrepo.git",
         }},
     )
@@ -480,7 +480,7 @@ async def test_trigger_generate_scoped_key_includes_subfolder(
         assert captured["repo_key"] == sub_key
         assert captured["repo_key"] != make_repo_key(
             "github", "alice", "myrepo", "en", "main")
-        assert captured["params"]["subfolder"] == "fortincm"
+        assert captured["params"]["subfolder"] == "subrepo"
     finally:
         proceed.set()
 
@@ -508,12 +508,12 @@ async def test_trigger_stale_update_force_rebuild_purges_only_scoped_dir(
     root_dir = Path(wiki_storage.get_storage_dir(
         "alice", "myrepo", "github", "en", "main"))
     sub_dir = Path(wiki_storage.get_storage_dir(
-        "alice", "myrepo", "github", "en", "main", "fortincm"))
+        "alice", "myrepo", "github", "en", "main", "subrepo"))
     root_dir.mkdir(parents=True, exist_ok=True)
     (root_dir / "marker.txt").write_text("root", encoding="utf-8")
     sub_dir.mkdir(parents=True, exist_ok=True)
     (sub_dir / "marker.txt").write_text("sub", encoding="utf-8")
-    sub_key = make_repo_key("github", "alice", "myrepo", "en", "main", "fortincm")
+    sub_key = make_repo_key("github", "alice", "myrepo", "en", "main", "subrepo")
 
     resp = await client.post("/api/jobs/trigger/STALE_UPDATE", json={
         "repo_key": sub_key, "force_rebuild": True,

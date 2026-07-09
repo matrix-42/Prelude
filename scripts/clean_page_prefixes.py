@@ -17,7 +17,7 @@ Safe to rerun — no-op if a page already starts with a valid marker.
 
 Usage:
     python3 scripts/clean_page_prefixes.py \\
-        --wiki-dir ~/.prelude/wikicache/local__local__fortincm_webservice__en
+        --wiki-dir ~/.prelude/wikicache/local__local__myrepo_webservice__en
 
 Options:
     --dry-run   Show what would change without writing.

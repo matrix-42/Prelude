@@ -39,7 +39,7 @@ def _enrich_scheduled_params(repo_key: str, params: dict) -> dict:
     Branch+scope-aware: the storage dir is resolved from the FULL repo_key via
     get_storage_dir_by_key — including the 5-part `b-<hex>` segment (which folds
     in the subfolder for a scoped wiki) — so a scheduled STALE_UPDATE for branch
-    7.6 / subfolder `fortincm` reads THAT wiki's generation.yaml. The previous
+    a release branch / subfolder-scoped wiki reads THAT wiki's generation.yaml. The previous
     version re-derived a 4-part key (dropping the branch_id) and read the
     wrong/absent legacy dir, so `local_path`/`branch` came back None and the
     handler failed its "requires local_path" precondition before the pull.

@@ -556,7 +556,7 @@ def test_sources_to_repo_relative_prefixes_module_pages():
     """Module pages store MODULE-relative filePaths; they must be prefixed
     with the module subdir to intersect repo-relative git diffs. Without
     this, multi-module per-page diffs are always empty and the updater
-    emits "no edits" for everything (the FortiNAC 7.6 live finding)."""
+    emits "no edits" for everything (a 7.6-branch live finding)."""
     from api.jobs.stale_update import _sources_to_repo_relative
     # module page → prefixed with "<module>/"
     assert _sources_to_repo_relative(

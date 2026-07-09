@@ -66,14 +66,14 @@ def test_enrich_scheduled_params_recovers_local_path_and_branch_5part(tmp_path):
     from api.job_model import _try_split_5part
     from api.job_scheduler import _enrich_scheduled_params
 
-    key = ws.make_wiki_key("github", "fortinac", "FortiNAC", "en", "7.6")
+    key = ws.make_wiki_key("github", "acme", "AcmeApp", "en", "7.6")
     assert _try_split_5part(key) is not None  # genuinely branch-aware
 
     sd = tmp_path / "wiki"
     sd.mkdir()
     (sd / "generation.yaml").write_text(
         "init:\n"
-        "  repo_path: /clones/fortinac-7.6\n"
+        "  repo_path: /clones/acme-7.6\n"
         "  branch: '7.6'\n",
         encoding="utf-8",
     )
@@ -83,7 +83,7 @@ def test_enrich_scheduled_params_recovers_local_path_and_branch_5part(tmp_path):
     finally:
         ws._STORAGE_DIR_OVERRIDES.pop(key, None)
 
-    assert out["local_path"] == "/clones/fortinac-7.6"
+    assert out["local_path"] == "/clones/acme-7.6"
     assert out["branch"] == "7.6"
 
 
