@@ -42,8 +42,6 @@ pipeline {
   environment {
     // Claude auth is injected from a Jenkins credential — never baked, never in SCM.
     CLAUDE_CODE_OAUTH_TOKEN = credentials('claude-oauth-token')
-    // Diagnostics token gates /api/diagnostics (used by the safe-to-redeploy gate + verify).
-    PRELUDE_DIAG_TOKEN      = credentials('prelude-diag-token')
     PATH                    = "/usr/local/bin:${env.PATH}"   // Jenkins PATH often lacks docker's dir
   }
 
@@ -79,7 +77,6 @@ pipeline {
             # container is the old two-port build or a new single-port one
             # (single-ingress S6 transition-safety).
             DIAG=$(docker exec "${CONTAINER_NAME}" curl -fsS \
-                     -H "X-Prelude-Diag-Token: ${PRELUDE_DIAG_TOKEN}" \
                      "http://127.0.0.1:8001/api/diagnostics" || echo '{}')
             echo "$DIAG" | tr ',' '\\n' | grep -iE 'safe_to_redeploy|running|pending|active_total' || true
             if echo "$DIAG" | grep -q '"safe_to_redeploy": *true'; then
@@ -120,7 +117,6 @@ pipeline {
             docker run -d --name "${CONTAINER_NAME}" \
               --restart unless-stopped \
               -e CLAUDE_CODE_OAUTH_TOKEN \
-              -e PRELUDE_DIAG_TOKEN \
               ${SECRET_KEY_OPT:+-e PRELUDE_SECRET_KEY} \
               -e TZ="${TZ:-America/Los_Angeles}" \
               -e PRELUDE_BIND_HOST=127.0.0.1 \
@@ -159,8 +155,7 @@ pipeline {
           # Diagnostics THROUGH THE FRONTEND host port — proves the single
           # ingress forwards /api to the (now loopback-only) backend.
           echo "DIAGNOSTICS (via frontend :${HTTP_PORT}):"
-          curl -fsS -H "X-Prelude-Diag-Token: ${PRELUDE_DIAG_TOKEN}" \
-            "http://127.0.0.1:${HTTP_PORT}/api/diagnostics" | tee diagnostics.json; echo
+          curl -fsS "http://127.0.0.1:${HTTP_PORT}/api/diagnostics" | tee diagnostics.json; echo
 
           echo "Backend port is NOT published (single ingress):"
           if curl -s -o /dev/null --max-time 3 "http://127.0.0.1:8001/health"; then
