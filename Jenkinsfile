@@ -26,7 +26,7 @@ pipeline {
     string(name: 'IMAGE_TAG',      defaultValue: 'latest',         description: 'Image tag to build/deploy')
     string(name: 'CONTAINER_NAME', defaultValue: 'prelude',        description: 'Container name')
     string(name: 'VOLUME_NAME',    defaultValue: 'prelude-data',   description: 'Docker NAMED volume for durable state (DevOps-managed; never deleted by this job)')
-    string(name: 'BIND_ADDR',      defaultValue: '127.0.0.1',      description: 'Host interface to publish on (loopback by default; set to an internal IP only behind a firewall)')
+    string(name: 'BIND_ADDR',      defaultValue: '0.0.0.0',        description: 'Host interface to publish on. 0.0.0.0 = every interface (team access via the host address) — the app has NO login of its own, so use this default only on a host reachable exclusively from the trusted internal network; set 127.0.0.1 to restrict to the host itself.')
     string(name: 'HTTP_PORT',      defaultValue: '3000',           description: 'Host port → container 3000 (UI)')
     string(name: 'MEM_LIMIT',      defaultValue: '6g',             description: 'Container memory cap')
     string(name: 'STOP_GRACE',     defaultValue: '45',             description: 'Seconds to wait for graceful shutdown (must exceed PRELUDE_SHUTDOWN_GRACE_SECONDS)')
