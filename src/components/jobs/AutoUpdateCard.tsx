@@ -183,7 +183,9 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
           }}
         />
       ) : (
-        <div className="flex flex-wrap gap-2">
+        // 2x2 grid so the four actions align in clean columns (user UX
+        // feedback 2026-07-10; the old flex-wrap left ragged rows).
+        <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
             data-testid="edit-schedule"
@@ -242,9 +244,13 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
               }
               refreshSchedules();
             }}
-            className="ml-auto px-3 py-1 text-xs rounded border border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950"
+            // Removes THE SCHEDULE ONLY — never the wiki. The old label
+            // "Disable + delete" read as if something bigger got deleted
+            // (user UX feedback 2026-07-10); name the object instead.
+            title="Remove this update schedule. The wiki itself is not affected."
+            className="px-3 py-1 text-xs rounded border border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950"
           >
-            Disable + delete
+            Delete schedule
           </button>
         </div>
       )}
