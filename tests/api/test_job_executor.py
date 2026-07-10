@@ -471,3 +471,97 @@ async def test_reconcile_poison_pill_after_too_many_resumes(
 async def test_shutdown_no_running_tasks_marks_clean(executor, store):
     drained = await executor.shutdown(grace_seconds=0.05)
     assert drained is True
+
+
+# ---------------------------------------------------------------------------
+# LIVE-FOUND ZOMBIE (2026-07-10): cancelling a job that is WAITING for the
+# per-provider LLM lock must still write the CANCELLED transition. Before
+# the fix, the CancelledError landed on the lock-acquisition await — outside
+# _run()'s handler — so the task died with the job stuck in RUNNING forever
+# (and later cancels 409'd because the task registry was already empty).
+# ---------------------------------------------------------------------------
+
+async def test_cancel_while_waiting_for_provider_lock(
+        executor, store, reset_handlers):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow(_job, _store):
+        started.set()
+        await release.wait()
+
+    reset_handlers[JobType.STALE_UPDATE] = slow
+
+    # Two LLM jobs, same provider: the second must queue on the lock.
+    j1 = await store.create_job(
+        job_type=JobType.STALE_UPDATE, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS)
+    j2 = await store.create_job(
+        job_type=JobType.STALE_UPDATE,
+        repo_key=make_repo_key("local", "alice", "otherrepo", "en", "main"),
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS)
+    for j in (j1, j2):
+        await store.transition(j.job_id, JobStatus.RUNNING)
+
+    executor._spawn(j1)
+    await started.wait()                      # j1 holds the provider lock
+    executor._spawn(j2)
+    await asyncio.sleep(0.05)                 # j2 parks on the lock await
+
+    # Cancel the LOCK-WAITER. Pre-fix: task died silently, status stayed
+    # RUNNING, and the job was uncancellable forever after.
+    assert await executor.cancel(j2.job_id) is True
+    for _ in range(100):
+        if (await store.get_job(j2.job_id)).status is JobStatus.CANCELLED:
+            break
+        await asyncio.sleep(0.02)
+    assert (await store.get_job(j2.job_id)).status is JobStatus.CANCELLED
+
+    # The runner is untouched by the waiter's cancellation and still
+    # cancels cleanly through _run's own handler (both poles).
+    assert (await store.get_job(j1.job_id)).status is JobStatus.RUNNING
+    assert await executor.cancel(j1.job_id) is True
+    for _ in range(100):
+        if (await store.get_job(j1.job_id)).status is JobStatus.CANCELLED:
+            break
+        await asyncio.sleep(0.02)
+    assert (await store.get_job(j1.job_id)).status is JobStatus.CANCELLED
+
+
+async def test_shutdown_drain_of_lock_waiter_rescues_to_pending(
+        executor, store, reset_handlers):
+    """The OTHER cancel origin (shutdown drain, not user): a lock-waiting
+    task must be rescued to PENDING/URGENT — not zombie, not CANCELLED."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow(_job, _store):
+        started.set()
+        await release.wait()
+
+    reset_handlers[JobType.STALE_UPDATE] = slow
+
+    j1 = await store.create_job(
+        job_type=JobType.STALE_UPDATE, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS)
+    j2 = await store.create_job(
+        job_type=JobType.STALE_UPDATE,
+        repo_key=make_repo_key("local", "alice", "otherrepo", "en", "main"),
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS)
+    for j in (j1, j2):
+        await store.transition(j.job_id, JobStatus.RUNNING)
+
+    executor._spawn(j1)
+    await started.wait()
+    executor._spawn(j2)
+    await asyncio.sleep(0.05)
+
+    # Shutdown with a zero grace window cancels both in-flight tasks with
+    # NO user_cancelled marks -> both route to the rescue path.
+    await executor.shutdown(grace_seconds=0)
+    s2 = (await store.get_job(j2.job_id)).status
+    assert s2 is JobStatus.PENDING, f"lock-waiter should be rescued, got {s2}"

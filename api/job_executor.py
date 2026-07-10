@@ -139,10 +139,66 @@ class JobExecutor:
     async def _run_with_provider_lock(self, job: PreludeJob) -> None:
         if job.job_type in LLM_JOB_TYPES:
             lock = self._llm_locks.setdefault(job.provider, asyncio.Lock())
-            async with lock:
-                await self._run(job)
+            try:
+                async with lock:
+                    await self._run(job)
+            except asyncio.CancelledError:
+                # LIVE-FOUND ZOMBIE (2026-07-10): a cancel that lands while
+                # the task is STILL WAITING for the provider lock dies on
+                # this await — _run() has not started, so its
+                # CancelledError handler (the only place the CANCELLED
+                # transition was written) never exists for this task. The
+                # job then stays RUNNING forever with no live task, and
+                # later cancels 409 ("non-cancellable"). Route the cancel
+                # here exactly like _run does. When the cancel lands
+                # INSIDE _run, its handler swallows it (no re-raise), so
+                # this outer handler cannot double-fire.
+                await self._route_cancelled(job)
         else:
             await self._run(job)
+
+    @staticmethod
+    async def _shielded(coro) -> None:
+        """Run a bookkeeping write to completion even if ANOTHER cancel
+        lands while it is in flight (codex hardening note: a repeated
+        task.cancel() re-injects CancelledError at the next await — the
+        outcome record must still land). The write keeps running in the
+        background if this await is interrupted."""
+        fut = asyncio.ensure_future(coro)
+        try:
+            await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            pass                      # write continues to completion
+
+    async def _route_cancelled(self, job: PreludeJob) -> None:
+        """Shared CancelledError routing: user-initiated cancel becomes
+        terminal CANCELLED; anything else (shutdown drain) is rescued to
+        PENDING (URGENT) for resume. Never raises."""
+        if job.job_id in self._user_cancelled:
+            self._user_cancelled.discard(job.job_id)
+            try:
+                await self._shielded(self._store.transition(
+                    job.job_id, JobStatus.CANCELLED, completed_at=now_aware(),
+                ))
+            except Exception:
+                logger.exception(
+                    f"[{job.job_id}] CANCELLED transition failed")
+        else:
+            try:
+                await self._shielded(self._store.rescue_to_pending_urgent(
+                    job.job_id, reason="cancelled_during_run",
+                ))
+            except Exception:
+                logger.exception(
+                    f"[{job.job_id}] rescue failed; marking CANCELLED")
+                try:
+                    await self._shielded(self._store.transition(
+                        job.job_id, JobStatus.CANCELLED,
+                        completed_at=now_aware(),
+                    ))
+                except Exception:
+                    logger.exception(
+                        f"[{job.job_id}] fallback CANCELLED transition failed")
 
     async def _run(self, job: PreludeJob) -> None:
         try:
@@ -262,31 +318,9 @@ class JobExecutor:
             # User-initiated cancel: terminal CANCELLED.
             # System-induced cancel (shutdown drain, unknown): RESCUE to
             # PENDING (URGENT) so the next dequeue (or restart) resumes it.
-            # Disk-authoritative resume in the handler skips already-done
-            # work, so re-running is cheap.
-            if job.job_id in self._user_cancelled:
-                self._user_cancelled.discard(job.job_id)
-                await self._store.transition(
-                    job.job_id, JobStatus.CANCELLED, completed_at=now_aware(),
-                )
-            else:
-                try:
-                    await self._store.rescue_to_pending_urgent(
-                        job.job_id, reason="cancelled_during_run",
-                    )
-                except Exception:
-                    logger.exception(
-                        f"[{job.job_id}] rescue failed; marking CANCELLED"
-                    )
-                    try:
-                        await self._store.transition(
-                            job.job_id, JobStatus.CANCELLED,
-                            completed_at=now_aware(),
-                        )
-                    except Exception:
-                        logger.exception(
-                            f"[{job.job_id}] fallback CANCELLED transition failed"
-                        )
+            # Routing shared with the lock-wait window via _route_cancelled
+            # (live zombie fix, 2026-07-10).
+            await self._route_cancelled(job)
             # Do not re-raise: the task is being cancelled by the caller.
         except Exception as e:
             logger.exception(f"[{job.job_id}] handler raised")
