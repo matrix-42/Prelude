@@ -114,7 +114,10 @@ test('home page: existing wiki → collision-fork shows two action buttons', asy
     // Wait for the collision fork (notice + two action buttons).
     const fork = page.locator('text=/already onboarded/i');
     await expect(fork).toBeVisible({ timeout: 5000 });
-    await expect(fork).toContainText(/branches are separate wikis/i);
+    // Copy updated by the subfolder-scoped-wiki feature: subfolders joined
+    // branches as identity dimensions ("Branches and subfolders are
+    // separate wikis."). Pre-existing spec drift, repaired 2026-07-09.
+    await expect(fork).toContainText(/branches and subfolders are separate wikis/i);
 
     // Both actions present.
     const viewBtn = page.getByRole('button', { name: /open existing wiki/i });
@@ -122,14 +125,21 @@ test('home page: existing wiki → collision-fork shows two action buttons', asy
     await expect(viewBtn).toBeVisible();
     await expect(onboardBtn).toBeVisible();
 
-    // "Onboard another branch" navigates to the repo page with
-    // intent=generate + focus=branch in the URL.
-    const [nav] = await Promise.all([
-        page.waitForURL(/\/octo\/demo\?.*focus=branch/, { timeout: 5000 }),
-        onboardBtn.click(),
-    ]);
-    expect(page.url()).toContain('intent=generate');
-    expect(page.url()).toContain('focus=branch');
+    // "Onboard another branch" no longer navigates with
+    // intent=generate + focus=branch: the committed pivot-mode redesign
+    // (present at HEAD) reveals an INLINE branch input on the home page
+    // instead (setPivotMode(true) → #home-pivot-branch, Enter submits via
+    // handleGenerateWiki with the typed branch). Pre-existing spec drift,
+    // repaired 2026-07-09. The full pivot NAVIGATION is not pinned here —
+    // it needs a branch-aware canonical/wiki_cache stub (this spec's stub
+    // always returns the same repo_key + cache hit, which re-collides).
+    await onboardBtn.click();
+    const pivotInput = page.locator('#home-pivot-branch');
+    await expect(pivotInput).toBeVisible();
+    await expect(pivotInput).toBeFocused();          // autoFocus contract
+    await expect(page.locator('text=/new branch name/i')).toBeVisible();
+    // Still on the home page — pivot mode is inline, not a navigation.
+    expect(page.url()).not.toContain('/octo/demo');
 });
 
 

@@ -221,6 +221,26 @@ export default function StatsPage() {
   const [drawer, setDrawer] = useState<{ interaction: InteractionRow;
     events: StatsEvent[] } | null>(null);
 
+  // Token health (token-expiry design): expiring/expired git tokens +
+  // the Claude OAuth token age/validity row. Best-effort — the stats
+  // page renders fully without it.
+  const [tokenAttention, setTokenAttention] = useState<{
+    git_tokens: Array<{ repo_key: string; state: string;
+      days_left: number | null; expires_at: string | null }>;
+    claude_token: { last_state?: string; last_detail?: string | null;
+      age_days?: number } | null;
+    warn_days: number } | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const r = await fetch('/api/secrets/attention');
+        if (!cancelled && r.ok) setTokenAttention(await r.json());
+      } catch { /* best-effort */ }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -305,6 +325,28 @@ export default function StatsPage() {
     const openConflicts = headline.conflicts_reported - headline.conflicts_resolved;
     if (openConflicts > 0) attention.push({
       label: 'Conflicts reported, not yet resolved', value: String(openConflicts) });
+  }
+  // Token health rows — independent of the analytics range/headline.
+  if (tokenAttention) {
+    const expired = tokenAttention.git_tokens.filter((g) => g.state === 'expired');
+    const authFailing = tokenAttention.git_tokens.filter((g) => g.state === 'auth_failing');
+    const expiring = tokenAttention.git_tokens.filter((g) => g.state === 'expiring');
+    if (expired.length > 0) attention.push({
+      label: 'Git tokens EXPIRED (updates failing)', value: String(expired.length) });
+    if (authFailing.length > 0) attention.push({
+      label: 'Git tokens failing authentication (likely revoked/expired)',
+      value: String(authFailing.length) });
+    if (expiring.length > 0) attention.push({
+      label: `Git tokens expiring within ${tokenAttention.warn_days} days`,
+      value: String(expiring.length) });
+    const ct = tokenAttention.claude_token;
+    if (ct?.last_state === 'invalid') attention.push({
+      label: 'Claude OAuth token invalid (expired or revoked)', value: '!' });
+    // ~1-year lifetime is a CONVENTION, not a documented guarantee — warn
+    // from 11 months so there is a month of slack to rotate it.
+    else if ((ct?.age_days ?? 0) >= 335) attention.push({
+      label: 'Claude OAuth token ~11+ months old (setup tokens last ~1 year by convention)',
+      value: `${ct?.age_days}d` });
   }
 
   const interactionColumns: Column<InteractionRow>[] = [

@@ -13,7 +13,7 @@ import Link from 'next/link';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FaBitbucket, FaBookOpen, FaComments, FaDownload, FaExclamationTriangle, FaFileExport, FaFolder, FaGithub, FaGitlab, FaHome, FaSync, FaTimes } from 'react-icons/fa';
-import { GenerationModal } from '@/components/jobs/GenerationModal';
+import { GenerationModal, StoredTokenState } from '@/components/jobs/GenerationModal';
 import { IdempotencyConflictModal } from '@/components/jobs/IdempotencyConflictModal';
 import { AutoUpdateCard } from '@/components/jobs/AutoUpdateCard';
 import { backendHttpUrl } from '@/utils/backendUrl';
@@ -257,13 +257,19 @@ export default function RepoWikiPage() {
       return '';
     }
   })();
-  const repoType = repoHost?.includes('bitbucket')
-    ? 'bitbucket'
-    : repoHost?.includes('gitlab')
-      ? 'gitlab'
-      : repoHost?.includes('github')
-        ? 'github'
-        : searchParams.get('type') || 'github';
+  // The explicit ?type= is the PERSISTED IDENTITY label (every home card and
+  // landing navigation sends it) and must win: repo_type is baked into the
+  // 5-part repo_key, so re-deriving it from the URL hostname would fork the
+  // same repo into a second identity — wiki_cache misses, invisible stored
+  // token, unfindable schedules (provider-diff review A2: a github-labeled
+  // wiki on a host whose name contains "gitlab" flipped identities here).
+  // Hostname sniffing survives only as a fallback when type is absent.
+  const repoType = searchParams.get('type')
+    || (repoHost?.includes('bitbucket')
+      ? 'bitbucket'
+      : repoHost?.includes('gitlab')
+        ? 'gitlab'
+        : 'github');
 
   // Import language context for translations
   const { messages } = useLanguage();
@@ -424,6 +430,12 @@ export default function RepoWikiPage() {
   // the regen modal as a masked sentinel so the user knows a token is in
   // effect. Re-fetched whenever the canonical 5-part key changes.
   const [hasStoredToken, setHasStoredToken] = useState(false);
+  // Full GET /api/secrets/token payload (expiry state + sibling wikis) —
+  // drives the expiry banner and the modal's save-token section. Bumping
+  // `tokenStateNonce` refetches (after a standalone save or modal close,
+  // so a token stored via the generate flow is also picked up).
+  const [tokenState, setTokenState] = useState<StoredTokenState | null>(null);
+  const [tokenStateNonce, setTokenStateNonce] = useState(0);
   // Phase 4 E (round 2 fix): the canonical 5-part `effectiveRepoKey`
   // tracks `branchOverride` rather than the URL `?branch=` directly,
   // so the regen modal's live edit (user typing a different branch)
@@ -439,6 +451,17 @@ export default function RepoWikiPage() {
   // the AutoUpdateCard's schedule query for ~one resolve round-trip;
   // we keep the previous key during the gap so the card stays
   // visible and update on success.
+  // Scope inputs `effectiveRepoKey` was RESOLVED FOR, vs the live inputs.
+  // While the user edits branch/subfolder, the page deliberately keeps the
+  // previous key so the AutoUpdateCard stays mounted — but token WRITES
+  // must not follow that grace: a fast "Save token" during the resolve
+  // round-trip would land on the OLD wiki, with sibling propagation (codex
+  // final gate #2). `scopeResolvePending` is computed synchronously in
+  // render (no effect-timing frame gap) and gates the modal's save flow
+  // and the expiry banner.
+  const [resolvedScope, setResolvedScope] = useState<string | null>(null);
+  const scopeResolvePending = resolvedScope !==
+    `${(branchOverride ?? branch ?? '').trim()} ${(subfolderOverride ?? subfolder).trim()}`;
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -479,12 +502,26 @@ export default function RepoWikiPage() {
           // Re-check after json() — a scope change in that window must not let
           // a stale resolve set an OLD-scope repo_key (which feeds the secret
           // store / job-attach / AutoUpdateCard lookups).
-          if (!cancelled && j?.repo_key) setEffectiveRepoKey(j.repo_key);
+          if (!cancelled && j?.repo_key) {
+            setEffectiveRepoKey(j.repo_key);
+            // Record WHICH scope inputs this key was resolved for, so
+            // renders can tell synchronously whether the key is current
+            // (see `scopeResolvePending` below).
+            setResolvedScope(`${reqB} ${reqSub}`);
+          }
         }
       } catch { /* offline / boot — leave empty; gated by callers */ }
     })();
     return () => { cancelled = true; };
   }, [effectiveRepoInfo, language, branch, branchOverride, subfolder, subfolderOverride]);
+  // Scope change (branch/subfolder edit) → drop the previous scope's token
+  // state immediately so the expiry banner never shows another wiki's token
+  // (danger zone D12). `hasStoredToken` is cleared too — otherwise the
+  // modal's "stored — leave blank to reuse" sentinel could describe the
+  // PREVIOUS scope until the new GET lands (dual-review finding). Nonce
+  // bumps deliberately do NOT clear — a refetch keeps the current display
+  // until fresh data lands (no flicker).
+  useEffect(() => { setTokenState(null); setHasStoredToken(false); }, [effectiveRepoKey]);
   useEffect(() => {
     let cancelled = false;
     if (!effectiveRepoKey) return;
@@ -494,17 +531,19 @@ export default function RepoWikiPage() {
         if (!cancelled && r.ok) {
           const j = await r.json();
           setHasStoredToken(!!j?.stored);
+          setTokenState(j as StoredTokenState);
         }
       } catch { /* offline / boot — fine */ }
     })();
     return () => { cancelled = true; };
-  }, [effectiveRepoKey]);
+  }, [effectiveRepoKey, tokenStateNonce]);
   const clearStoredToken = useCallback(async () => {
     if (!effectiveRepoKey) return;
     try {
       await fetch(`/api/secrets/token?repo_key=${encodeURIComponent(effectiveRepoKey)}`, { method: 'DELETE' });
     } finally {
       setHasStoredToken(false);
+      setTokenStateNonce((n) => n + 1);
     }
   }, [effectiveRepoKey]);
   const [wikiExistsOnDisk, setWikiExistsOnDisk] = useState(false);
@@ -639,27 +678,12 @@ export default function RepoWikiPage() {
   // currentPageId change, but effectiveRepoInfo / language can change too).
   const cacheParamsRef = useRef<Record<string, string>>({});
 
-  // Repo-specific guidance (content of <repo>/.prelude/guidance.md)
-  // If the home page stashed pending guidance, pick it up on mount.
-  // One-shot guard: when onboarding stashed guidance, protect it from being
-  // clobbered by the FIRST guidance-file load (the file is empty until the
-  // first generation persists it). Consumed after one load so a later repo
-  // switch (the page can persist across owner/repo nav — no key= remount)
-  // does NOT carry this repo's text onto another repo. See guidance load effect.
-  const pendingGuidanceRef = useRef(false);
-  const [guidanceText, setGuidanceText] = useState<string>(() => {
-    if (typeof window === 'undefined') return '';
-    try {
-      const key = `prelude:pending-guidance:${owner}/${repo}`;
-      const pending = sessionStorage.getItem(key);
-      if (pending) {
-        sessionStorage.removeItem(key);
-        pendingGuidanceRef.current = true;  // protect through the first empty-file load
-        return pending;
-      }
-    } catch { /* noop */ }
-    return '';
-  });
+  // Repo-specific guidance (content of <repo>/.prelude/guidance.md).
+  // The old `prelude:pending-guidance:*` sessionStorage hand-off from the
+  // landing page was removed with the dead ConfigurationModal (2026-07-09):
+  // nothing writes the key anymore — guidance is authored in this page's
+  // Generate Context modal (and persisted via saveGuidance).
+  const [guidanceText, setGuidanceText] = useState<string>('');
   const [guidanceFileText, setGuidanceFileText] = useState<string>('');  // last-loaded from server
   const [guidancePath, setGuidancePath] = useState<string>('');
   const [guidanceBusy, setGuidanceBusy] = useState<boolean>(false);
@@ -1637,14 +1661,8 @@ export default function RepoWikiPage() {
         if (d.text) {
           // File has content → authoritative; adopt it.
           setGuidanceText(d.text);
-          pendingGuidanceRef.current = false;
-        } else if (pendingGuidanceRef.current) {
-          // Empty file but onboarding stashed pending guidance for THIS mount —
-          // keep it (don't clobber); consume the one-shot so a later repo
-          // switch clears correctly instead of leaking this repo's text.
-          pendingGuidanceRef.current = false;
         } else {
-          // Empty file, no pending → clear (correct on repo switch).
+          // Empty file → clear (correct on repo switch).
           setGuidanceText('');
         }
       } catch (e) {
@@ -1849,6 +1867,42 @@ export default function RepoWikiPage() {
               {gitInfo && <GitBanner git={gitInfo} variant="full" className="mb-3" />}
 
 
+              {/* Token expiry warning (token-expiry design). Gated on
+                  tokenState, which is only ever fetched under the resolved
+                  canonical key (danger zone D12). `auth_failing` = updates
+                  are being rejected NOW (expiry may be unknowable — old
+                  GitLab, classic GitHub tokens); red like expired. */}
+              {!scopeResolvePending && tokenState && (tokenState.state === 'expired' || tokenState.state === 'expiring' || tokenState.state === 'auth_failing') && (
+                <div
+                  data-testid="token-expiry-banner"
+                  className={`mb-3 px-3 py-2 rounded-md border text-xs ${
+                    tokenState.state === 'expiring'
+                      ? 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  <p className="mb-1.5">
+                    {tokenState.state === 'auth_failing'
+                      ? `Git updates are failing with authentication errors (${tokenState.auth_fail_count ?? 1}× in a row) — the stored token is likely expired or revoked.`
+                      : tokenState.state === 'expired'
+                        ? `Git access token expired ${tokenState.expires_at} — updates will fail until it is replaced.`
+                        : `Git access token expires ${tokenState.expires_at}${
+                            tokenState.days_left !== null
+                              ? ` (${tokenState.days_left} day${tokenState.days_left === 1 ? '' : 's'} left)`
+                              : ''
+                          }.`}
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="token-expiry-banner-update"
+                    onClick={() => setIsGenerationModalOpen(true)}
+                    className="underline font-medium hover:opacity-80"
+                  >
+                    Update token
+                  </button>
+                </div>
+              )}
+
               {/* Generate / Regenerate Context button */}
               <div className="mb-3">
                 <button
@@ -1989,7 +2043,12 @@ export default function RepoWikiPage() {
 
       <GenerationModal
         isOpen={isGenerationModalOpen}
-        onClose={() => setIsGenerationModalOpen(false)}
+        onClose={() => {
+          setIsGenerationModalOpen(false);
+          // Dual-path explicitness: a token stored through EITHER path
+          // (standalone save or the generate flow) is reflected on reopen.
+          setTokenStateNonce((n) => n + 1);
+        }}
         isRegen={Object.keys(generatedPages).length > 0 || wikiExistsOnDisk}
         // The home page's collision-fork "Onboard another branch"
         // button navigates with `?intent=generate&focus=branch` so the
@@ -2010,6 +2069,16 @@ export default function RepoWikiPage() {
         showTokenInput={effectiveRepoInfo.type !== 'local'}
         hasStoredToken={hasStoredToken}
         onClearStoredToken={clearStoredToken}
+        // Standalone save-token flow (token-expiry design): only enabled
+        // once the canonical key is resolved — the modal hides the save UI
+        // when repoKey is undefined (danger zone D12 gating).
+        // Undefined while a branch/subfolder edit's canonical resolve is
+        // in flight (scopeResolvePending): the modal hides its save-token
+        // section, so a fast save can never land on the PREVIOUS scope
+        // (codex final gate #2).
+        repoKey={scopeResolvePending ? undefined : (effectiveRepoKey || undefined)}
+        tokenState={tokenState}
+        onTokenStateChange={() => setTokenStateNonce((n) => n + 1)}
         repositoryType={effectiveRepoInfo.type as 'github' | 'gitlab' | 'bitbucket'}
         branch={branchOverride}
         onBranchChange={setBranchOverride}
@@ -2024,6 +2093,9 @@ export default function RepoWikiPage() {
         isAuthLoading={isAuthLoading}
         onGenerate={(token, filters) => {
           setIsGenerationModalOpen(false);
+          // The generate flow may store the submitted token server-side at
+          // clone time — refetch so the banner/sentinel reflect it.
+          setTokenStateNonce((n) => n + 1);
           // Snapshot the action mode AT CLICK TIME: force_rebuild (purge) only
           // for a genuine Regenerate of an existing wiki — same signal the modal
           // renders as isRegen. A fresh onboard (no pages, not on disk) passes

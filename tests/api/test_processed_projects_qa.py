@@ -42,3 +42,59 @@ async def test_processed_projects_lists_seeded_wikis(client):
     assert entry["repo_type"] == "local"
     assert entry["language"] == "en"
     assert entry["branch"] == "main"
+
+
+async def test_processed_projects_token_badge_fields(client, app, monkeypatch):
+    """Token-expiry design (danger zone D9): entries with a stored token get
+    token_state/token_days_left; entries without one carry None and the
+    payload stays otherwise identical."""
+    from datetime import datetime, timedelta, timezone
+    from cryptography.fernet import Fernet
+    from api import wiki_storage
+    from api.job_model import make_repo_key
+    monkeypatch.setenv("PRELUDE_SECRET_KEY", Fernet.generate_key().decode())
+
+    for repo in ("tokrepo", "plainrepo"):
+        wiki_storage.update_generation_yaml_safe(
+            wiki_storage.get_storage_dir("alice", repo, "local", "en", "main"),
+            updates={"init": {"owner": "alice", "repo": repo,
+                              "repo_type": "local", "language": "en",
+                              "branch": "main"},
+                     # Real remote captured at generation time — the entry
+                     # must pass it through (provider-diff review B5: without
+                     # it the FE synthesizes a github.com URL, the wrong host
+                     # for self-hosted wikis).
+                     "git": {"branch": "main", "commit_short": "abc1234",
+                             "remote_url":
+                                 f"https://git.corp/acme/{repo}.git"}},
+        )
+
+    key = make_repo_key("local", "alice", "tokrepo", "en", "main")
+    r = await client.put("/api/secrets/token",
+                         json={"repo_key": key, "token": "tok-for-badge-test"})
+    assert r.status_code == 200
+    store = app.state.store
+    # UTC, matching _token_state's day math (a local date would skew by one
+    # day across the UTC midnight boundary).
+    utc_today = datetime.now(timezone.utc).date()
+    await store.set_secret_probe_meta(
+        key, "token",
+        expires_at=(utc_today + timedelta(days=3)).isoformat(),
+        verified_at="2026-01-01T00:00:00+00:00", probe_error=None)
+
+    resp = await client.get("/api/processed_projects")
+    assert resp.status_code == 200
+    body = resp.json()
+    tok = next(e for e in body if e["repo"] == "tokrepo")
+    plain = next(e for e in body if e["repo"] == "plainrepo")
+    assert tok["token_state"] == "expiring"
+    assert tok["token_days_left"] == 3
+    assert plain["token_state"] is None
+    assert plain["token_days_left"] is None
+    # Pre-existing contract intact on both entries.
+    for e in (tok, plain):
+        assert e["owner"] == "alice"
+        assert e["branch"] == "main"
+        # The REAL remote is passed through — never synthesized, never absent
+        # when generation.yaml carries it (provider-diff review B5).
+        assert e["repo_url"] == f"https://git.corp/acme/{e['repo']}.git"

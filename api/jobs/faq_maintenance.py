@@ -131,6 +131,9 @@ async def handle_faq_maintenance(job: PreludeJob, store) -> None:
             "phase": "repos", "run_id": run_id,
             "repos_done": sorted(repos_done)})
 
+    # ---- Claude token health probe (token-expiry design; danger zone D8) --
+    await _claude_token_health_probe(store, job.job_id)
+
     # ---- Step 8: GC + close (never fails the job) -------------------------
     gc_stats = await fstore.gc(base_cfg)
     stats["gc"] = gc_stats
@@ -148,6 +151,29 @@ async def handle_faq_maintenance(job: PreludeJob, store) -> None:
         summary=json.dumps(stats)))
     logger.info(f"[{job.job_id}] faq maintenance done: {json.dumps(stats)}")
     return None                        # never a successor dict (codex A10)
+
+
+async def _claude_token_health_probe(store, job_id: str) -> None:
+    """Nightly Claude-token health check (danger zone D8). Informational
+    only and HARD fail-open: every exception is swallowed, and this NEVER
+    falls back to a paid `claude -p` call (codex R2 cadence guardrail —
+    the CLI-ping fallback is deploy-time/manual only)."""
+    try:
+        import os as _os
+        if _os.environ.get("PRELUDE_TOKEN_PROBE_DISABLED") == "1":
+            return
+        tok = _os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
+        if not tok:
+            return
+        from api.claude_token_probe import (probe_claude_token,
+                                            token_fingerprint)
+        state, detail = await asyncio.to_thread(probe_claude_token, tok)
+        await store.record_claude_token_probe(
+            token_fingerprint(tok), state, detail, now_aware().isoformat())
+        logger.info(f"[{job_id}] claude token probe: {state}"
+                    + (f" ({detail})" if detail else ""))
+    except Exception as e:  # noqa: BLE001 — D8 rule
+        logger.debug(f"[{job_id}] claude token probe skipped: {e}")
 
 
 async def _process_repo(job, store, fstore: FAQStore, astore, rk: str,

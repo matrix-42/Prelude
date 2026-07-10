@@ -58,6 +58,24 @@ const markBg: Record<DiffMark, string> = {
 
 // ─── Props ────────────────────────────────────────────────────────────────────
 
+/** Shape of GET /api/secrets/token — presence + probed expiry state.
+ *  The raw token value is never part of any response. */
+export interface StoredTokenState {
+  stored: boolean;
+  expires_at: string | null;
+  verified_at: string | null;
+  probe_error: string | null;
+  days_left: number | null;
+  /** Consecutive AUTH pull failures recorded on the stored credential —
+   *  drives `auth_failing` (dead token on a provider whose expiry can't
+   *  be probed). */
+  auth_fail_count?: number;
+  state: 'ok' | 'expiring' | 'expired' | 'auth_failing' | 'unknown';
+  /** Other wikis of the SAME repo (branch/subfolder scopes) holding their
+   *  own token copy — disclosed before an apply-to-siblings save. */
+  siblings: string[];
+}
+
 interface GenerationModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -82,6 +100,17 @@ interface GenerationModalProps {
    *  blank reuses the stored token. */
   hasStoredToken?: boolean;
   onClearStoredToken?: () => void;
+  /** Canonical 5-part repo_key — enables the standalone "Save token"
+   *  flow (PUT /api/secrets/token without generating). When absent the
+   *  token section renders exactly as before (save UI hidden), which is
+   *  also the home onboarding modal's shape (danger zone D5). */
+  repoKey?: string;
+  /** Latest GET /api/secrets/token state for this repo (expiry display
+   *  + sibling disclosure). */
+  tokenState?: StoredTokenState | null;
+  /** Fired after a successful standalone token save so the parent can
+   *  refetch the stored-token state. */
+  onTokenStateChange?: () => void;
   repositoryType?: 'github' | 'gitlab' | 'bitbucket';
   branch?: string;
   onBranchChange?: (v: string) => void;
@@ -117,6 +146,7 @@ export function GenerationModal({
   guidanceFileText, guidanceUsed, guidancePath,
   guidanceBusy, onSaveGuidance,
   showTokenInput, hasStoredToken = false, onClearStoredToken,
+  repoKey, tokenState, onTokenStateChange,
   repositoryType = 'github',
   branch = '', onBranchChange,
   subfolder = '', onSubfolderChange,
@@ -152,6 +182,11 @@ export function GenerationModal({
   const tokenInputRef = useRef<HTMLInputElement>(null);
   const [localPlatform, setLocalPlatform] = useState<'github'|'gitlab'|'bitbucket'>(repositoryType);
   const [showTokenSection, setShowTokenSection] = useState(showTokenInput);
+  // Standalone token save (token-expiry design): update the stored token
+  // without generating. Only active when the parent passes `repoKey`.
+  const [tokenSaveBusy, setTokenSaveBusy] = useState(false);
+  const [tokenSaveMsg, setTokenSaveMsg] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
+  const [applyToSiblings, setApplyToSiblings] = useState(true);
 
   // Sync local state when modal opens
   useEffect(() => {
@@ -166,6 +201,9 @@ export function GenerationModal({
     setTab('edit');
     setSubmitting(false);
     setSubmitError(null);
+    setTokenSaveBusy(false);
+    setTokenSaveMsg(null);
+    setApplyToSiblings(true);
   }, [isOpen, excludedDirs, excludedFiles, includedDirs, includedFiles, repositoryType, showTokenInput]);
 
   const busy = guidanceBusy || submitting;
@@ -202,6 +240,59 @@ export function GenerationModal({
       await onSaveGuidance();
     } catch (e) {
       alert(`Save failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const handleSaveToken = async () => {
+    if (!repoKey) return;
+    // Same read order as handleGenerate: the uncontrolled input's DOM value
+    // is authoritative (captures password-manager autofill that never fired
+    // onChange); `localToken` is the fallback.
+    const raw = (tokenInputRef.current?.value ?? localToken).trim();
+    if (!raw) {
+      setTokenSaveMsg({ text: 'Enter a token to save.', tone: 'err' });
+      return;
+    }
+    setTokenSaveBusy(true);
+    setTokenSaveMsg(null);
+    try {
+      // Undisclosed multi-wiki writes are forbidden (dual-review finding):
+      // when the sibling list is unknown (GET failed / not landed yet),
+      // save ONLY this wiki — the checkbox the user could have unticked
+      // was never shown.
+      const applySiblings = tokenState ? applyToSiblings : false;
+      const r = await fetch('/api/secrets/token', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repo_key: repoKey,
+          token: raw,
+          apply_to_siblings: applySiblings,
+        }),
+      });
+      const j = await r.json().catch(() => null);
+      if (!r.ok) {
+        throw new Error(j?.detail ? String(j.detail) : `HTTP ${r.status}`);
+      }
+      // Clear the field so the masked "stored" sentinel takes over.
+      if (tokenInputRef.current) tokenInputRef.current.value = '';
+      setLocalToken('');
+      const rs = j?.recovery_status as string | undefined;
+      const text =
+        rs === 'created' || rs === 'woken'
+          ? 'Token saved — an update job was queued to retry with it.'
+          : rs === 'waiting_active'
+            ? 'Token saved — an active update job will pick it up.'
+            : 'Token saved.';
+      setTokenSaveMsg({ text, tone: 'ok' });
+      onTokenStateChange?.();
+    } catch (e) {
+      setTokenSaveMsg({
+        text: `Save failed: ${e instanceof Error ? e.message : String(e)}`,
+        tone: 'err',
+      });
+    } finally {
+      setTokenSaveBusy(false);
     }
   };
 
@@ -277,6 +368,92 @@ export function GenerationModal({
   const primaryLabel = submitting
     ? (isRegen ? 'Regenerating…' : 'Generating…')
     : (isRegen ? 'Regenerate' : 'Generate');
+
+  // ── Standalone token save UI (inside the TokenInput box) ──────────────────
+  // Rendered ONLY when the parent passes `repoKey` (repo page). The home
+  // onboarding modal passes nothing → TokenInput renders as before (D5).
+  const expiryLine = (() => {
+    if (!tokenState?.stored) return null;
+    const { state, expires_at: exp, days_left: days, verified_at, probe_error } = tokenState;
+    if (state === 'auth_failing') {
+      return (
+        <p className="text-xs text-rose-600 dark:text-rose-400" data-testid="token-expiry-line">
+          Updates are failing with authentication errors ({tokenState.auth_fail_count ?? 1}× in a row) — the stored token is likely expired or revoked.
+        </p>
+      );
+    }
+    if (state === 'expired') {
+      return (
+        <p className="text-xs text-rose-600 dark:text-rose-400" data-testid="token-expiry-line">
+          Token expired {exp} — updates will fail until it is replaced.
+        </p>
+      );
+    }
+    if (state === 'expiring') {
+      return (
+        <p className="text-xs text-amber-700 dark:text-amber-300" data-testid="token-expiry-line">
+          Token expires {exp}{days !== null ? ` (${days} day${days === 1 ? '' : 's'} left)` : ''} — save a replacement soon.
+        </p>
+      );
+    }
+    if (state === 'ok') {
+      return (
+        <p className="text-xs text-[var(--muted)]" data-testid="token-expiry-line">
+          Token expires {exp}{days !== null ? ` (${days} days left)` : ''}
+          {verified_at ? ` · verified ${String(verified_at).slice(0, 10)}` : ''}.
+        </p>
+      );
+    }
+    return (
+      <p className="text-xs text-[var(--muted)]" data-testid="token-expiry-line">
+        Token expiry unknown{probe_error ? ` (last check: ${probe_error})` : ' — no expiry information from the provider'}.
+      </p>
+    );
+  })();
+
+  const tokenExtraSection = repoKey ? (
+    <div className="mt-3 pt-3 border-t border-[var(--border-color)] space-y-2" data-testid="token-save-section">
+      {expiryLine}
+      {(tokenState?.siblings?.length ?? 0) > 0 && (
+        <label
+          className="flex items-center gap-2 text-xs text-[var(--foreground)] cursor-pointer"
+          title={tokenState!.siblings.join('\n')}
+        >
+          <input
+            type="checkbox"
+            checked={applyToSiblings}
+            onChange={(e) => setApplyToSiblings(e.target.checked)}
+            className="accent-[var(--accent-primary)]"
+          />
+          Also update the {tokenState!.siblings.length} other wiki{tokenState!.siblings.length === 1 ? '' : 's'} of this repo storing this token
+        </label>
+      )}
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          data-testid="token-save-button"
+          onClick={handleSaveToken}
+          disabled={busy || tokenSaveBusy}
+          className="flex items-center gap-1.5 text-xs px-2.5 py-1 bg-[var(--background)] text-[var(--foreground)] rounded border border-[var(--border-color)] hover:bg-[var(--background)]/80 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+        >
+          <FaSave className="text-[10px]" /> {tokenSaveBusy ? 'Saving…' : 'Save token'}
+        </button>
+        {tokenSaveMsg && (
+          <span
+            data-testid="token-save-result"
+            className={`text-xs ${tokenSaveMsg.tone === 'ok'
+              ? 'text-emerald-700 dark:text-emerald-300'
+              : 'text-rose-600 dark:text-rose-400'}`}
+          >
+            {tokenSaveMsg.text}
+          </span>
+        )}
+      </div>
+      <p className="text-xs text-[var(--muted)]">
+        Saves the token without generating. The next update of this wiki uses it.
+      </p>
+    </div>
+  ) : undefined;
 
   return (
     <div
@@ -515,6 +692,7 @@ export function GenerationModal({
                   hasStoredToken={hasStoredToken}
                   onClearStoredToken={onClearStoredToken}
                   inputRef={tokenInputRef}
+                  extraSection={tokenExtraSection}
                 />
               )}
               {isAuthLoading && (

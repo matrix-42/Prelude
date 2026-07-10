@@ -239,3 +239,11 @@ async def client(app):
     async with httpx.AsyncClient(transport=transport,
                                  base_url="http://testserver") as c:
         yield c
+
+
+@pytest.fixture(autouse=True)
+def _no_token_probe_network(monkeypatch):
+    """Token-expiry probes must never touch the network from unit tests
+    (danger zone D4 hermeticity). Tests that exercise the probe helper
+    explicitly delenv this."""
+    monkeypatch.setenv("PRELUDE_TOKEN_PROBE_DISABLED", "1")

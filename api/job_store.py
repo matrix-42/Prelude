@@ -124,6 +124,17 @@ CREATE TABLE IF NOT EXISTS server_state (
 );
 INSERT OR IGNORE INTO server_state (id, shutdown_clean) VALUES (1, 0);
 
+-- Claude OAuth token health (token-expiry design, Claude addendum).
+-- Single row; fingerprint change (rotated credential) resets first_seen_at.
+CREATE TABLE IF NOT EXISTS claude_token_state (
+    id             INTEGER PRIMARY KEY CHECK (id = 1),
+    fingerprint    TEXT,
+    first_seen_at  TEXT,
+    last_state     TEXT,     -- valid | invalid | unknown
+    last_detail    TEXT,
+    last_probed_at TEXT
+);
+
 -- Encrypted-at-rest secrets per repo (Phase 2 / T1). `value_ct` is the
 -- Fernet ciphertext (bytes); plaintext NEVER appears in this DB. `name`
 -- is currently always 'token' but generic for future secrets.
@@ -336,6 +347,31 @@ class JobStore:
         # Initialize schema synchronously on construction.
         with _connect(self._db_path) as conn:
             conn.executescript(SCHEMA)
+            self._migrate(conn)
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Additive, idempotent column migrations. CREATE TABLE IF NOT EXISTS
+        never upgrades an existing table, so pre-existing DBs get new columns
+        here (token-expiry design section 2; pattern from faq_store). Never touches
+        data — column adds only."""
+        wanted = {
+            "repo_secrets": (
+                ("expires_at", "TEXT"),      # probed token expiry (plaintext, not secret)
+                ("verified_at", "TEXT"),     # when the probe last confirmed/updated it
+                ("probe_error", "TEXT"),     # why the last probe yielded nothing
+                # Consecutive AUTH_OR_PERMISSION pull failures. Covers the
+                # unprobeable providers (old GitLab, classic GitHub): expiry
+                # may be unknowable, but repeated auth failures still light
+                # the "token needs update" banner (design section 4 ruling).
+                ("auth_fail_count", "INTEGER NOT NULL DEFAULT 0"),
+            ),
+        }
+        for table, cols in wanted.items():
+            have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            for col, decl in cols:
+                if col not in have:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
     # ------------------------------------------------------------------
     # Internals
@@ -1127,18 +1163,50 @@ class JobStore:
     ) -> None:
         await self._run(self._put_secret_ct_sync, repo_key, name, ciphertext)
 
+    # Writing a secret RESETS its probe metadata: expires_at/verified_at
+    # describe the credential in the row, so a new value means "unknown
+    # until re-verified". Without this, a replacement token inherits the
+    # old token's expiry and can show a permanently false "expired" state
+    # when the follow-up probe fails (dual-review finding, 2026-07-09).
+    _PUT_SECRET_SQL = (
+        "INSERT INTO repo_secrets (repo_key, name, value_ct, updated_at) "
+        "VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(repo_key, name) DO UPDATE SET "
+        "value_ct=excluded.value_ct, updated_at=excluded.updated_at, "
+        "expires_at=NULL, verified_at=NULL, probe_error=NULL, "
+        "auth_fail_count=0"
+    )
+
     def _put_secret_ct_sync(
         self, repo_key: str, name: str, ciphertext: bytes,
     ) -> None:
         ts = now_aware().isoformat()
         with self._conn() as conn:
-            conn.execute(
-                "INSERT INTO repo_secrets (repo_key, name, value_ct, updated_at) "
-                "VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(repo_key, name) DO UPDATE SET "
-                "value_ct=excluded.value_ct, updated_at=excluded.updated_at",
-                (repo_key, name, ciphertext, ts),
-            )
+            conn.execute(self._PUT_SECRET_SQL, (repo_key, name, ciphertext, ts))
+
+    async def put_secret_ct_many(
+        self, repo_keys: list[str], name: str, ciphertext: bytes,
+    ) -> None:
+        """Write the SAME ciphertext under several repo_keys in ONE
+        transaction (primary + apply-to-siblings set) — a mid-loop failure
+        can never leave same-repo wikis split across old/new credentials."""
+        await self._run(self._put_secret_ct_many_sync, repo_keys, name,
+                        ciphertext)
+
+    def _put_secret_ct_many_sync(
+        self, repo_keys: list[str], name: str, ciphertext: bytes,
+    ) -> None:
+        ts = now_aware().isoformat()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for rk in repo_keys:
+                    conn.execute(self._PUT_SECRET_SQL,
+                                 (rk, name, ciphertext, ts))
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
 
     async def get_secret_ct(
         self, repo_key: str, name: str,
@@ -1188,6 +1256,214 @@ class JobStore:
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
+
+    async def set_secret_probe_meta(
+        self, repo_key: str, name: str, *,
+        expires_at: Optional[str], verified_at: Optional[str],
+        probe_error: Optional[str],
+        expected_updated_at: Optional[str] = None,
+    ) -> bool:
+        """Record the latest expiry-probe outcome on an EXISTING secret row.
+        Never creates a row and never touches value_ct/updated_at (danger
+        zone D2: metadata only). Returns False when no such secret exists.
+
+        `expected_updated_at` is the credential VERSION guard (codex final
+        gate #1): pass the row's updated_at as read when the token was
+        loaded, and the write silently no-ops if the credential has been
+        replaced since — a long-running job must never stamp the OLD
+        token's probe outcome onto a freshly rotated one."""
+        return await self._run(self._set_secret_probe_meta_sync, repo_key,
+                               name, expires_at, verified_at, probe_error,
+                               expected_updated_at)
+
+    def _set_secret_probe_meta_sync(self, repo_key, name, expires_at,
+                                    verified_at, probe_error,
+                                    expected_updated_at=None) -> bool:
+        sql = ("UPDATE repo_secrets SET expires_at=?, verified_at=?, "
+               "probe_error=? WHERE repo_key=? AND name=?")
+        args = [expires_at, verified_at, probe_error, repo_key, name]
+        if expected_updated_at is not None:
+            sql += " AND updated_at=?"
+            args.append(expected_updated_at)
+        with self._conn() as conn:
+            cur = conn.execute(sql, args)
+            return cur.rowcount > 0
+
+    async def get_secret_meta(self, repo_key: str, name: str) -> Optional[dict]:
+        """Probe metadata + updated_at for a stored secret — no ciphertext."""
+        return await self._run(self._get_secret_meta_sync, repo_key, name)
+
+    def _get_secret_meta_sync(self, repo_key: str, name: str) -> Optional[dict]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT updated_at, expires_at, verified_at, probe_error, "
+                "auth_fail_count FROM repo_secrets WHERE repo_key=? AND name=?",
+                (repo_key, name),
+            ).fetchone()
+        return dict(row) if row else None
+
+    async def record_secret_auth_result(
+        self, repo_key: str, name: str, *, failed: bool,
+        expected_updated_at: Optional[str] = None,
+    ) -> int:
+        """Track CONSECUTIVE auth failures on the stored credential:
+        failed=True increments auth_fail_count, failed=False resets it to
+        0. Metadata-only UPDATE on an existing row (like probe meta) —
+        never creates rows, never touches value_ct. Returns the new count
+        (0 when no row exists).
+
+        `expected_updated_at` is the credential VERSION guard (codex final
+        gate #1): when set, the update applies only if the row's
+        updated_at still matches the credential the caller actually used —
+        an AUTH failure earned by the OLD token must never mark a freshly
+        rotated replacement as failing."""
+        return await self._run(self._record_secret_auth_result_sync,
+                               repo_key, name, failed, expected_updated_at)
+
+    def _record_secret_auth_result_sync(self, repo_key, name, failed,
+                                        expected_updated_at=None) -> int:
+        guard = "" if expected_updated_at is None else " AND updated_at=?"
+        extra = [] if expected_updated_at is None else [expected_updated_at]
+        with self._conn() as conn:
+            if failed:
+                conn.execute(
+                    "UPDATE repo_secrets SET auth_fail_count=auth_fail_count+1 "
+                    "WHERE repo_key=? AND name=?" + guard,
+                    [repo_key, name, *extra])
+            else:
+                conn.execute(
+                    "UPDATE repo_secrets SET auth_fail_count=0 "
+                    "WHERE repo_key=? AND name=? AND auth_fail_count != 0"
+                    + guard,
+                    [repo_key, name, *extra])
+            row = conn.execute(
+                "SELECT auth_fail_count FROM repo_secrets "
+                "WHERE repo_key=? AND name=?", (repo_key, name)).fetchone()
+        return int(row["auth_fail_count"]) if row else 0
+
+    async def secret_sibling_repo_keys(self, repo_key: str, name: str) -> list[str]:
+        """Other repo_keys of the SAME repo (type__owner__repo prefix) that
+        hold a secret under `name` — the apply_to_siblings set. Excludes
+        `repo_key` itself. Prefix match is on the exact 3-part head, so
+        owner/repo values containing no '__' cannot collide (same guarantee
+        make_repo_key relies on)."""
+        return await self._run(self._secret_sibling_repo_keys_sync,
+                               repo_key, name)
+
+    def _secret_sibling_repo_keys_sync(self, repo_key: str, name: str) -> list[str]:
+        # Derive the type__owner__repo head from the RIGHT (codex S1 review):
+        # repo names may themselves contain '__', so splitting from the left
+        # mis-derives the prefix (foo__bar would match foo__baz). The 5-part
+        # key always ends __<scope-id>__<lang>, so rsplit(2) is exact.
+        try:
+            head, _scope, _lang = repo_key.rsplit("__", 2)
+        except ValueError:
+            return []
+        if head.count("__") < 2:
+            return []                    # not a 5-part key shape
+        prefix = head + "__"
+        # substr(), not LIKE: '_' is a single-char wildcard in LIKE, and our
+        # keys are __-delimited — 'shop__%' would also match 'shop2_...'
+        # (caught by the D2 danger-zone test).
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT repo_key FROM repo_secrets WHERE name=? AND "
+                "substr(repo_key, 1, ?) = ? AND repo_key != ?",
+                (name, len(prefix), prefix, repo_key),
+            ).fetchall()
+
+        # Head EQUALITY, not just prefix (dual-review finding): repo `foo`
+        # produces prefix `t__o__foo__`, which also prefix-matches repo
+        # `foo__bar` keys (`t__o__foo__bar__b-...`). Re-derive each
+        # candidate's own head the same way and require an exact match.
+        # (Keys with `__` inside the repo name are currently rejected at
+        # the API perimeter by the 5-part parser, so this is defense in
+        # depth for store-level callers.)
+        def _same_repo(candidate: str) -> bool:
+            try:
+                cand_head, _s, _l = candidate.rsplit("__", 2)
+            except ValueError:
+                return False
+            return cand_head == head
+
+        return sorted(r["repo_key"] for r in rows
+                      if _same_repo(r["repo_key"]))
+
+    async def list_secret_meta(self, name: str) -> list[dict]:
+        """Probe metadata for EVERY stored secret under `name`, keyed by
+        repo_key — no ciphertext. Read-only; feeds the attention endpoint
+        and the processed-projects token badges."""
+        return await self._run(self._list_secret_meta_sync, name)
+
+    def _list_secret_meta_sync(self, name: str) -> list[dict]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT repo_key, updated_at, expires_at, verified_at, "
+                "probe_error, auth_fail_count FROM repo_secrets WHERE name=? "
+                "ORDER BY repo_key",
+                (name,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    async def record_claude_token_probe(self, fingerprint: str,
+                                         state: str, detail: Optional[str],
+                                         probed_at: str) -> None:
+        """Upsert the Claude-token health row. A fingerprint change means the
+        operator rotated the credential — the age clock (first_seen_at)
+        resets; otherwise first_seen_at is preserved."""
+        await self._run(self._record_claude_token_probe_sync,
+                        fingerprint, state, detail, probed_at)
+
+    def _record_claude_token_probe_sync(self, fingerprint, state, detail,
+                                        probed_at) -> None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT fingerprint FROM claude_token_state WHERE id=1"
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO claude_token_state "
+                    "(id, fingerprint, first_seen_at, last_state, last_detail,"
+                    " last_probed_at) VALUES (1, ?, ?, ?, ?, ?)",
+                    (fingerprint, probed_at, state, detail, probed_at))
+            elif row["fingerprint"] != fingerprint:
+                conn.execute(
+                    "UPDATE claude_token_state SET fingerprint=?, "
+                    "first_seen_at=?, last_state=?, last_detail=?, "
+                    "last_probed_at=? WHERE id=1",
+                    (fingerprint, probed_at, state, detail, probed_at))
+            else:
+                conn.execute(
+                    "UPDATE claude_token_state SET last_state=?, "
+                    "last_detail=?, last_probed_at=? WHERE id=1",
+                    (state, detail, probed_at))
+
+    async def get_claude_token_state(self) -> Optional[dict]:
+        return await self._run(self._get_claude_token_state_sync)
+
+    def _get_claude_token_state_sync(self) -> Optional[dict]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT fingerprint, first_seen_at, last_state, last_detail,"
+                " last_probed_at FROM claude_token_state WHERE id=1"
+            ).fetchone()
+        return dict(row) if row else None
+
+    async def wake_pending_job(self, job_id: str) -> bool:
+        """Danger zone D10 (token-expiry design): clear a PENDING job's
+        backoff so the dispatcher picks it up now. Touches retry_at ONLY,
+        and only when the job is still PENDING — retry_count, progress,
+        error, and RUNNING/RATE_LIMITED jobs are never affected."""
+        return await self._run(self._wake_pending_job_sync, job_id)
+
+    def _wake_pending_job_sync(self, job_id: str) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE jobs SET retry_at=NULL "
+                "WHERE job_id=? AND status='PENDING' AND retry_at IS NOT NULL",
+                (job_id,),
+            )
+            return cur.rowcount > 0
 
     async def has_secret(self, repo_key: str, name: str) -> bool:
         return await self._run(self._has_secret_sync, repo_key, name)

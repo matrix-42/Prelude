@@ -35,6 +35,10 @@ interface ProcessedProject {
   repo_url?: string;
   local_path?: string;
   auto_update?: AutoUpdateStatus | null;
+  // Token-expiry design (danger zone D9): additive fields — absent/null
+  // for wikis without a stored token, so old payloads render unchanged.
+  token_state?: string | null;
+  token_days_left?: number | null;
 }
 
 interface ProcessedProjectsProps {
@@ -333,6 +337,29 @@ export default function ProcessedProjects({
                       Auto: OFF
                     </div>
                   )}
+                  {/* Token badge — only for expiring/expired/auth_failing;
+                      ok/unknown/no-token cards render exactly as before. */}
+                  {(project.token_state === 'expired' || project.token_state === 'expiring' || project.token_state === 'auth_failing') && (
+                    <div
+                      data-testid="project-token-badge"
+                      className={`flex items-center gap-1.5 mb-2 text-xs px-2 py-0.5 rounded-full w-fit border ${
+                        project.token_state === 'expiring'
+                          ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                          : 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-400/30'
+                      }`}
+                    >
+                      <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
+                        project.token_state === 'expiring' ? 'bg-amber-500' : 'bg-red-500'
+                      }`} />
+                      {project.token_state === 'auth_failing'
+                        ? 'Token auth failing'
+                        : project.token_state === 'expired'
+                          ? 'Token expired'
+                          : project.token_days_left != null
+                            ? `Token expires in ${project.token_days_left}d`
+                            : 'Token expiring soon'}
+                    </div>
+                  )}
                   <p className="text-xs text-[var(--muted)]">
                     {t('processedOn')} {new Date(project.submittedAt).toLocaleDateString()}
                   </p>
@@ -371,6 +398,19 @@ export default function ProcessedProjects({
                     <p className="text-xs text-[var(--muted)] mt-1">
                       {t('processedOn')} {new Date(project.submittedAt).toLocaleDateString()} • {project.repo_type} • {project.language}
                       {project.subfolder && <> • 📁 {project.subfolder}</>}
+                      {project.token_state === 'expired' && (
+                        <> • <span className="text-red-600 dark:text-red-400">token expired</span></>
+                      )}
+                      {project.token_state === 'auth_failing' && (
+                        <> • <span className="text-red-600 dark:text-red-400">token auth failing</span></>
+                      )}
+                      {project.token_state === 'expiring' && (
+                        <> • <span className="text-amber-700 dark:text-amber-300">
+                          {project.token_days_left != null
+                            ? `token expires in ${project.token_days_left}d`
+                            : 'token expiring soon'}
+                        </span></>
+                      )}
                     </p>
                   </div>
                   <div className="flex gap-2 ml-4">

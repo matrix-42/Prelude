@@ -42,7 +42,12 @@ class PullStatus(str, Enum):
 
     OK = "ok"            # remote contacted; ff'd or already current → HEAD authoritative
     SKIPPED = "skipped"  # no remote / diverged / dirty tree — not a transport failure
-    FAILED = "failed"    # network / auth / timeout — remote NOT contacted; HEAD may be stale
+    FAILED = "failed"    # network / timeout — remote NOT contacted; HEAD may be stale
+    AUTH_OR_PERMISSION = "auth_or_permission"  # credential rejected / access denied —
+                         # the stored token is likely expired, revoked, or
+                         # under-scoped. Same staleness caveat as FAILED
+                         # (danger zone D1: every FAILED consumer must treat
+                         # this the same way for the false-up-to-date guard).
 
 
 # Substrings (lowercased stderr) that mean "couldn't fast-forward, but the
@@ -65,8 +70,41 @@ _BENIGN_PULL_MARKERS = (
 )
 
 
-def _classify_pull_failure(stderr: str) -> "PullStatus":
+# Contextually-unambiguous credential-failure markers (token-expiry design
+# section 2 / codex: NO bare status codes — a 401/403 substring can come from a
+# proxy, SSO page, or rate limiter).
+_AUTH_PULL_MARKERS = (
+    "authentication failed",
+    "http basic: access denied",
+    "invalid username or password",
+    "could not read username",
+    "support for password authentication was removed",
+    # GitLab: authenticated principal lacking repository permission (a PAT
+    # below read_repository scope, or project membership revoked).
+    # Unambiguous permission phrasing — safe unconditionally.
+    "not allowed to download code",
+)
+# Providers mask private repos as 404 for a rejected credential; only treat
+# it as an auth signal when we actually SUPPLIED a token (a public clone
+# with no token hitting a truly-missing repo must stay SKIPPED via the
+# benign list). GitHub's shape is "repository not found"; GitLab's masked
+# shape is "The project you were looking for could not be found or you
+# don't have permission to view it." — the fatal line puts the URL between
+# "repository" and "not found", so the GitHub marker never matches it
+# (provider-diff review A3, confirmed by three independent reviews; this is
+# the primary self-hosted-GitLab reminder path).
+_AUTH_IF_TOKEN_MARKERS = (
+    "repository not found",
+    "could not be found or you don't have permission",
+)
+
+
+def _classify_pull_failure(stderr: str, *, had_token: bool = False) -> "PullStatus":
     s = (stderr or "").lower()
+    if any(m in s for m in _AUTH_PULL_MARKERS):
+        return PullStatus.AUTH_OR_PERMISSION
+    if had_token and any(m in s for m in _AUTH_IF_TOKEN_MARKERS):
+        return PullStatus.AUTH_OR_PERMISSION
     if any(m in s for m in _BENIGN_PULL_MARKERS):
         return PullStatus.SKIPPED
     return PullStatus.FAILED
@@ -211,7 +249,7 @@ def pull(
 
     if proc.returncode == 0:
         return PullStatus.OK
-    return _classify_pull_failure(err)
+    return _classify_pull_failure(err, had_token=bool(token))
 
 
 def changed_files_since(

@@ -5,7 +5,6 @@ import { useRouter } from 'next/navigation';
 import { FaBookOpen } from 'react-icons/fa';
 import ThemeToggle from '@/components/theme-toggle';
 import Mermaid from '../components/Mermaid';
-import ConfigurationModal from '@/components/ConfigurationModal';
 import ProcessedProjects from '@/components/ProcessedProjects';
 import { extractUrlPath, extractUrlDomain } from '@/utils/urlDecoder';
 import { useProcessedProjects } from '@/hooks/useProcessedProjects';
@@ -43,7 +42,7 @@ const DEMO_SEQUENCE_CHART = `sequenceDiagram
 
 export default function Home() {
   const router = useRouter();
-  const { language, setLanguage, messages, supportedLanguages } = useLanguage();
+  const { language, messages } = useLanguage();
   const { projects, isLoading: projectsLoading } = useProcessedProjects();
 
   // Create a simple translation function
@@ -87,19 +86,22 @@ export default function Home() {
   const [excludedFiles, setExcludedFiles] = useState('');
   const [includedDirs, setIncludedDirs] = useState('');
   const [includedFiles, setIncludedFiles] = useState('');
-  const [guidance, setGuidance] = useState('');
-  const [selectedPlatform, setSelectedPlatform] = useState<'github' | 'gitlab' | 'bitbucket'>('github');
-  const [branch, setBranch] = useState('');
+  // ConfigurationModal (the old landing-page settings dialog) was removed
+  // as dead code (2026-07-09): its open-trigger disappeared in 2cc87c7
+  // ("Navigate directly — GenerationModal on the repo page handles all
+  // settings"), leaving the modal and the states only it could set —
+  // guidance, selectedPlatform, branch, accessToken, selectedLanguage —
+  // permanently at their defaults. The platform now comes from the parsed
+  // repo URL (see apiType below); everything else lives in the repo page's
+  // Generate Context modal.
   // Subfolder (subfolder-scoped wikis) is an ONBOARD-ONLY identity dimension,
   // but it is chosen on the REPO PAGE's Generate Context modal — NOT here. The
   // landing form always onboards the WHOLE repo, so no `subfolder` param ever
   // appears in a landing URL or request body (byte-identical to the
   // pre-feature flow). The user scopes to a subfolder after navigating to the
   // repo page.
-  const [accessToken, setAccessToken] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [selectedLanguage, setSelectedLanguage] = useState<string>(language);
   // Existing-wiki detection: when the user-typed URL resolves to an
   // already-onboarded (repo, default-branch) pair, surface a "fork"
   // affordance with TWO actions: open the existing wiki, OR onboard
@@ -135,8 +137,12 @@ export default function Home() {
     // scoping is chosen on the repo page's Generate Context modal.
     existingProbeRef.current = setTimeout(async () => {
       try {
-        // Step 1: resolve canonical branch + 5-part repo_key.
-        const apiType = (parsed.type === 'local' ? 'local' : selectedPlatform) || 'github';
+        // Step 1: resolve canonical branch + 5-part repo_key. Platform is
+        // detected from the URL's domain by parseRepositoryInput; unknown
+        // self-hosted domains ('web') fall back to github — matching every
+        // identity onboarded while the dead settings modal pinned the
+        // platform to its 'github' default.
+        const apiType = parsed.type === 'web' ? 'github' : parsed.type;
         const probe = await fetch('/api/branch/canonical', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -144,11 +150,13 @@ export default function Home() {
             repo_type: apiType,
             owner: parsed.owner,
             repo: parsed.repo,
-            language: selectedLanguage,
+            language,
             branch: null,  // probe the DEFAULT only
             repo_url: parsed.localPath ? null : input,
             local_path: parsed.localPath || null,
-            token: accessToken || null,
+            // No token on the landing page (modal-first onboarding): the
+            // token is entered in the repo page's Generate Context modal.
+            token: null,
           }),
         });
         if (!probe.ok) return; // private repo / unreachable — no notice
@@ -157,7 +165,7 @@ export default function Home() {
         // Step 2: does a wiki exist for that (repo, default branch) identity?
         const sp = new URLSearchParams({
           owner: parsed.owner, repo: parsed.repo,
-          repo_type: apiType, language: selectedLanguage,
+          repo_type: apiType, language,
           branch: defBranch,
         });
         const cache = await fetch(`/api/wiki_cache?${sp.toString()}`);
@@ -193,14 +201,14 @@ export default function Home() {
       if (existingProbeRef.current) clearTimeout(existingProbeRef.current);
     };
     // Inputs that change the (repo, default-branch) identity probe.
-  }, [repositoryInput, selectedPlatform, selectedLanguage, accessToken]);
+  }, [repositoryInput, language]);
 
   /** Build the URL to view the existing wiki (no modal, just open it). */
   const collisionForkHref = (): string => {
     if (!existingWiki) return '/';
     const p = new URLSearchParams({
       type: existingWiki.repoType,
-      language: selectedLanguage,
+      language,
       branch: existingWiki.branch,
     });
     if (existingWiki.repoUrl) p.set('repo_url', encodeURIComponent(existingWiki.repoUrl));
@@ -214,15 +222,15 @@ export default function Home() {
   const [pivotBranch, setPivotBranch] = useState<string>('');
   const [pivotMode, setPivotMode] = useState<boolean>(false);
 
-  // Authentication state
+  // Authentication state. NOTE: since modal-first onboarding (2cc87c7)
+  // there is no auth-code INPUT on the landing page — an auth-gated
+  // deployment enters the code in the repo page's Generate Context modal
+  // (the landing submit is blocked by validateAuthCode until then).
   const [authRequired, setAuthRequired] = useState<boolean>(false);
-  const [authCode, setAuthCode] = useState<string>('');
-  const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
-
-  // Sync the language context with the selectedLanguage state
-  useEffect(() => {
-    setLanguage(selectedLanguage);
-  }, [selectedLanguage, setLanguage]);
+  const [authCode] = useState<string>('');
+  // Loading flag kept only for the fetch below (previously gated the
+  // dead modal's auth section).
+  const [, setIsAuthLoading] = useState<boolean>(true);
 
   // Fetch authentication status on component mount
   useEffect(() => {
@@ -319,9 +327,6 @@ export default function Home() {
     return { owner, repo, type, fullPath, localPath };
   };
 
-  // State for configuration modal
-  const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
-
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
 
@@ -372,16 +377,16 @@ export default function Home() {
 
   const handleGenerateWiki = async (branchOverrideArg?: string) => {
     // `branchOverrideArg` lets callers (e.g. the collision-fork's
-    // pivot-branch Continue button) pass a freshly-typed branch
-    // without waiting for React to flush a setBranch state update.
-    const explicitBranch = (branchOverrideArg ?? branch).trim();
+    // pivot-branch Continue button) pass a freshly-typed branch; a plain
+    // fresh onboard carries none and the repo-page modal resolves the
+    // default branch.
+    const explicitBranch = (branchOverrideArg ?? '').trim();
 
     // Check authorization code
     const validation = await validateAuthCode();
     if(!validation) {
       setError(`Failed to validate the authorization code`);
       console.error(`Failed to validate the authorization code`);
-      setIsConfigModalOpen(false);
       return;
     }
 
@@ -422,7 +427,10 @@ export default function Home() {
     // token and starts generation. Collision with an existing wiki is surfaced
     // by the debounced typing-time probe above and re-checked on the repo page.
     const params = new URLSearchParams();
-    const apiType = (type === 'local' ? type : selectedPlatform) || 'github';
+    // Platform from the parsed URL domain; unknown self-hosted domains
+    // ('web') fall back to github — matching every identity onboarded
+    // while the dead settings modal pinned the platform to 'github'.
+    const apiType = type === 'web' ? 'github' : type;
     params.append('onboard', '1');
     // Pivot-branch onboards (collision fork → "Onboard another branch") pass
     // the typed branch so the modal pre-fills it; a plain fresh onboard carries
@@ -455,7 +463,7 @@ export default function Home() {
     }
 
     // Add language parameter
-    params.append('language', selectedLanguage);
+    params.append('language', language);
     // No `subfolder` here: the landing always onboards the whole repo. The
     // user scopes to a subfolder via the repo page's Generate Context modal,
     // which sets `?subfolder=` after generating. (Byte-identical whole-repo
@@ -467,16 +475,6 @@ export default function Home() {
     // so the user never auto-navigates onto an existing wiki's view.
 
     const queryString = params.toString() ? `?${params.toString()}` : '';
-
-    // Stash guidance in sessionStorage so the repo page can send it
-    // as custom_guidance on the generate request (URL would be too long).
-    if (guidance.trim()) {
-      try {
-        sessionStorage.setItem(`prelude:pending-guidance:${owner}/${repo}`, guidance);
-      } catch {
-        /* sessionStorage may be full / disabled — ignore */
-      }
-    }
 
     // Navigate to the dynamic route
     router.push(`/${owner}/${repo}${queryString}`);
@@ -622,37 +620,6 @@ export default function Home() {
             )}
           </form>
 
-          {/* Configuration Modal */}
-          <ConfigurationModal
-            isOpen={isConfigModalOpen}
-            onClose={() => setIsConfigModalOpen(false)}
-            repositoryInput={repositoryInput}
-            selectedLanguage={selectedLanguage}
-            setSelectedLanguage={setSelectedLanguage}
-            supportedLanguages={supportedLanguages}
-            selectedPlatform={selectedPlatform}
-            setSelectedPlatform={setSelectedPlatform}
-            branch={branch}
-            setBranch={setBranch}
-            accessToken={accessToken}
-            setAccessToken={setAccessToken}
-            excludedDirs={excludedDirs}
-            setExcludedDirs={setExcludedDirs}
-            excludedFiles={excludedFiles}
-            setExcludedFiles={setExcludedFiles}
-            includedDirs={includedDirs}
-            setIncludedDirs={setIncludedDirs}
-            includedFiles={includedFiles}
-            setIncludedFiles={setIncludedFiles}
-            guidance={guidance}
-            setGuidance={setGuidance}
-            onSubmit={handleGenerateWiki}
-            isSubmitting={isSubmitting}
-            authRequired={authRequired}
-            authCode={authCode}
-            setAuthCode={setAuthCode}
-            isAuthLoading={isAuthLoading}
-          />
 
         </div>
       </header>

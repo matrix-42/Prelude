@@ -25,6 +25,11 @@ interface TokenInputProps {
    *  dropped. Reading `inputRef.current.value` at submit captures the
    *  autofilled value regardless of whether onChange ever fired. */
   inputRef?: React.Ref<HTMLInputElement>;
+  /** Extra content rendered inside the token box, below the input row.
+   *  Pure slot — this shared component stays logic-free (danger zone D5):
+   *  the repo-page GenerationModal passes its save-token controls here;
+   *  the home onboarding modal passes nothing and renders as before. */
+  extraSection?: React.ReactNode;
 }
 
 export default function TokenInput({
@@ -39,6 +44,7 @@ export default function TokenInput({
   hasStoredToken = false,
   onClearStoredToken,
   inputRef,
+  extraSection,
 }: TokenInputProps) {
   const [revealToken, setRevealToken] = React.useState(false);
   const { messages: t } = useLanguage();
@@ -155,6 +161,7 @@ export default function TokenInput({
                 : (t.form?.tokenSecurityNote || 'Your token is stored locally and never sent to our servers.')}
             </div>
           </div>
+          {extraSection}
         </div>
       )}
     </div>

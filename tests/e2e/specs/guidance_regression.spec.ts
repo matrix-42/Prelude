@@ -1,0 +1,406 @@
+/**
+ * Guidance regression suite (danger zone D7, docs/TOKEN_EXPIRY_DESIGN.md).
+ *
+ * The token-expiry feature added UI (standalone Save-token section, expiry
+ * line) directly next to the guidance editor inside GenerationModal. These
+ * tests PIN the guidance behaviors so future changes to that modal cannot
+ * silently break them.
+ *
+ * Route-interception pattern (same as branch_identity_phase2.spec.ts):
+ * every backend call the page makes is stubbed at the browser layer with
+ * `page.route`, so assertions are deterministic and independent of real
+ * git / LLM / secret-store state.
+ *
+ * Pinned behaviors:
+ *  (a) Regenerate confirm AUTO-SAVES dirty guidance: typing guidance and
+ *      clicking the modal's Generate/Regenerate button first POSTs the
+ *      text to /api/wiki/guidance (whole-repo legacy body: no branch /
+ *      subfolder keys), then POSTs /api/wiki/generate. The generate body
+ *      ALSO carries custom_guidance + custom_guidance_save (the page's
+ *      click-time closure still sees the pre-save dirty state — pinned
+ *      as current behavior).
+ *  (b) Explicit "Save to file" (rendered only when isRegen) POSTs the
+ *      guidance text and does NOT trigger /api/wiki/generate; the modal
+ *      stays open, the button disables (no longer dirty) and the status
+ *      chip flips to "Saved".
+ *  (c) Home onboarding guidance:
+ *      - The home form submit NEVER calls the guidance-save endpoint and
+ *        never puts guidance in the URL. The ONLY onboarding-guidance
+ *        path is typing into the auto-opened Generate Context modal.
+ *        Test (c1) pins it: the fresh-onboard modal hides "Save to file"
+ *        (isRegen=false), BUT clicking Generate still auto-saves the
+ *        dirty guidance to /api/wiki/guidance before generating (the
+ *        modal's auto-save is unconditional on isRegen) — current
+ *        behavior.
+ *      - HISTORY: an older hand-off wrote guidance to a
+ *        `prelude:pending-guidance:<owner>/<repo>` sessionStorage key on
+ *        the landing page and consumed it on the repo page. Both ends
+ *        were removed on 2026-07-09 together with the dead
+ *        ConfigurationModal (its only writer UI; unreachable since
+ *        2cc87c7). Test (c2) pins the removal: a leftover key from an
+ *        old session is IGNORED — never consumed, never shown, never
+ *        persisted.
+ *  (d) GuidanceModal (src/components/GuidanceModal.tsx) is NOT mounted
+ *      anywhere in src/app (only referenced in comments), so its
+ *      standalone Save path is unreachable from the current UI and is
+ *      deliberately not pinned here.
+ */
+import { test, expect, type Page, type Route } from '@playwright/test';
+import { startStack, type Stack } from '../fixtures/server';
+
+let stack: Stack;
+
+test.beforeAll(async () => {
+    stack = await startStack({ stub: 'instant_complete' });
+});
+test.afterAll(async () => {
+    if (stack) await stack.stop();
+});
+
+const OWNER = 'octo';
+const REPO = 'demo';
+const REPO_URL = `https://github.com/${OWNER}/${REPO}`;
+const REPO_KEY = 'github__octo__demo__b-e2e0000000000001__en';
+const PENDING_KEY = `prelude:pending-guidance:${OWNER}/${REPO}`;
+
+/** Minimal valid cached-wiki payload so the repo page renders a wiki and
+ *  the regen modal is reachable (same shape as the phase2 spec). */
+function cachePayload(branch: string = 'main') {
+    const pageId = 'overview';
+    return {
+        wiki_structure: {
+            id: 'wiki',
+            title: `Wiki for ${branch}`,
+            description: `Generated from ${branch}`,
+            pages: [{
+                id: pageId,
+                title: 'Overview',
+                content: '# Overview',
+                filePaths: ['src/main.py'],
+                importance: 'high',
+                relatedPages: [],
+            }],
+            sections: [{ id: 's1', title: 'Sec', pages: [pageId] }],
+            rootSections: ['s1'],
+        },
+        generated_pages: {
+            [pageId]: {
+                id: pageId, title: 'Overview',
+                content: '# Overview',
+                filePaths: ['src/main.py'],
+                importance: 'high', relatedPages: [],
+            },
+        },
+        git: { branch, commit_short: 'abc1234' },
+        repo: {
+            owner: OWNER, repo: REPO, type: 'github',
+            repoUrl: REPO_URL, token: null, localPath: null,
+        },
+        repo_url: REPO_URL,
+    };
+}
+
+interface StubState {
+    /** Text the stub "guidance file" currently holds (GET returns it). */
+    fileText: string;
+    guidanceGets: number;
+    guidancePosts: Array<Record<string, unknown>>;
+    generateBodies: Array<Record<string, unknown>>;
+}
+
+function freshState(): StubState {
+    return { fileText: '', guidanceGets: 0, guidancePosts: [], generateBodies: [] };
+}
+
+/** Stub every endpoint the home + repo pages touch for these flows. */
+async function stubBackend(page: Page, opts: {
+    state: StubState;
+    /** Body returned by GET /api/wiki_cache (null = cache miss / fresh onboard). */
+    cache?: unknown;
+}) {
+    const json = (route: Route, body: unknown, status = 200) =>
+        route.fulfill({
+            status,
+            contentType: 'application/json',
+            body: JSON.stringify(body ?? null),
+        });
+
+    await page.route('**/api/auth/status', (r) => json(r, { auth_required: false }));
+    await page.route('**/api/wiki_cache**', (r) => json(r, opts.cache ?? null));
+    await page.route('**/api/jobs**', (r) => json(r, []));
+    await page.route('**/api/wiki/status/**', (r) =>
+        json(r, {
+            status: 'running', current_step: 'Generating',
+            pages_completed: 0, pages_total: 1,
+        }),
+    );
+    // Token-expiry NOTE: {stored:false} is enough — the new expiry fields
+    // are optional and the UI degrades cleanly without them.
+    await page.route('**/api/secrets/token**', (route) => {
+        const method = route.request().method();
+        if (method === 'GET') return json(route, { stored: false });
+        if (method === 'PUT') return json(route, { stored: true });
+        if (method === 'DELETE') return json(route, { deleted: true });
+        return route.continue();
+    });
+    // Deterministic canonical-branch resolve (the real endpoint would try
+    // git ls-remote against a nonexistent repo).
+    await page.route('**/api/branch/canonical', (r) =>
+        json(r, { branch: 'main', repo_key: REPO_KEY }),
+    );
+
+    // The guidance endpoint under test. GET returns the stub "file";
+    // POST records the body and updates the file (round-trip realistic).
+    await page.route('**/api/wiki/guidance**', async (route) => {
+        const req = route.request();
+        if (req.method() === 'GET') {
+            opts.state.guidanceGets++;
+            return json(route, {
+                text: opts.state.fileText,
+                exists: opts.state.fileText.length > 0,
+                path: '/e2e/guidance/github__octo__demo.md',
+            });
+        }
+        if (req.method() === 'POST') {
+            const body = req.postDataJSON() as Record<string, unknown>;
+            opts.state.guidancePosts.push(body);
+            opts.state.fileText = String(body.text ?? '');
+            return json(route, {
+                status: 'saved',
+                path: '/e2e/guidance/github__octo__demo.md',
+            });
+        }
+        return route.continue();
+    });
+
+    await page.route('**/api/wiki/generate', async (route) => {
+        const body = route.request().postDataJSON() as Record<string, unknown>;
+        opts.state.generateBodies.push(body);
+        return json(route, { job_id: 'job-guidance-spec', status: 'pending' });
+    });
+}
+
+function repoURL(query: Record<string, string> = {}): string {
+    const q = new URLSearchParams({
+        type: 'github',
+        repo_url: REPO_URL,
+        language: 'en',
+        branch: 'main',
+        ...query,
+    });
+    return `${stack.frontendURL}/${OWNER}/${REPO}?${q.toString()}`;
+}
+
+/** The guidance textarea inside the Generate Context modal (Edit tab). */
+function guidanceTextarea(page: Page) {
+    return page
+        .getByTestId('generation-modal')
+        .getByPlaceholder(/Describe this repo for the LLM/);
+}
+
+async function openRegenModal(page: Page) {
+    await expect(
+        page.getByRole('heading', { name: 'Wiki for main' }),
+    ).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId('generation-modal-button').click();
+    await expect(page.getByTestId('generation-modal')).toBeVisible();
+}
+
+// ---------------------------------------------------------------------------
+// (a) Regenerate confirm auto-saves dirty guidance, then generates.
+// ---------------------------------------------------------------------------
+test.describe('Guidance (a) — auto-save dirty guidance on Generate confirm', () => {
+    test('typing guidance + confirm POSTs guidance-save first, then /api/wiki/generate with custom_guidance', async ({
+        page,
+    }) => {
+        const TYPED = 'Regen guidance: emphasize the scheduler subsystem.';
+        const state = freshState();
+        await stubBackend(page, { state, cache: cachePayload('main') });
+
+        await page.goto(repoURL());
+        await openRegenModal(page);
+
+        const ta = guidanceTextarea(page);
+        await expect(ta).toBeVisible();
+        await ta.fill(TYPED);
+        // Dirty indicator: the status chip flips to "Unsaved changes".
+        await expect(
+            page.getByTestId('generation-modal').getByText('Unsaved changes'),
+        ).toBeVisible();
+
+        await page.getByTestId('generation-confirm').click();
+
+        // 1. The guidance-save endpoint received the typed text.
+        await expect
+            .poll(() => state.guidancePosts.length, { timeout: 10_000 })
+            .toBeGreaterThan(0);
+        const saved = state.guidancePosts[0];
+        expect(saved).toMatchObject({
+            owner: OWNER, repo: REPO, repo_type: 'github', text: TYPED,
+        });
+        // Whole-repo wiki saves through the LEGACY body: no branch/subfolder.
+        expect(saved).not.toHaveProperty('branch');
+        expect(saved).not.toHaveProperty('subfolder');
+
+        // 2. Generation fired.
+        await expect
+            .poll(() => state.generateBodies.length, { timeout: 10_000 })
+            .toBeGreaterThan(0);
+        const gen = state.generateBodies[0];
+        // Current behavior (pinned): the click-time closure still sees the
+        // pre-save dirty state, so the one-run override channel fires too.
+        expect(gen.custom_guidance).toBe(TYPED);
+        expect(gen.custom_guidance_save).toBe(true);
+
+        // 3. The modal closed (confirm path completed).
+        await expect(page.getByTestId('generation-modal')).toHaveCount(0);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// (b) Explicit "Save to file" — saves without generating.
+// ---------------------------------------------------------------------------
+test.describe('Guidance (b) — explicit Save to file never generates', () => {
+    test('guidance-save-button POSTs the text, modal stays open, no /api/wiki/generate', async ({
+        page,
+    }) => {
+        const TYPED = 'Explicit save: document the retry ladder.';
+        const state = freshState();
+        await stubBackend(page, { state, cache: cachePayload('main') });
+
+        await page.goto(repoURL());
+        await openRegenModal(page);
+
+        // "Save to file" is rendered because isRegen=true (cached wiki).
+        const saveBtn = page.getByTestId('guidance-save-button');
+        await expect(saveBtn).toBeVisible();
+        // Pristine text -> nothing to save yet.
+        await expect(saveBtn).toBeDisabled();
+
+        await guidanceTextarea(page).fill(TYPED);
+        await expect(saveBtn).toBeEnabled();
+        await saveBtn.click();
+
+        await expect
+            .poll(() => state.guidancePosts.length, { timeout: 10_000 })
+            .toBeGreaterThan(0);
+        expect(state.guidancePosts[0]).toMatchObject({
+            owner: OWNER, repo: REPO, repo_type: 'github', text: TYPED,
+        });
+
+        // Post-save state: modal still open, button disabled again (clean),
+        // status chip shows saved-but-not-applied.
+        await expect(page.getByTestId('generation-modal')).toBeVisible();
+        await expect(saveBtn).toBeDisabled();
+        await expect(
+            page.getByTestId('generation-modal').getByText('Saved — not yet applied'),
+        ).toBeVisible();
+
+        // Explicit save must NOT start generation. Give any stray async
+        // pipeline a moment, then assert zero generate POSTs.
+        await page.waitForTimeout(1_500);
+        expect(state.generateBodies).toHaveLength(0);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// (c) Home onboarding guidance — one-run override channel.
+// ---------------------------------------------------------------------------
+test.describe('Guidance (c) — home onboarding guidance is a one-run override', () => {
+    test('(c1) home submit never calls guidance-save; typed onboarding guidance auto-saves on Generate', async ({
+        page,
+    }) => {
+        const TYPED = 'Onboarding guidance: this repo is a FastAPI monolith.';
+        const state = freshState();
+        // Fresh onboard: no cached wiki anywhere.
+        await stubBackend(page, { state, cache: null });
+
+        await page.goto(stack.frontendURL);
+
+        const input = page.locator('input[type="text"]').first();
+        await input.fill(REPO_URL);
+        await Promise.all([
+            page.waitForURL(/\/octo\/demo\?.*/, { timeout: 15_000 }),
+            page.getByRole('button', { name: /generate/i }).first().click(),
+        ]);
+
+        // Guidance never travels in the URL.
+        const navigated = page.url();
+        expect(navigated).toContain('onboard=1');
+        expect(navigated).not.toMatch(/guidance/i);
+
+        // Fresh onboard (?onboard=1, no branch) auto-opens the modal.
+        await expect(page.getByTestId('generation-modal')).toBeVisible({ timeout: 15_000 });
+
+        // The home->repo flow itself never touched the guidance-save endpoint.
+        expect(state.guidancePosts).toHaveLength(0);
+
+        // Fresh onboard modal: "Save to file" is hidden (isRegen=false).
+        await expect(page.getByTestId('guidance-save-button')).toHaveCount(0);
+
+        // The LIVE way to enter onboarding guidance today: type it into the
+        // auto-opened modal (the home ConfigurationModal is dead code).
+        await guidanceTextarea(page).fill(TYPED);
+
+        // Clicking Generate: CURRENT behavior (pinned) — the modal's
+        // handleGenerate auto-saves dirty guidance even on a fresh onboard
+        // (the auto-save is not gated on isRegen), then generation starts
+        // (navigate-to-canonical-branch first, then POST /api/wiki/generate).
+        await page.getByTestId('generation-confirm').click();
+
+        await expect
+            .poll(() => state.guidancePosts.length, { timeout: 10_000 })
+            .toBeGreaterThan(0);
+        expect(state.guidancePosts[0]).toMatchObject({
+            owner: OWNER, repo: REPO, repo_type: 'github', text: TYPED,
+        });
+
+        await expect
+            .poll(() => state.generateBodies.length, { timeout: 15_000 })
+            .toBeGreaterThan(0);
+        // NOT asserted: whether the generate body carries custom_guidance on
+        // this path. The onboard confirm navigates to the canonical branch
+        // first, and the post-navigation generate call sees the already-saved
+        // (clean) guidance state — an implementation-timing detail, not a
+        // contract. The durable contract is: the text was persisted (POST
+        // above) and generation started.
+    });
+
+    test('(c2) legacy pending-guidance sessionStorage key is ignored (channel removed)', async ({
+        page,
+    }) => {
+        const PENDING = 'Leftover guidance from a pre-removal session.';
+        const state = freshState();
+        await stubBackend(page, { state, cache: null });
+
+        await page.goto(stack.frontendURL);
+
+        // Seed the key the REMOVED landing-page hand-off used to write —
+        // simulating a tab that survived the upgrade. Nothing may read it.
+        await page.evaluate(
+            ([k, v]) => sessionStorage.setItem(k, v),
+            [PENDING_KEY, PENDING] as const,
+        );
+
+        const input = page.locator('input[type="text"]').first();
+        await input.fill(REPO_URL);
+        await Promise.all([
+            page.waitForURL(/\/octo\/demo\?.*/, { timeout: 15_000 }),
+            page.getByRole('button', { name: /generate/i }).first().click(),
+        ]);
+
+        await expect(page.getByTestId('generation-modal')).toBeVisible({ timeout: 15_000 });
+
+        // Channel removed: the key is NOT consumed (no reader exists) ...
+        const leftover = await page.evaluate(
+            (k) => sessionStorage.getItem(k), PENDING_KEY,
+        );
+        expect(leftover).toBe(PENDING);
+
+        // ... its text never reaches the editor ...
+        await expect(guidanceTextarea(page)).toHaveValue('');
+
+        // ... and nothing persists guidance on this path.
+        expect(state.guidancePosts).toHaveLength(0);
+    });
+});

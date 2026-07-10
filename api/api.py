@@ -286,6 +286,11 @@ class ProcessedProjectEntry(BaseModel):
     description: Optional[str] = None  # wiki_structure.description
     git: Optional[Dict[str, Any]] = None  # Git metadata captured at generation time
     repo_url: Optional[str] = None   # remote URL for github/gitlab/bitbucket repos
+    # Token-expiry design (danger zone D9): additive, Optional — cards
+    # without a stored token carry None and render exactly as before.
+    # `token_state` mirrors _token_state(): ok|expiring|expired|unknown.
+    token_state: Optional[str] = None
+    token_days_left: Optional[int] = None
     local_path: Optional[str] = None  # absolute path for local repos
     auto_update: Optional[AutoUpdateStatus] = None
 
@@ -1061,6 +1066,11 @@ async def get_job_events(job_id: str, limit: int = 100):
 class _TokenPutBody(BaseModel):
     repo_key: str
     token: str
+    # Same repo, other wikis (branch/subfolder scopes) holding their own copy
+    # of the token get the new value too (token-expiry design, problem 3;
+    # UI discloses the affected list). Only rows that ALREADY store a token
+    # are updated — this can never spray a token onto unrelated wikis.
+    apply_to_siblings: bool = True
 
 
 def _require_5part_repo_key(repo_key: str) -> None:
@@ -1081,13 +1091,99 @@ def _require_5part_repo_key(repo_key: str) -> None:
         )
 
 
+TOKEN_WARN_DAYS = int(os.environ.get("PRELUDE_TOKEN_WARN_DAYS", "14"))
+
+
+def _token_state(meta: Optional[dict]) -> dict:
+    """Expiry presentation state from probe metadata (danger zone D9: pure
+    read-side derivation — absent metadata must degrade to 'unknown').
+
+    States: expired > auth_failing > expiring > ok > unknown.
+    `auth_failing` covers the unprobeable providers (design section 4
+    ruling): expiry may be unknowable, but consecutive AUTH pull failures
+    still prove the credential is dead. A probed `expired` is more
+    specific, so it wins over `auth_failing`."""
+    out = {"expires_at": None, "verified_at": None, "probe_error": None,
+           "days_left": None, "auth_fail_count": 0, "state": "unknown"}
+    if not meta:
+        return out
+    out["expires_at"] = meta.get("expires_at")
+    out["verified_at"] = meta.get("verified_at")
+    out["probe_error"] = meta.get("probe_error")
+    out["auth_fail_count"] = int(meta.get("auth_fail_count") or 0)
+    exp = meta.get("expires_at")
+    if exp:
+        try:
+            # UTC, not server-local: provider expiry dates are UTC facts and
+            # local midnight would skew days_left by a day near boundaries.
+            # days <= 0 is EXPIRED, not expiring: GitLab tokens are already
+            # invalid ON expires_at, and a GitHub timestamp on today's date
+            # dies within hours — red is the safe color for day zero.
+            from datetime import date, datetime, timezone
+            d = date.fromisoformat(str(exp)[:10])
+            days = (d - datetime.now(timezone.utc).date()).days
+            out["days_left"] = days
+            out["state"] = ("expired" if days <= 0
+                            else "expiring" if days <= TOKEN_WARN_DAYS
+                            else "ok")
+        except ValueError:
+            out["state"] = "unknown"
+    if out["auth_fail_count"] >= 1 and out["state"] != "expired":
+        out["state"] = "auth_failing"
+    return out
+
+
 @app.get("/api/secrets/token")
 async def has_stored_token(repo_key: str):
-    """Returns `{stored: bool}` — never returns the raw token."""
+    """Token presence + probed expiry state — never the raw token.
+    Backward compatible: `stored` keeps its original meaning (danger
+    zone D3 contract). `siblings` lists OTHER wikis of the same repo
+    holding their own token copy — the UI's apply-to-siblings
+    disclosure. Present regardless of `stored` (a fresh branch may not
+    have a row yet while an older branch does)."""
     _require_5part_repo_key(repo_key)
     store = _get_store()
     stored = await store.has_secret(repo_key, "token")
-    return {"stored": stored}
+    meta = await store.get_secret_meta(repo_key, "token") if stored else None
+    siblings = await store.secret_sibling_repo_keys(repo_key, "token")
+    return {"stored": stored, "siblings": siblings, **_token_state(meta)}
+
+
+@app.get("/api/secrets/attention")
+async def secrets_attention():
+    """Token-health attention feed (stats page). Read-only and additive:
+    git tokens that are expiring/expired, plus the Claude OAuth token
+    health row. Never includes token values or fingerprints."""
+    store = _get_store()
+    git_tokens = []
+    try:
+        for row in await store.list_secret_meta("token"):
+            st = _token_state(row)
+            if st["state"] in ("expiring", "expired", "auth_failing"):
+                git_tokens.append({"repo_key": row["repo_key"], **st})
+    except Exception:  # noqa: BLE001 — attention feed is best-effort
+        pass
+    claude = None
+    try:
+        cts = await store.get_claude_token_state()
+        if cts:
+            cts.pop("fingerprint", None)
+            # Age of the CURRENT credential (fingerprint-scoped clock).
+            # Setup tokens lasting ~1 year is an unverified convention —
+            # the UI wording must say "by convention".
+            try:
+                from datetime import date, datetime, timezone
+                first = str(cts.get("first_seen_at") or "")[:10]
+                if first:
+                    cts["age_days"] = (datetime.now(timezone.utc).date()
+                                       - date.fromisoformat(first)).days
+            except ValueError:
+                pass
+            claude = cts
+    except Exception:  # noqa: BLE001
+        claude = None
+    return {"git_tokens": git_tokens, "claude_token": claude,
+            "warn_days": TOKEN_WARN_DAYS}
 
 
 @app.put("/api/secrets/token")
@@ -1109,12 +1205,144 @@ async def put_stored_token(body: _TokenPutBody, request: Request):
         raise HTTPException(status_code=400, detail="token is required")
     ct = secret_store.encrypt(body.token)
     store = _get_store()
-    await store.put_secret_ct(body.repo_key, "token", ct)
-    # Audit the ACTION only — never the token value (detail carries name).
+
+    # Siblings: other wikis of the SAME repo holding their own token copy
+    # get the new value too (default on; only existing rows are updated).
+    # ONE transactional write for primary + siblings (dual-review finding:
+    # a mid-loop failure must never leave same-repo wikis split across
+    # old/new credentials). The write also resets each row's probe
+    # metadata — a replacement credential's expiry is unknown until the
+    # probe below re-verifies it.
+    siblings: list = []
+    if body.apply_to_siblings:
+        siblings = await store.secret_sibling_repo_keys(body.repo_key, "token")
+    await store.put_secret_ct_many([body.repo_key, *siblings], "token", ct)
+
+    # Audit the ACTION only — never the token value.
     await audit.record(store, action=audit.A.SECRET_STORE, request=request,
                        repo_key=body.repo_key, target="token",
-                       detail={"name": "token"})
-    return {"stored": True}
+                       detail={"name": "token",
+                               "apply_to_siblings": body.apply_to_siblings,
+                               "affected_count": 1 + len(siblings)})
+
+    # Opportunistic expiry probe for immediate UI feedback (fail-open; the
+    # same result is recorded on every sibling — it is the same token).
+    probe = await _probe_token_on_put(store, body.repo_key, siblings, body.token)
+
+    # Recovery linkage (token-expiry design, problem 1; danger zones D3/D10):
+    # branch on the current job state — never resurrect terminal jobs.
+    # Siblings received the same new credential, so each of them recovers
+    # too (dual-review finding: a sibling's failed update otherwise waits
+    # for the next cron tick). Reported per-key so the UI can disclose.
+    recovery = await _token_recovery(store, body.repo_key)
+    sibling_recovery = []
+    for sib in siblings:
+        r = await _token_recovery(store, sib)
+        sibling_recovery.append({"repo_key": sib, **r})
+
+    return {"stored": True, **probe, **recovery,
+            "sibling_recovery": sibling_recovery}
+
+
+async def _probe_token_on_put(store, repo_key: str, siblings: list,
+                              token: str) -> dict:
+    """PUT-time expiry probe. Fail-open (danger zone D3): any failure returns
+    state 'unknown' and never blocks the request beyond the 5s probe cap."""
+    import os as _os
+    if _os.environ.get("PRELUDE_TOKEN_PROBE_DISABLED") == "1":
+        return _token_state(await store.get_secret_meta(repo_key, "token"))
+    try:
+        from api.git_token_probe import probe_expiry
+        from api.job_model import parse_repo_key as _prk, now_aware
+        rt, ow, rp, _lg = _prk(repo_key)
+
+        def _work():
+            remote_url = None
+            try:
+                # Branch-aware clone dir (codex S3-S5 review #2): clones are
+                # keyed by branch when one is known; the unbranched dir would
+                # usually not exist, losing the GitLab host derivation.
+                from api.wiki_fetch import clone_dir_for
+                from api import wiki_storage as _ws
+                import subprocess
+                branch = None
+                try:
+                    branch = _ws.branch_for_key(repo_key)
+                except Exception:  # noqa: BLE001
+                    pass
+                cd = clone_dir_for(rt, ow, rp, branch=branch)
+                r = subprocess.run(["git", "-C", str(cd), "config", "--get",
+                                    "remote.origin.url"], capture_output=True,
+                                   text=True, timeout=3, check=False)
+                remote_url = r.stdout.strip() or None
+            except Exception:  # noqa: BLE001
+                pass
+            return probe_expiry(token, rt, remote_url)
+
+        # ONE total deadline (codex S3-S5 review #1): the git lookup and the
+        # HTTP probe must not stack their individual timeouts.
+        expires_at, probe_error = await asyncio.wait_for(
+            asyncio.to_thread(_work), timeout=6)
+        now_iso = now_aware().isoformat()
+        for rk in [repo_key, *siblings]:
+            if probe_error is None:
+                await store.set_secret_probe_meta(
+                    rk, "token", expires_at=expires_at,
+                    verified_at=now_iso, probe_error=None)
+            else:
+                prev = await store.get_secret_meta(rk, "token") or {}
+                await store.set_secret_probe_meta(
+                    rk, "token", expires_at=prev.get("expires_at"),
+                    verified_at=prev.get("verified_at"),
+                    probe_error=probe_error)
+    except Exception:  # noqa: BLE001 — fail-open
+        pass
+    return _token_state(await store.get_secret_meta(repo_key, "token"))
+
+
+async def _token_recovery(store, repo_key: str) -> dict:
+    """After a token update, get the repo's updates moving again:
+    - no wiki yet (onboarding first-save) → skipped_no_wiki
+    - RUNNING / RATE_LIMITED job → waiting_active (never disturbed)
+    - PENDING in backoff → retry_at cleared (woken); queued PENDING → waiting
+    - nothing active → a fresh MANUAL STALE_UPDATE via the trigger path
+    Fail-open: recovery problems degrade to 'unavailable', never a 5xx on
+    the token save itself (danger zone D3)."""
+    from api import wiki_storage as _ws
+    try:
+        if not _ws.branch_for_key(repo_key):
+            return {"recovery_status": "skipped_no_wiki"}
+    except _ws.BranchMetadataError as e:
+        # Transient FS error — the wiki may well EXIST (dual-review
+        # finding): report honestly instead of a silent "no wiki".
+        return {"recovery_status": "unavailable",
+                "recovery_detail": f"wiki metadata unreadable: {e}"[:160]}
+    except Exception:  # noqa: BLE001
+        return {"recovery_status": "skipped_no_wiki"}
+    try:
+        active = await store.get_active_jobs(JobType.STALE_UPDATE, repo_key)
+        for j in active:
+            if j.status in (JobStatus.RUNNING, JobStatus.RATE_LIMITED):
+                return {"recovery_status": "waiting_active",
+                        "recovery_job_id": j.job_id}
+        for j in active:
+            if j.status == JobStatus.PENDING:
+                if await store.wake_pending_job(j.job_id):
+                    return {"recovery_status": "woken",
+                            "recovery_job_id": j.job_id}
+                return {"recovery_status": "waiting_active",
+                        "recovery_job_id": j.job_id}
+        resp = await trigger_job(JobType.STALE_UPDATE.value,
+                                 _TriggerBody(repo_key=repo_key, params={}),
+                                 None)
+        return {"recovery_status": "created",
+                "recovery_job_id": resp.get("job_id")}
+    except HTTPException as e:
+        return {"recovery_status": "unavailable",
+                "recovery_detail": str(e.detail)[:160]}
+    except Exception as e:  # noqa: BLE001
+        return {"recovery_status": "unavailable",
+                "recovery_detail": str(e)[:160]}
 
 
 @app.delete("/api/secrets/token")
@@ -3974,6 +4202,15 @@ async def diagnostics(request: Request):
                 sha = _sp.run(["git", "-C", _repo_dir, "rev-parse", "HEAD"],
                               capture_output=True, text=True,
                               timeout=5).stdout.strip() or None
+        # Claude token health (token-expiry design; reminder-only — the
+        # credential itself lives in Jenkins/env, not in the app).
+        try:
+            cts = await store.get_claude_token_state()
+            if cts:
+                cts.pop("fingerprint", None)   # hash prefix still not worth exposing
+                out["claude_token"] = cts
+        except Exception:  # noqa: BLE001 — diagnostics stays best-effort
+            pass
         out["build"] = {"git_sha": sha}
     except Exception as e:
         out["build"] = {"error": str(e)}
@@ -4032,6 +4269,17 @@ async def get_processed_projects():
             if s.job_type == _JobType.STALE_UPDATE
         }
 
+        # Token expiry badges (danger zone D9): ONE batched metadata read,
+        # indexed by repo_key. Fail-open — a store hiccup must not take
+        # down the whole listing.
+        secret_meta_by_key: Dict[str, dict] = {}
+        try:
+            secret_meta_by_key = {
+                m["repo_key"]: m for m in await _store.list_secret_meta("token")
+            }
+        except Exception:  # noqa: BLE001
+            pass
+
         for wiki in wikis:
             try:
                 import yaml as _yaml
@@ -4071,6 +4319,13 @@ async def get_processed_projects():
 
                 # Build auto_update status.
                 repo_key = wiki["key"]
+                # Token badge fields — None unless this wiki stores a token.
+                token_state_val: Optional[str] = None
+                token_days_left_val: Optional[int] = None
+                if repo_key in secret_meta_by_key:
+                    _tst = _token_state(secret_meta_by_key[repo_key])
+                    token_state_val = _tst["state"]
+                    token_days_left_val = _tst["days_left"]
                 sched = schedule_by_key.get(repo_key)
                 auto_update: Optional[AutoUpdateStatus] = None
                 if sched is not None:
@@ -4114,6 +4369,13 @@ async def get_processed_projects():
                         title=repo_name,
                         description=gen.get("description") or wiki["repo"],
                         git=gen.get("git"),
+                        # The REAL remote captured at generation time. Without
+                        # it the card link carries no repo_url and the repo
+                        # page synthesizes https://github.com/{owner}/{repo} —
+                        # the wrong host for every github-labeled self-hosted
+                        # wiki (provider-diff review B5). Never synthesized
+                        # here: absent stays absent.
+                        repo_url=(gen.get("git") or {}).get("remote_url"),
                         # local_path must be the CLONE ROOT, not the analysis
                         # root: for a subfolder-scoped wiki `init.repo_path` is
                         # the scope_root (clone/<subfolder>), so pairing it with
@@ -4124,6 +4386,8 @@ async def get_processed_projects():
                         # clone_root == repo_path (byte-identical).
                         local_path=init.get("clone_root") or init.get("repo_path"),
                         auto_update=auto_update,
+                        token_state=token_state_val,
+                        token_days_left=token_days_left_val,
                     )
                 )
             except Exception as e:

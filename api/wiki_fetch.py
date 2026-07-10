@@ -85,6 +85,66 @@ def _scrub_token(message: str, access_token: Optional[str]) -> str:
     return out
 
 
+def _norm_repo_path(url: str) -> tuple[str, str]:
+    """(host, path) normalized for identity comparison: credentials and
+    scheme dropped, path lowercased with `.git` / trailing slash stripped."""
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "", ""
+    host = parts.netloc.rsplit("@", 1)[-1].lower()
+    path = parts.path.strip("/").lower()
+    if path.endswith(".git"):
+        path = path[:-4]
+    return host, path
+
+
+def _guard_checkout_remote(dest: Path, repo_url: str) -> None:
+    """Checkout-reuse guard (provider-diff review A1). GitLab nested groups
+    collapse to (last-subgroup, repo) in the identity today, so two
+    DIFFERENT repos (groupA/tools/api vs groupB/tools/api) can key the same
+    clone dir — blind reuse would silently generate a wiki from the wrong
+    repo's source. Rule:
+      - same host, different path  -> REFUSE loudly (credible collision).
+      - different host             -> WARN and reuse: the param URL is
+        often synthesized (github.com fallback for github-labeled
+        self-hosted wikis) while the existing clone is the ground truth.
+      - remote unreadable / no URL -> reuse as before (fail-open).
+    """
+    if not repo_url:
+        return
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(dest), "config", "--get", "remote.origin.url"],
+            capture_output=True, text=True, timeout=5, check=False)
+        existing = r.stdout.strip()
+    except Exception:  # noqa: BLE001 — guard is best-effort
+        return
+    if not existing:
+        return
+    ex_host, ex_path = _norm_repo_path(existing)
+    rq_host, rq_path = _norm_repo_path(repo_url)
+    if not ex_host or not rq_host:
+        return
+    if ex_host == rq_host and ex_path != rq_path:
+        raise ValueError(
+            f"clone-dir collision: existing checkout at {dest} tracks "
+            f"'{ex_path}' on {ex_host}, but this request is for "
+            f"'{rq_path}' on the same host. These are DIFFERENT repositories "
+            "colliding on one identity (likely GitLab nested groups sharing "
+            "the last subgroup name). Refusing to reuse the checkout — "
+            "onboard the second repo under a distinct name."
+        )
+    if ex_host != rq_host:
+        logger.warning(
+            f"checkout at {dest} tracks host {ex_host} but the request "
+            f"names {rq_host}; keeping the existing checkout (the stored "
+            "remote is authoritative — the requested URL is likely a "
+            "reconstructed public-host fallback)."
+        )
+
+
 def ensure_repo_local(
     repo_url: str,
     repo_type: str,
@@ -125,6 +185,7 @@ def ensure_repo_local(
             logger.info(f"refresh=True; removing existing checkout at {dest}")
             shutil.rmtree(dest)
         else:
+            _guard_checkout_remote(dest, repo_url)
             logger.info(f"reusing existing checkout at {dest}")
             return dest
 

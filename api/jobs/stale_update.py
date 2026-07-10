@@ -702,6 +702,62 @@ async def _emit_baseline_advanced(store, job, since_sha, head, pages_updated):
     )
 
 
+async def _probe_and_record_token_expiry(store, job, clone_root: str,
+                                         repo_type: str, token: str,
+                                         token_version: str | None = None,
+                                         ) -> None:
+    """Best-effort: probe the token's expiry via its provider and record the
+    outcome on the secret row. Success rewrites expires_at/verified_at and
+    clears probe_error; failure records probe_error ONLY (a transient probe
+    failure must not erase previously-learned expiry). See git_token_probe.
+
+    `token_version` = the secret row's updated_at as read when THIS token
+    was loaded (codex final gate #1): the write no-ops if the user has
+    replaced the credential mid-job — this probe's outcome describes the
+    OLD token and must not stamp the new one."""
+    import os
+    if os.environ.get("PRELUDE_TOKEN_PROBE_DISABLED") == "1":
+        return                      # test hermeticity kill-switch (conftest)
+    from api.git_token_probe import probe_expiry
+    from api.job_model import now_aware
+
+    def _remote_url() -> str | None:
+        try:
+            import subprocess
+            r = subprocess.run(
+                ["git", "-C", clone_root, "config", "--get", "remote.origin.url"],
+                capture_output=True, text=True, timeout=5, check=False)
+            return r.stdout.strip() or None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _work():
+        url = _remote_url()
+        return probe_expiry(token, repo_type, url)
+
+    # ONE total deadline (codex S3-S5 review #1): git-config lookup and the
+    # HTTP probe share a single budget instead of stacking timeouts.
+    expires_at, probe_error = await asyncio.wait_for(
+        asyncio.to_thread(_work), timeout=6)
+    now_iso = now_aware().isoformat()
+    if probe_error is None:
+        await store.set_secret_probe_meta(
+            job.repo_key, "token",
+            expires_at=expires_at, verified_at=now_iso, probe_error=None,
+            expected_updated_at=token_version)
+        logger.info(f"[{job.job_id}] token expiry probe: "
+                    f"expires_at={expires_at or 'none reported'}")
+    else:
+        meta = await store.get_secret_meta(job.repo_key, "token") or {}
+        await store.set_secret_probe_meta(
+            job.repo_key, "token",
+            expires_at=meta.get("expires_at"),
+            verified_at=meta.get("verified_at"),
+            probe_error=probe_error,
+            expected_updated_at=token_version)
+        logger.debug(f"[{job.job_id}] token expiry probe inconclusive: {probe_error}")
+
+
 async def handle_stale_update(job: PreludeJob, store) -> None:
     """Executor entrypoint — wraps the implementation with the terminal
     stale_update.failed analytics fact (rate-limit/retryable = pauses, not
@@ -834,11 +890,18 @@ async def _handle_stale_update_impl(job: PreludeJob, store) -> None:
     # secret store (if present) and inject ephemerally into git via
     # credential helper (token never written to .git/config).
     token = params.get("token") or None
+    # `token_version` = the secret row's updated_at at the moment THIS run
+    # loaded the credential. Every metadata write below (probe outcome,
+    # auth_fail_count) is guarded on it, so a token replaced mid-job never
+    # inherits the old credential's health record (codex final gate #1).
+    token_version: str | None = None
     if not token:
         ct = await store.get_secret_ct(job.repo_key, "token")
         if ct:
             from api import secret_store
             token = secret_store.decrypt(ct)
+            meta_now = await store.get_secret_meta(job.repo_key, "token")
+            token_version = (meta_now or {}).get("updated_at")
     # Git-metadata ops run at clone_root (the whole checkout). The shared clone
     # is serialized against sibling-scope STALE_UPDATE/CONFLICT_RECONCILE jobs by
     # the executor's per-provider LLM lock (job_executor._run_with_provider_lock
@@ -866,11 +929,40 @@ async def _handle_stale_update_impl(job: PreludeJob, store) -> None:
         f"[{job.job_id}] git pull {pull_status.value} | repo_type={repo_type} | "
         f"token={'yes' if token else 'no'} | HEAD {moved}"
     )
-    if pull_status == PullStatus.FAILED:
+    if pull_status in (PullStatus.FAILED, PullStatus.AUTH_OR_PERMISSION):
+        kind = ("credential rejected (token likely expired/revoked)"
+                if pull_status == PullStatus.AUTH_OR_PERMISSION
+                else "network/timeout")
         logger.warning(
-            f"[{job.job_id}] git pull FAILED (network/auth/timeout) — local HEAD "
+            f"[{job.job_id}] git pull failed [{kind}] — local HEAD "
             f"may be stale; will not report a clean up-to-date if nothing changed"
         )
+
+    # Consecutive-auth-failure counter (design section 4 ruling): expiry can
+    # be unknowable (old GitLab, classic GitHub tokens), but repeated AUTH
+    # failures still light the "token needs update" banner. Counter lives on
+    # the secret row (metadata-only UPDATE; no row -> no-op). AUTH bumps it,
+    # a successful pull resets it, network failures leave it alone.
+    # Fail-open: bookkeeping must never affect the job (danger zone D4 rule).
+    if pull_status in (PullStatus.OK, PullStatus.AUTH_OR_PERMISSION):
+        try:
+            await store.record_secret_auth_result(
+                job.repo_key, "token",
+                failed=(pull_status == PullStatus.AUTH_OR_PERMISSION),
+                expected_updated_at=token_version)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[{job.job_id}] auth-failure bookkeeping skipped: {e}")
+
+    # Opportunistic token-expiry probe (token-expiry design section 2, problem 2;
+    # danger zone D4): rides the pull we just did, HARD fail-open — any probe
+    # outcome, including an exception, must leave this job untouched.
+    if token:
+        try:
+            await _probe_and_record_token_expiry(
+                store, job, clone_root, repo_type, token,
+                token_version=token_version)
+        except Exception as e:  # noqa: BLE001 — D4 rule
+            logger.debug(f"[{job.job_id}] token expiry probe skipped: {e}")
 
     # POST-pull scope check: the pull may have removed the subfolder upstream.
     # Re-validate so a pulled-away scope fails with the clear diagnostic instead
@@ -924,18 +1016,41 @@ async def _handle_stale_update_impl(job: PreludeJob, store) -> None:
                 if hasattr(pull_status, "value") else str(pull_status)})
 
     if since_sha == head:
-        if pull_status == PullStatus.FAILED:
+        if pull_status in (PullStatus.FAILED, PullStatus.AUTH_OR_PERMISSION):
             # The remote was never contacted, so HEAD == baseline does NOT prove
             # "no new commits" — it may just be a stale local clone (live finding:
             # a backend that couldn't reach the git host silently reported
             # up-to-date for 6 days while real commits piled up on the branch).
             # Surface as retryable so the scheduler retries and ultimately FAILs
-            # visibly instead of swallowing the whole change window.
-            msg = (
-                f"git pull failed and HEAD is still at baseline {since_sha[:8]} — "
-                f"cannot confirm the repo is up to date (likely network/auth). "
-                f"Refusing to report a false up-to-date; will retry."
-            )
+            # visibly instead of swallowing the whole change window. AUTH gets
+            # its own actionable wording (danger zone D1: same guard, clearer
+            # cause) — this line surfaces on the jobs page and stats issues.
+            if pull_status == PullStatus.AUTH_OR_PERMISSION:
+                # Honest wording (provider-diff review C2): "could not read
+                # username" also fires when NO credential was available at
+                # all (token row deleted / secret store fail-closed) — do
+                # not blame a stored token that does not exist.
+                if token:
+                    msg = (
+                        f"git authentication/permission failed — the stored "
+                        f"token is likely expired or revoked. Update the "
+                        f"token on the repo page (baseline still "
+                        f"{since_sha[:8]}; refusing to report a false "
+                        f"up-to-date)."
+                    )
+                else:
+                    msg = (
+                        f"git authentication failed and NO token is stored "
+                        f"for this repo — store a token on the repo page "
+                        f"(baseline still {since_sha[:8]}; refusing to "
+                        f"report a false up-to-date)."
+                    )
+            else:
+                msg = (
+                    f"git pull failed and HEAD is still at baseline {since_sha[:8]} — "
+                    f"cannot confirm the repo is up to date (likely network). "
+                    f"Refusing to report a false up-to-date; will retry."
+                )
             logger.warning(f"[{job.job_id}] {msg}")
             raise RetryableError(msg)
         logger.info(f"[{job.job_id}] up to date (HEAD == baseline {since_sha[:8]})")

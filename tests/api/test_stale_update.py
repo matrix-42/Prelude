@@ -712,6 +712,151 @@ async def test_pull_failed_and_no_new_commits_raises_retryable(repo, store, monk
         await handle_stale_update(await store.get_job(job.job_id), store)
 
 
+async def test_pull_auth_and_no_new_commits_raises_retryable_with_token_hint(
+        repo, store, monkeypatch):
+    """Danger zone D1 (token-expiry design, danger-zone registry): AUTH_OR_PERMISSION must run
+    the SAME refuse-false-up-to-date guard as FAILED — an expired token must
+    never let the run report a clean 'up to date' — and its error message must
+    point at the token (it surfaces on the jobs page / stats issues panel).
+    A token IS stored here — the message blames the stored credential."""
+    from cryptography.fernet import Fernet
+    monkeypatch.setenv("PRELUDE_SECRET_KEY", Fernet.generate_key().decode())
+    from api import secret_store
+    import api.jobs.stale_update as su
+    monkeypatch.setattr(su, "_git_pull",
+                        lambda path, **_kw: PullStatus.AUTH_OR_PERMISSION)
+
+    repo_key = make_repo_key(REPO_TYPE, OWNER, REPO, LANG, "main")
+    await store.put_secret_ct(repo_key, "token",
+                              secret_store.encrypt("ghp_expired_tok"))
+
+    sha = _commit(repo, {"src/auth.py": "x\n"}, "init")
+    _seed_wiki(baseline_sha=sha,
+               pages_with_sources={"auth": ["src/auth.py"]},
+               pages_with_content={"auth": "# Auth\n\nbody\n"})
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    _stub_llm(monkeypatch, [])
+
+    with pytest.raises(RetryableError) as ei:
+        await handle_stale_update(await store.get_job(job.job_id), store)
+    msg = str(ei.value).lower()
+    assert "token" in msg and "expired" in msg     # actionable wording
+    assert "update the token" in msg
+
+
+async def test_pull_auth_without_stored_token_says_no_token(
+        repo, store, monkeypatch):
+    """Honest wording (provider-diff review C2): the same AUTH guard with NO
+    stored token must say a credential is missing — never blame a stored
+    token that does not exist."""
+    import api.jobs.stale_update as su
+    monkeypatch.setattr(su, "_git_pull",
+                        lambda path, **_kw: PullStatus.AUTH_OR_PERMISSION)
+
+    sha = _commit(repo, {"src/auth.py": "x\n"}, "init")
+    _seed_wiki(baseline_sha=sha,
+               pages_with_sources={"auth": ["src/auth.py"]},
+               pages_with_content={"auth": "# Auth\n\nbody\n"})
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    _stub_llm(monkeypatch, [])
+
+    with pytest.raises(RetryableError) as ei:
+        await handle_stale_update(await store.get_job(job.job_id), store)
+    msg = str(ei.value).lower()
+    assert "no token is stored" in msg
+    assert "store a token" in msg
+    assert "likely expired" not in msg
+
+
+async def test_pull_auth_bumps_counter_and_ok_resets_it(repo, store, monkeypatch):
+    """Consecutive-AUTH bookkeeping (token-expiry design section 4): each
+    AUTH_OR_PERMISSION pull increments auth_fail_count on the stored secret
+    row (1, then 2); a later successful pull resets it to 0. The AUTH runs
+    still raise RetryableError (refuse-false-up-to-date) — the bookkeeping
+    lands BEFORE the raise."""
+    from cryptography.fernet import Fernet
+    monkeypatch.setenv("PRELUDE_SECRET_KEY", Fernet.generate_key().decode())
+    from api import secret_store
+
+    repo_key = make_repo_key(REPO_TYPE, OWNER, REPO, LANG, "main")
+    await store.put_secret_ct(repo_key, "token",
+                              secret_store.encrypt("ghp_expiring_tok"))
+
+    sha = _commit(repo, {"src/auth.py": "x\n"}, "init")
+    _seed_wiki(baseline_sha=sha,
+               pages_with_sources={"auth": ["src/auth.py"]},
+               pages_with_content={"auth": "# Auth\n\nbody\n"})
+    job = await _create_job(store, repo_path=str(repo))
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    _stub_llm(monkeypatch, [])
+
+    # Two AUTH runs → counter climbs 1, 2.
+    monkeypatch.setattr(su_mod, "_git_pull",
+                        lambda path, **_kw: PullStatus.AUTH_OR_PERMISSION)
+    for expected in (1, 2):
+        with pytest.raises(RetryableError):
+            await handle_stale_update(await store.get_job(job.job_id), store)
+        meta = await store.get_secret_meta(repo_key, "token")
+        assert meta["auth_fail_count"] == expected
+
+    # A network failure leaves the counter ALONE (neither bump nor reset).
+    monkeypatch.setattr(su_mod, "_git_pull",
+                        lambda path, **_kw: PullStatus.FAILED)
+    with pytest.raises(RetryableError):
+        await handle_stale_update(await store.get_job(job.job_id), store)
+    meta = await store.get_secret_meta(repo_key, "token")
+    assert meta["auth_fail_count"] == 2
+
+    # A successful pull (clean up-to-date run) resets the counter to 0.
+    monkeypatch.setattr(su_mod, "_git_pull", lambda path, **_kw: PullStatus.OK)
+    await handle_stale_update(await store.get_job(job.job_id), store)
+    meta = await store.get_secret_meta(repo_key, "token")
+    assert meta["auth_fail_count"] == 0
+
+
+async def test_no_stored_token_means_no_probe_call(repo, store, monkeypatch):
+    """Danger zone D4, BEHAVIORAL pin (replaces the old source-text scan in
+    test_pull_auth_classification.py): a run with NO token — none in params,
+    none in the secret store — must never call probe_expiry. The counter-pole
+    (token present → exactly one probe) proves the spy wiring isn't vacuous.
+    """
+    # Arm the real probe path: the conftest autouse kill-switch would make
+    # the helper return before reaching probe_expiry, hiding a regression.
+    monkeypatch.delenv("PRELUDE_TOKEN_PROBE_DISABLED", raising=False)
+    import api.git_token_probe as gtp
+    probe_calls: list = []
+
+    def spy_probe(token, repo_type, remote_url=None):
+        probe_calls.append((token, repo_type, remote_url))
+        return ("2099-01-01", None)
+
+    monkeypatch.setattr(gtp, "probe_expiry", spy_probe)
+    monkeypatch.setattr(su_mod, "_git_pull", lambda path, **_kw: PullStatus.OK)
+
+    sha = _commit(repo, {"src/auth.py": "x\n"}, "init")
+    _seed_wiki(baseline_sha=sha,
+               pages_with_sources={"auth": ["src/auth.py"]},
+               pages_with_content={"auth": "# Auth\n\nbody\n"})
+    job = await _create_job(store, repo_path=str(repo))  # params carry NO token
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    _stub_llm(monkeypatch, [])
+
+    await handle_stale_update(await store.get_job(job.job_id), store)
+    assert probe_calls == []          # no token → zero probe calls
+
+    # Counter-pole: WITH a stored token the same run probes exactly once.
+    from cryptography.fernet import Fernet
+    monkeypatch.setenv("PRELUDE_SECRET_KEY", Fernet.generate_key().decode())
+    from api import secret_store
+    await store.put_secret_ct(job.repo_key, "token",
+                              secret_store.encrypt("ghp_probe_me"))
+    await handle_stale_update(await store.get_job(job.job_id), store)
+    assert len(probe_calls) == 1
+    assert probe_calls[0][0] == "ghp_probe_me"
+
+
 async def test_pull_skipped_no_new_commits_reports_up_to_date(repo, store, monkeypatch):
     """Counterpart: a SKIPPED pull (no remote / dirty / diverged — remote WAS
     reachable, just nothing to fast-forward) with HEAD == baseline is a genuine
