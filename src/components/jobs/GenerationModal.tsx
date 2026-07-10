@@ -467,7 +467,7 @@ export function GenerationModal({
         <div className="flex items-center justify-between px-5 py-3 border-b border-[var(--border-color)] shrink-0">
           <div>
             <h3 className="text-base font-bold text-[var(--foreground)] font-serif">
-              {isRegen ? 'Regenerate Context' : 'Generate Context'}
+              {isRegen ? 'Context Configuration' : 'Generate Context'}
             </h3>
             <p className="text-xs text-[var(--muted)] mt-0.5">
               Configure settings before {isRegen ? 'regenerating' : 'generating'} the wiki.

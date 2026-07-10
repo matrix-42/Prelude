@@ -76,7 +76,7 @@
     "copyright": "Prelude"
   },
   "repoPage": {
-    "refreshWiki": "Actualizar Wiki",
+    "refreshWiki": "Configurar contexto",
     "confirmRefresh": "Confirmar Actualización",
     "cancel": "Cancelar",
     "home": "Inicio",

@@ -76,7 +76,7 @@
     "copyright": "Prelude"
   },
   "repoPage": {
-    "refreshWiki": "刷新Wiki",
+    "refreshWiki": "配置上下文",
     "confirmRefresh": "确认刷新",
     "cancel": "取消",
     "home": "首页",
