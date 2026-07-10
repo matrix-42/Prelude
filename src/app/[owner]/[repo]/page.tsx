@@ -621,6 +621,25 @@ export default function RepoWikiPage() {
   // loop the effect deps would otherwise cause. Cleared on any scope change
   // (below) so it can never stay pinned across scopes.
   const guidanceLoadedKeyRef = useRef<string | null>(null);
+  // Guidance clobber-race fix (golden-spec discovery under load; codex
+  // dual-analysis): a late guidance-file GET must not overwrite text the
+  // user is typing. `guidanceEditorKeyRef` = the identity whose content
+  // the editor currently reflects (stamped by USER EDITS via the wrapped
+  // setter, by successful loads/saves, and promoted at the
+  // pending-generate scope handoff); `guidanceFileTextRef` = live mirror
+  // of the on-disk baseline so the load effect can compare against the
+  // OLD baseline without stale-closure reads. A late load for the SAME
+  // identity keeps a dirty editor; a different identity (repo switch)
+  // still adopts/clears — the cross-repo leak protection stands.
+  const guidanceEditorKeyRef = useRef<string | null>(null);
+  const guidanceFileTextRef = useRef<string>('');
+  // Same composition as the load effect's loadKey (branch counts only for
+  // a scoped wiki — whole-repo guidance is branch-agnostic).
+  const guidanceIdentityKey = (b?: string, sub?: string) => {
+    const s = (sub ?? (subfolderOverride ?? subfolder)).trim();
+    const bb = (b ?? (branchOverride ?? branch ?? '')).trim();
+    return `${effectiveRepoInfo.owner}\x00${effectiveRepoInfo.repo}\x00${effectiveRepoInfo.type}\x00${s ? bb : ''}\x00${s}`;
+  };
   const [reloadNonce, setReloadNonce] = useState(0);
   useEffect(() => {
     const reqScope = `${(branch ?? '').trim()}\x00${subfolder}`;
@@ -1218,6 +1237,14 @@ export default function RepoWikiPage() {
       // scope (instead of re-opening the modal). A plain arrival never sets
       // this flag, and a mid-flight scope change orphans (drops) it.
       pendingGenerateRef.current = `${targetBranch}\x00${targetSub}`;
+      // Promote the guidance editor's identity to the TARGET scope (codex
+      // nuance on the clobber guard): for a scoped onboard the user typed
+      // guidance under the unresolved-branch identity; the post-navigation
+      // guidance load runs under the resolved key and must treat that text
+      // as the SAME user intent, not foreign content to clear.
+      if (guidanceEditorKeyRef.current !== null) {
+        guidanceEditorKeyRef.current = guidanceIdentityKey(targetBranch, targetSub);
+      }
       const sp = new URLSearchParams(searchParams?.toString() ?? '');
       if (targetBranch) sp.set('branch', targetBranch);
       // The fresh-onboard intent is CONSUMED by this navigation (hunt
@@ -1702,15 +1729,21 @@ export default function RepoWikiPage() {
         if (!d) { releaseClaim(); return; }
         // Success → the claim becomes the pinned key (left as-is).
         // Always track the on-disk baseline (drives dirty-state for the editor).
-        setGuidanceFileText(d.text || '');
+        // CLOBBER GUARD (codex-verified ordering): capture the OLD baseline
+        // BEFORE updating it; apply the loaded text to the EDITOR only when
+        // the editor is clean or belongs to a different identity. A dirty
+        // same-identity editor (user typed while this GET was in flight)
+        // keeps the user's text — the fresh baseline then renders it as
+        // "Unsaved changes", exactly right.
+        const oldBaseline = guidanceFileTextRef.current;
+        const nextBaseline = d.text || '';
+        const sameIdentity = guidanceEditorKeyRef.current === loadKey;
+        setGuidanceFileText(nextBaseline);
+        guidanceFileTextRef.current = nextBaseline;
         setGuidancePath(d.path || '');
-        if (d.text) {
-          // File has content → authoritative; adopt it.
-          setGuidanceText(d.text);
-        } else {
-          // Empty file → clear (correct on repo switch).
-          setGuidanceText('');
-        }
+        setGuidanceText(prev =>
+          (sameIdentity && prev !== oldBaseline) ? prev : nextBaseline);
+        guidanceEditorKeyRef.current = loadKey;
       } catch (e) {
         releaseClaim();   // transient failure → allow a retry of this identity
         if (cancelled) return;
@@ -1772,6 +1805,10 @@ export default function RepoWikiPage() {
       });
       if (!res.ok) throw new Error(`save failed: ${res.status}`);
       setGuidanceFileText(guidanceText);
+      // Keep the live baseline mirror + editor identity in sync after a
+      // successful save (clobber-guard bookkeeping).
+      guidanceFileTextRef.current = guidanceText;
+      guidanceEditorKeyRef.current = guidanceIdentityKey();
     } finally {
       setGuidanceBusy(false);
     }
@@ -2120,7 +2157,13 @@ export default function RepoWikiPage() {
         excludedFiles={modelExcludedFiles}  setExcludedFiles={setModelExcludedFiles}
         includedDirs={modelIncludedDirs}    setIncludedDirs={setModelIncludedDirs}
         includedFiles={modelIncludedFiles}  setIncludedFiles={setModelIncludedFiles}
-        guidanceText={guidanceText}         setGuidanceText={setGuidanceText}
+        guidanceText={guidanceText}
+        // USER EDITS stamp the editor's identity (clobber guard): a late
+        // same-identity load then preserves this text instead of wiping it.
+        setGuidanceText={(v) => {
+          guidanceEditorKeyRef.current = guidanceIdentityKey();
+          setGuidanceText(v);
+        }}
         guidanceFileText={guidanceFileText}
         guidanceUsed={guidanceUsed}
         guidancePath={guidancePath}

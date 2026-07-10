@@ -580,3 +580,65 @@ test.describe('Guidance (d) — fresh-onboard modal-reopen & scoped guidance', (
         expect(state.guidancePosts).toHaveLength(0);
     });
 });
+
+// ---------------------------------------------------------------------------
+// (e) Guidance CLOBBER GUARD — a late guidance-file load must never wipe
+// text the user is typing (golden-spec discovery under load, 2026-07-09;
+// deterministic here via a promise-gated GET, per the codex test plan).
+// ---------------------------------------------------------------------------
+test.describe('Guidance (e) — late load never clobbers concurrent typing', () => {
+    test('(e1) typed text survives a slow empty-file load; save still fires on Generate', async ({
+        page,
+    }) => {
+        const TYPED = 'Golden guidance typed mid-load.';
+        const state = freshState();
+        await stubBackend(page, { state, cache: null });
+
+        // Promise-gated override for the guidance GET, registered AFTER
+        // stubBackend so it wins the route match; POSTs fall through to the
+        // recording stub. The gate lets the test hold the GET open until
+        // AFTER the user has typed — the exact race the fix guards.
+        let releaseGet!: () => void;
+        const gate = new Promise<void>((res) => { releaseGet = res; });
+        let getPending = false;
+        await page.route('**/api/wiki/guidance**', async (route) => {
+            if (route.request().method() !== 'GET') return route.fallback();
+            getPending = true;
+            await gate;
+            return route.fulfill({
+                status: 200,
+                contentType: 'application/json',
+                body: JSON.stringify({
+                    text: '', exists: false,
+                    path: '/e2e/guidance/github__octo__demo.md',
+                }),
+            });
+        });
+
+        await homeOnboard(page);
+
+        // The GET is in flight (held by the gate) — now the user types.
+        await expect.poll(() => getPending, { timeout: 10_000 }).toBe(true);
+        await guidanceTextarea(page).fill(TYPED);
+
+        // Release the "slow" empty-file response. WITHOUT the clobber guard
+        // this wiped the textarea (setGuidanceText('') on empty file).
+        releaseGet();
+
+        // The user's text SURVIVES, rendered as unsaved-vs-baseline.
+        await expect(guidanceTextarea(page)).toHaveValue(TYPED);
+        await expect(
+            page.getByTestId('generation-modal').getByText('Unsaved changes'),
+        ).toBeVisible();
+
+        // Generate: the dirty text is saved (one POST with the text), the
+        // generation fires, and the modal stays closed (one-shot pin).
+        await page.getByTestId('generation-confirm').click();
+        await expect
+            .poll(() => state.generateBodies.length, { timeout: 15_000 })
+            .toBeGreaterThan(0);
+        const saves = state.guidancePosts.filter((b) => b.text === TYPED);
+        expect(saves).toHaveLength(1);
+        await assertGenModalStaysHidden(page);
+    });
+});
