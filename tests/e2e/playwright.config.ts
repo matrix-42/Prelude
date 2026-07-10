@@ -23,9 +23,21 @@ export default defineConfig({
         trace: 'retain-on-failure',
         video: 'retain-on-failure',
     },
+    // Two-tier split (both chromium). `fast` and `golden` PARTITION the spec
+    // set — a bare `npx playwright test` still runs every spec exactly once:
+    //   - fast:   everything except *.golden.spec.ts (mock-routed or
+    //             single-stack specs; the quick signal — `make test-e2e-fast`)
+    //   - golden: *.golden.spec.ts only (full-lifecycle specs against a REAL
+    //             backend + stub LLM; slower — `make test-e2e-golden`)
     projects: [
         {
-            name: 'chromium',
+            name: 'fast',
+            testIgnore: '**/*.golden.spec.ts',
+            use: { ...devices['Desktop Chrome'] },
+        },
+        {
+            name: 'golden',
+            testMatch: '**/*.golden.spec.ts',
             use: { ...devices['Desktop Chrome'] },
         },
     ],

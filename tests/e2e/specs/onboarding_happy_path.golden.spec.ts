@@ -85,16 +85,35 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
             `&language=${language}`;
         await page.goto(repoPageURL);
 
-        // ---- 2. Generation kicks off automatically. The instant_complete
-        //         stub completes immediately. The page should transition
-        //         out of the loading state within a few seconds.
+        // ---- 2. Modal-first onboarding (committed redesign; pre-existing
+        //         spec drift repaired 2026-07-09): a fresh direct-URL visit
+        //         no longer auto-generates. The page resolves the canonical
+        //         branch, REWRITES the URL (router.replace adds
+        //         ?branch=<canonical>), and auto-opens the Generate Context
+        //         modal. Confirming the modal starts generation, which the
+        //         instant_complete stub finishes immediately.
         await expect(page.getByTestId('top-nav')).toBeVisible({
             timeout: 30_000,
         });
+        // Wait for the URL rewrite to settle: a nav Link clicked while the
+        // router.replace is in flight loses its navigation (observed).
+        await page.waitForURL(/[?&]branch=/, { timeout: 30_000 });
+        await expect(page.getByTestId('generation-modal')).toBeVisible({
+            timeout: 30_000,
+        });
+        await page.getByTestId('generation-confirm').click();
+        // Modal closes when the confirm path completes (job POSTed).
+        await expect(page.getByTestId('generation-modal')).toHaveCount(0, {
+            timeout: 30_000,
+        });
 
-        // ---- 3. Navigate to /jobs via TopNav.
-        await page.getByTestId('top-nav-jobs').click();
-        await expect(page).toHaveURL(/\/jobs$/);
+        // ---- 3. Navigate to the jobs view via TopNav. Jobs moved into the
+        //         Activity hub (Activity → Jobs tab, the default tab);
+        //         `top-nav-jobs` no longer exists and /jobs redirects to
+        //         /activity?tab=jobs. Pre-existing spec drift, repaired
+        //         2026-07-09.
+        await page.getByTestId('top-nav-activity').click();
+        await expect(page).toHaveURL(/\/activity/);
 
         // The first GENERATE_WIKI job should be present. The stub
         // completes instantly so it'll show as COMPLETED.
@@ -129,6 +148,9 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
         await expect(page.getByTestId('top-nav')).toBeVisible({
             timeout: 30_000,
         });
+        // See step 3 note: let the ?branch= URL rewrite settle before any
+        // further navigation from this page.
+        await page.waitForURL(/[?&]branch=/, { timeout: 30_000 });
 
         // The AutoUpdateCard isn't necessarily mounted on the repo
         // page yet — the integration is part of slice 14 followup. If
@@ -149,15 +171,18 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
 
             // ---- 7. Run now → STALE_UPDATE job created.
             await page.goto(repoPageURL);
+            // See step 3 note: settle the ?branch= rewrite before clicking.
+            await page.waitForURL(/[?&]branch=/, { timeout: 30_000 });
             await page.getByTestId('run-now').click();
-            await page.getByTestId('top-nav-jobs').click();
-            await expect(page).toHaveURL(/\/jobs$/);
+            // Jobs live in the Activity hub now (see step 3 note).
+            await page.getByTestId('top-nav-activity').click();
+            await expect(page).toHaveURL(/\/activity/);
             // The stale-update job row appears (instant_complete makes it
             // race to COMPLETED).
             await expect.poll(async () => {
                 return await page.getByTestId('job-row').count();
             }, {
-                message: 'STALE_UPDATE job did not appear in /jobs after Run now',
+                message: 'STALE_UPDATE job did not appear in Activity → Jobs after Run now',
                 timeout: 15_000,
             }).toBeGreaterThan(initialJobCount);
         }
@@ -171,8 +196,9 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
             await page.getByTestId('full-regen-confirm').click();
             await expect(page.getByTestId('full-regen-modal')).not.toBeVisible();
 
-            // Navigate to /jobs and verify a GENERATE_WIKI row is there.
-            await page.getByTestId('top-nav-jobs').click();
+            // Navigate to Activity → Jobs and verify a GENERATE_WIKI row is
+            // there (see step 3 note on the /jobs → Activity move).
+            await page.getByTestId('top-nav-activity').click();
             await expect.poll(async () => {
                 const rows = await page.getByTestId('job-row').all();
                 for (const row of rows) {

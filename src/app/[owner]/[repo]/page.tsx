@@ -595,7 +595,24 @@ export default function RepoWikiPage() {
   // arrival (flag false) always opens the modal — never auto-generates. The
   // scope-reset effect deliberately does NOT clear it, so it survives the
   // one navigation it is meant to bridge.
-  const pendingGenerateRef = useRef(false);
+  // Target scope of a pending explicit-generate intent, or null. A STRING
+  // (branch\x00subfolder), not a boolean (dual-analysis fix round): the
+  // consumer honors it only when the loaded scope MATCHES the scope the
+  // user clicked Generate for — a mid-flight scope change (Back button,
+  // URL edit) can no longer leak the intent onto a scope the user never
+  // asked to generate (hunt finding 3, codex-confirmed).
+  const pendingGenerateRef = useRef<string | null>(null);
+  // One-shot guard for the fresh-onboard modal auto-open (the modal-reopen
+  // product bug, codex-confirmed fix option A): the loader effect re-fires
+  // whenever its function deps are recreated (e.g. guidance/filter saves
+  // recreate startBackendGeneration), and without this guard the
+  // isFreshOnboard arm re-opened the modal the user's Generate had just
+  // closed. Reset only on a real repo identity change (the page can
+  // persist across owner/repo navigation without a remount).
+  const autoOpenedOnboardModalRef = useRef(false);
+  useEffect(() => {
+    autoOpenedOnboardModalRef.current = false;
+  }, [effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type]);
   // Dedupe key for the guidance load: the identity the last successful (or
   // in-flight) load was for. For a WHOLE-REPO wiki the branch component is
   // '' (guidance is branch-agnostic/legacy) so branch edits are a no-op and
@@ -619,7 +636,7 @@ export default function RepoWikiPage() {
     // the SECOND click only worked because the branch was already set, so
     // confirmRefresh skipped navigation and POSTed directly. Let the null case
     // through ONLY when an explicit Generate is pending.
-    if (loadedForScopeRef.current === null && !pendingGenerateRef.current) return;
+    if (loadedForScopeRef.current === null && pendingGenerateRef.current === null) return;
     if (loadedForScopeRef.current === reqScope) return;  // branch+subfolder unchanged
     // Scope changed → bump the epoch so EVERY in-flight async (cache load,
     // status poll, guidance load) drops its now-stale result, and clear the
@@ -1172,7 +1189,9 @@ export default function RepoWikiPage() {
       });
       if (r.ok) {
         const j = await r.json();
-        if (j?.branch) targetBranch = j.branch;
+        // trim: the scope-bound pending-generate key compares against the
+        // TRIMMED loaded scope — normalize at the source (codex minor note).
+        if (j?.branch) targetBranch = String(j.branch).trim();
       } else {
         const body = await r.json().catch(() => ({}));
         setError(body?.detail || `Could not resolve branch (${r.status}).`);
@@ -1194,12 +1213,21 @@ export default function RepoWikiPage() {
       //
       // Modal-first onboarding: loadData no longer auto-starts generation on
       // a fresh URL — it opens the modal. But the user just clicked Generate,
-      // so flag that explicit intent: the post-navigation loadData consumes
-      // it and starts generation under the new scope (instead of re-opening
-      // the modal). A plain arrival never sets this flag.
-      pendingGenerateRef.current = true;
+      // so flag that explicit intent BOUND TO ITS TARGET SCOPE: the
+      // post-navigation loadData consumes it only when it loads exactly this
+      // scope (instead of re-opening the modal). A plain arrival never sets
+      // this flag, and a mid-flight scope change orphans (drops) it.
+      pendingGenerateRef.current = `${targetBranch}\x00${targetSub}`;
       const sp = new URLSearchParams(searchParams?.toString() ?? '');
       if (targetBranch) sp.set('branch', targetBranch);
+      // The fresh-onboard intent is CONSUMED by this navigation (hunt
+      // finding 5, codex-confirmed placement): once the canonical branch is
+      // committed to the URL, `?onboard=1` has done its job — leaving it in
+      // place made every reload of the URL re-enter the fresh-onboard modal
+      // path, and it was the standing enabler of the modal-reopen race.
+      // (Deleting it EARLIER would break the unauthenticated-resolve skip
+      // for private repos — this is the safe point.)
+      sp.delete('onboard');
       // Reflect the subfolder so the scoped wiki is viewable and reloads its
       // scope. Single-encode via URLSearchParams (NOT encodeURIComponent) to
       // match branch and the repo page's single-decode read. Empty ⇒ remove
@@ -1253,7 +1281,15 @@ export default function RepoWikiPage() {
       if (isFreshOnboard) {
         setIsLoading(false);
         setLoadingMessage(undefined);
-        setIsGenerationModalOpen(true);
+        // ONE-SHOT (modal-reopen bug fix): this effect re-fires when its
+        // function deps are recreated (guidance/filter saves inside the
+        // modal do exactly that), and an unguarded open here re-opened the
+        // modal the user's Generate click had just closed. Auto-open only
+        // once per repo identity; the user can always reopen manually.
+        if (!autoOpenedOnboardModalRef.current) {
+          autoOpenedOnboardModalRef.current = true;
+          setIsGenerationModalOpen(true);
+        }
         return;
       }
       if (earlyError.current) {
@@ -1550,12 +1586,22 @@ export default function RepoWikiPage() {
         // let the backend decide: a public repo succeeds; a private repo with
         // no usable token fails at clone with a clear error, which is far
         // better than an identical modal silently reopening. Consume the
-        // one-shot flag so a later plain reload of this URL opens the modal.
-        if (pendingGenerateRef.current) {
-          pendingGenerateRef.current = false;
-          console.log('Pending generate intent — starting backend context generation.');
-          startBackendGeneration();
-          return;
+        // one-shot intent so a later plain reload of this URL opens the modal.
+        if (pendingGenerateRef.current !== null) {
+          // SCOPE-BOUND (hunt finding 3, codex-confirmed): honor the intent
+          // only when this load IS the scope the user clicked Generate for;
+          // any other scope reaching here means the user navigated away
+          // mid-flight — the intent is stale and is dropped, never replayed
+          // onto a scope they did not ask to generate.
+          const loadedScope = `${(branch ?? '').trim()}\x00${subfolder}`;
+          const matches = pendingGenerateRef.current === loadedScope;
+          pendingGenerateRef.current = null;
+          if (matches) {
+            console.log('Pending generate intent — starting backend context generation.');
+            startBackendGeneration();
+            return;
+          }
+          console.log('Pending generate intent was for a different scope — dropped.');
         }
 
         // No explicit click: a non-local repo with neither a typed nor a
@@ -1697,6 +1743,20 @@ export default function RepoWikiPage() {
       if (reqSub) {
         const reqB = (branchOverride ?? branch ?? '').trim();
         if (!reqB) {
+          // FRESH ONBOARD (hunt finding 1, codex-confirmed): a scoped
+          // onboard with the Branch field left blank has no resolved branch
+          // yet — the branch is resolved by the Generate click DOWNSTREAM of
+          // this save. Throwing here hard-blocked the whole onboard (the
+          // modal's auto-save runs before onGenerate and its catch never
+          // calls it). Skipping is LOSSLESS on this path: the generate
+          // request carries the dirty guidance as custom_guidance +
+          // custom_guidance_save=true and the backend persists it under the
+          // resolved identity during generation. At REGEN a wiki exists and
+          // the branch is always resolved, so a scoped save must still
+          // refuse rather than clobber the legacy unscoped file.
+          const isFreshOnboardSave =
+            Object.keys(generatedPages).length === 0 && !wikiExistsOnDisk;
+          if (isFreshOnboardSave) return;
           throw new Error(
             'Cannot save subfolder-scoped guidance until the branch is ' +
             'resolved. Retry in a moment.',
@@ -1715,7 +1775,7 @@ export default function RepoWikiPage() {
     } finally {
       setGuidanceBusy(false);
     }
-  }, [effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, guidanceText, subfolder, subfolderOverride, branch, branchOverride]);
+  }, [effectiveRepoInfo.owner, effectiveRepoInfo.repo, effectiveRepoInfo.type, guidanceText, subfolder, subfolderOverride, branch, branchOverride, generatedPages, wikiExistsOnDisk]);
 
 
 

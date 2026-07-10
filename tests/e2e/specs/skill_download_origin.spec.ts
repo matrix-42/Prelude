@@ -26,7 +26,11 @@ test('skill download prefills the frontend origin', async ({ page, baseURL }) =>
   await page.goto(`${origin}/${p.owner}/${p.repo}?${qs}`,
     { waitUntil: 'networkidle' });
 
-  const btn = page.getByRole('button', { name: /Download Skill/i });
+  // The repo-page skill button was renamed to "Download Bound Skill"
+  // (commit 8106e6c: home page keeps the default "Download Skill", the repo
+  // page's is "Download Bound Skill" — page.tsx:1970/2127). Pre-existing
+  // selector drift; the download-origin behavior under test is unchanged.
+  const btn = page.getByRole('button', { name: /Download Bound Skill/i });
   await btn.waitFor({ timeout: 20_000 });
   await btn.click();
   const input = page.locator('input[value^="http"]').first();

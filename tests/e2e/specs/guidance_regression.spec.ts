@@ -404,3 +404,179 @@ test.describe('Guidance (c) — home onboarding guidance is a one-run override',
         expect(state.guidancePosts).toHaveLength(0);
     });
 });
+
+// ---------------------------------------------------------------------------
+// (d) Fresh-onboard modal-reopen + scoped-guidance + onboard-URL regressions
+//     (feat/token-expiry frontend fixes, page.tsx).
+//
+// Bug 1 (modal-reopen): the ?onboard=1 auto-open of the Generate Context
+//   modal is ONE-SHOT via autoOpenedOnboardModalRef. The loader effect
+//   re-fires whenever startBackendGeneration is recreated (a guidance save
+//   OR a file-filter flush both do this), and pre-fix it re-opened the modal
+//   the user's Generate had just closed. These pins fail if the guard is
+//   removed: after Generate the modal must stay gone.
+// Bug 2 (scoped fresh-onboard guidance): saveGuidance silently skips (no
+//   throw, no POST) when a subfolder is set + branch blank + no wiki exists;
+//   the dirty guidance rides the generate body instead (custom_guidance +
+//   custom_guidance_save). Pre-fix it threw "Cannot save subfolder-scoped
+//   guidance…" and hard-blocked the onboard.
+// Bug 4 (onboard= URL scrub): confirmRefresh deletes ?onboard=1 when it
+//   commits the canonical ?branch= URL.
+// ---------------------------------------------------------------------------
+
+/** Drive the home page onboarding submit → land on /octo/demo?onboard=1 with
+ *  the auto-opened Generate Context modal visible. */
+async function homeOnboard(page: Page) {
+    await page.goto(stack.frontendURL);
+    const input = page.locator('input[type="text"]').first();
+    await input.fill(REPO_URL);
+    await Promise.all([
+        page.waitForURL(/\/octo\/demo\?.*/, { timeout: 15_000 }),
+        page.getByRole('button', { name: /generate/i }).first().click(),
+    ]);
+    expect(page.url()).toContain('onboard=1');
+    await expect(page.getByTestId('generation-modal')).toBeVisible({ timeout: 15_000 });
+}
+
+/** Assert the Generation Context modal is absent NOW and stays absent for the
+ *  whole window (a re-open would flash it back — sample repeatedly, not once). */
+async function assertGenModalStaysHidden(page: Page, windowMs = 2_500) {
+    const modal = page.getByTestId('generation-modal');
+    await expect(modal).toHaveCount(0);
+    const deadline = Date.now() + windowMs;
+    while (Date.now() < deadline) {
+        expect(await modal.count()).toBe(0);
+        await page.waitForTimeout(250);
+    }
+}
+
+test.describe('Guidance (d) — fresh-onboard modal-reopen & scoped guidance', () => {
+    test('(a1) edit guidance + Generate: one save, one generate, modal never re-opens (bug 1)', async ({
+        page,
+    }) => {
+        const TYPED = 'Onboarding guidance: emphasize the job scheduler.';
+        const state = freshState();
+        await stubBackend(page, { state, cache: null });
+
+        await homeOnboard(page);
+
+        // Fresh onboard modal: no "Save to file" (isRegen=false).
+        await expect(page.getByTestId('guidance-save-button')).toHaveCount(0);
+
+        await guidanceTextarea(page).fill(TYPED);
+        await page.getByTestId('generation-confirm').click();
+
+        // Generation fired (post-navigation) ...
+        await expect
+            .poll(() => state.generateBodies.length, { timeout: 15_000 })
+            .toBeGreaterThan(0);
+
+        // ... and the modal that Generate closed NEVER re-opens. This is the
+        // modal-reopen regression pin: the guidance save recreates
+        // startBackendGeneration → re-fires the loader effect while ?onboard=1
+        // is still in the URL, and without autoOpenedOnboardModalRef the
+        // isFreshOnboard arm would re-open the modal here.
+        await assertGenModalStaysHidden(page);
+
+        // Exactly one auto-save POST (whole-repo legacy body) and exactly one
+        // generate POST — no duplicate submits from the re-fire chain.
+        expect(state.guidancePosts).toHaveLength(1);
+        expect(state.guidancePosts[0]).toMatchObject({
+            owner: OWNER, repo: REPO, repo_type: 'github', text: TYPED,
+        });
+        expect(state.generateBodies).toHaveLength(1);
+    });
+
+    test('(a2) filters-only edit + Generate: one generate, modal never re-opens (bug 1)', async ({
+        page,
+    }) => {
+        // codex flagged that a file-filter flush triggers the SAME
+        // startBackendGeneration re-creation → loader re-fire as a guidance
+        // save, so the one-shot guard must hold on this path too.
+        const EXCL = 'node_modules\ndist';
+        const state = freshState();
+        await stubBackend(page, { state, cache: null });
+
+        await homeOnboard(page);
+
+        // Edit a file filter only — leave guidance untouched (not dirty).
+        await page.getByTestId('generation-modal').locator('#gen-excl-dirs').fill(EXCL);
+        await page.getByTestId('generation-confirm').click();
+
+        await expect
+            .poll(() => state.generateBodies.length, { timeout: 15_000 })
+            .toBeGreaterThan(0);
+
+        await assertGenModalStaysHidden(page);
+
+        // No guidance was typed → no auto-save POST on this path.
+        expect(state.guidancePosts).toHaveLength(0);
+        // Exactly one generate, carrying the edited filter.
+        expect(state.generateBodies).toHaveLength(1);
+        expect(state.generateBodies[0].excluded_dirs).toBe(EXCL);
+    });
+
+    test('(a3) Generate deletes ?onboard=1 once the canonical ?branch= URL commits (bug 4)', async ({
+        page,
+    }) => {
+        const state = freshState();
+        await stubBackend(page, { state, cache: null });
+
+        await homeOnboard(page);
+
+        // No edits needed — the Generate click alone resolves the canonical
+        // branch, navigates, and must scrub onboard= from the URL.
+        await page.getByTestId('generation-confirm').click();
+
+        // Navigation commits the canonical branch ...
+        await page.waitForURL(/[?&]branch=main/, { timeout: 15_000 });
+        // ... and onboard= is gone from that URL (its job is done).
+        expect(page.url()).not.toContain('onboard=');
+    });
+
+    test('(a4) subfolder onboard + guidance: no scoped-save error, generate carries subfolder + custom_guidance (bug 2)', async ({
+        page,
+    }) => {
+        const SUB = 'services/api';
+        const TYPED = 'Scoped onboarding guidance: this subfolder is the API tier.';
+        const state = freshState();
+        await stubBackend(page, { state, cache: null });
+
+        await homeOnboard(page);
+
+        // Fill BOTH the subfolder (identity) and guidance, then Generate.
+        await page.getByTestId('gen-subfolder').fill(SUB);
+        await guidanceTextarea(page).fill(TYPED);
+        await page.getByTestId('generation-confirm').click();
+
+        // Bug 2: the scoped fresh-onboard save must NOT surface an error — it
+        // silently skips and the guidance rides the generate body instead.
+        await expect(
+            page.getByText(/Cannot save subfolder-scoped guidance/i),
+        ).toHaveCount(0);
+
+        // The flow navigates FIRST (writes ?branch= + ?subfolder=), then
+        // generates under the resolved scope.
+        await page.waitForURL(
+            (u) =>
+                u.searchParams.get('branch') === 'main' &&
+                (u.searchParams.get('subfolder') ?? '') === SUB,
+            { timeout: 15_000 },
+        );
+
+        await expect
+            .poll(() => state.generateBodies.length, { timeout: 15_000 })
+            .toBeGreaterThan(0);
+
+        const gen = state.generateBodies[0];
+        // Scope + guidance both travel in the generate body (the auto-save was
+        // skipped, so the text is carried as a one-run override that the
+        // backend persists under the resolved identity).
+        expect(gen.subfolder).toBe(SUB);
+        expect(gen.custom_guidance).toBe(TYPED);
+        expect(gen.custom_guidance_save).toBe(true);
+
+        // The scoped auto-save was skipped → zero standalone guidance POSTs.
+        expect(state.guidancePosts).toHaveLength(0);
+    });
+});

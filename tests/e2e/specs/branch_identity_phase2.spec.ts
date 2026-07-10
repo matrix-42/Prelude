@@ -133,6 +133,19 @@ async function stubBackend(page: Page, opts: {
         }),
     );
 
+    // Deterministic canonical-branch resolve (pre-existing drift repair): the
+    // repo page canonicalizes on mount — a branchless `repoURL({})` is rewritten
+    // to `?branch=main` (router.replace) and every dependent lookup gates on the
+    // resolved 5-part repo_key. Without this stub the mount-time canonicalize
+    // hits the real ephemeral backend, fails on the fake octo/demo repo, and the
+    // "Wiki for main" heading never renders. The repo_key returned here is what
+    // the page echoes back on secret-store GET/DELETE — kept as the 4-part key
+    // the (a)/(d) assertions pin (this spec's identity model predates 5-part
+    // keys; the contract under test is that the FE round-trips the RESOLVED key).
+    await page.route('**/api/branch/canonical', (r) =>
+        json(r, { branch: 'main', repo_key: 'github__octo__demo__b-deadbeefcafebabe__en' }),
+    );
+
     // /api/secrets/token — the real Phase 2 surface under test.
     await page.route('**/api/secrets/token**', async (route) => {
         const req = route.request();
@@ -239,7 +252,7 @@ test.describe('Phase 2 (a) — home form keeps token out of URL + browser storag
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    repo_key: 'github__octo__demo__en',
+                    repo_key: 'github__octo__demo__b-deadbeefcafebabe__en',
                     token: 'pretend_pat_xyz',
                 }),
             });
@@ -253,7 +266,7 @@ test.describe('Phase 2 (a) — home form keeps token out of URL + browser storag
         // or sessionStorage.
         expect(state.putCalls).toHaveLength(1);
         expect(state.putCalls[0]).toMatchObject({
-            repo_key: 'github__octo__demo__en',
+            repo_key: 'github__octo__demo__b-deadbeefcafebabe__en',
             token: 'pretend_pat_xyz',
         });
         expect(state.stored).toBe(true);
@@ -391,7 +404,7 @@ test.describe('Phase 2 (d) — Clear stored token', () => {
 
         // DELETE was invoked with the right repo_key.
         await expect.poll(() => state.deleteCalls.length).toBeGreaterThan(0);
-        expect(state.deleteCalls[0]).toBe('github__octo__demo__en');
+        expect(state.deleteCalls[0]).toBe('github__octo__demo__b-deadbeefcafebabe__en');
 
         // Local indicator flipped to "not stored" — placeholder reverts.
         await expect(tokenInput).not.toHaveAttribute('placeholder', /stored/);

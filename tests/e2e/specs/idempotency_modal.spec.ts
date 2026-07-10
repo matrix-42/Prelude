@@ -12,7 +12,7 @@
  * tests/api/test_idempotency_http_qa.py. This spec adds the
  * UI-side contract: the modal renders with correct testids when shown.
  */
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page, type Route } from '@playwright/test';
 import { startStack, type Stack } from '../fixtures/server';
 
 let stack: Stack;
@@ -70,23 +70,208 @@ test.describe('Idempotency — backend contract (E-A26..E-A27)', () => {
 });
 
 /**
- * UI-side contract: when the modal is rendered, its data-testids are
- * reachable + the dismiss action removes it from the DOM. The actual
- * 409-trigger path (wiki/generate → frontend → modal) is gated on the
- * repo-page wireup, which is page-owner work per IMPL handoff
- * (`SCHEDULER_UI.md` §11 / §10 Phase A epilogue). When that wireup
- * lands, the E-A28..E-A31 specs un-skip.
+ * UI-side contract (E-A28..E-A31). The repo-page → IdempotencyConflictModal
+ * wireup HAS shipped: page.tsx renders <IdempotencyConflictModal> and opens
+ * it when POST /api/wiki/generate returns 409 with
+ * detail={error:'idempotency_conflict', existing_job_id, existing_params}.
+ * These are route-interception tests (same pattern as
+ * branch_identity_phase2.spec.ts): every backend call is stubbed at the
+ * browser layer so the 409 (and the cancel→retry follow-up) are deterministic
+ * and independent of real job/store state.
  */
-test.describe('IdempotencyConflictModal — UI contract (E-A28..E-A31)', () => {
-    test.skip(true, 'awaiting repo-page → IdempotencyConflictModal wireup');
+const UI_OWNER = 'idem-ui';
+const UI_REPO = 'r1';
+const UI_REPO_URL = `https://github.com/${UI_OWNER}/${UI_REPO}`;
+const UI_REPO_KEY = 'github__idem-ui__r1__b-deadbeefcafebabe__en';
+const EXISTING_JOB_ID = 'existing-job-42';
 
-    test('E-A28: View existing job navigates to drawer', async () => {
-        // Click `modal-view-existing` → drawer opens for existing job.
+/** Minimal cached-wiki payload so a wiki renders and the Regenerate modal
+ *  (generation-modal-button) is reachable. */
+function uiCachePayload(branch = 'main') {
+    const pageId = 'overview';
+    return {
+        wiki_structure: {
+            id: 'wiki', title: `Wiki for ${branch}`,
+            description: `Generated from ${branch}`,
+            pages: [{
+                id: pageId, title: 'Overview', content: '# Overview',
+                filePaths: ['src/main.py'], importance: 'high', relatedPages: [],
+            }],
+            sections: [{ id: 's1', title: 'Sec', pages: [pageId] }],
+            rootSections: ['s1'],
+        },
+        generated_pages: {
+            [pageId]: {
+                id: pageId, title: 'Overview', content: '# Overview',
+                filePaths: ['src/main.py'], importance: 'high', relatedPages: [],
+            },
+        },
+        git: { branch, commit_short: 'abc1234' },
+        repo: {
+            owner: UI_OWNER, repo: UI_REPO, type: 'github',
+            repoUrl: UI_REPO_URL, token: null, localPath: null,
+        },
+        repo_url: UI_REPO_URL,
+    };
+}
+
+interface UIState {
+    generateBodies: Array<Record<string, unknown>>;
+    cancelPaths: string[];
+    /** How many generate POSTs return 409 before switching to 200. The first
+     *  N calls conflict; the rest succeed. */
+    conflictsRemaining: number;
+}
+
+/** Stub every endpoint the repo page + the conflict modal touch. */
+async function stubBackendUI(page: Page, state: UIState) {
+    const json = (route: Route, body: unknown, status = 200) =>
+        route.fulfill({
+            status, contentType: 'application/json',
+            body: JSON.stringify(body ?? null),
+        });
+
+    await page.route('**/api/auth/status', (r) => json(r, { auth_required: false }));
+    await page.route('**/api/wiki_cache**', (r) => json(r, uiCachePayload('main')));
+    await page.route('**/api/wiki/guidance**', (r) =>
+        json(r, { text: '', exists: false, path: null }),
+    );
+    await page.route('**/api/wiki/status/**', (r) =>
+        json(r, {
+            status: 'running', current_step: 'Generating',
+            pages_completed: 0, pages_total: 1,
+        }),
+    );
+    await page.route('**/api/secrets/token**', (route) => {
+        const m = route.request().method();
+        if (m === 'GET') return json(route, { stored: false });
+        if (m === 'PUT') return json(route, { stored: true });
+        if (m === 'DELETE') return json(route, { deleted: true });
+        return route.continue();
     });
-    test('E-A29: Cancel & retry: 2-step cancel+POST flow', async () => {
-        // Click `modal-cancel-and-retry` → existing CANCELLED, new job POSTed.
+    await page.route('**/api/branch/canonical', (r) =>
+        json(r, { branch: 'main', repo_key: UI_REPO_KEY }),
+    );
+
+    // Unified /api/jobs handler: list, single-job detail poll, and cancel.
+    await page.route('**/api/jobs**', (route) => {
+        const req = route.request();
+        const path = new URL(req.url()).pathname;
+        if (req.method() === 'POST' && path.endsWith('/cancel')) {
+            state.cancelPaths.push(path);
+            return json(route, { status: 'ok' });
+        }
+        const detail = path.match(/\/api\/jobs\/([^/]+)$/);
+        if (req.method() === 'GET' && detail) {
+            // The modal's post-cancel poll waits for a terminal state.
+            return json(route, { job_id: detail[1], status: 'CANCELLED' });
+        }
+        return json(route, []); // list
     });
-    test('E-A31: Dismiss closes modal', async () => {
-        // Click `modal-dismiss` → modal removed from DOM.
+
+    // POST /api/wiki/generate → 409 (conflict) then 200 (retry succeeds).
+    await page.route('**/api/wiki/generate', (route) => {
+        state.generateBodies.push(
+            route.request().postDataJSON() as Record<string, unknown>,
+        );
+        if (state.conflictsRemaining > 0) {
+            state.conflictsRemaining -= 1;
+            return route.fulfill({
+                status: 409, contentType: 'application/json',
+                body: JSON.stringify({
+                    detail: {
+                        error: 'idempotency_conflict',
+                        existing_job_id: EXISTING_JOB_ID,
+                        existing_params: {
+                            owner: UI_OWNER, repo: UI_REPO, model: 'opus',
+                        },
+                    },
+                }),
+            });
+        }
+        return json(route, { job_id: 'fresh-job-99', status: 'pending' });
+    });
+}
+
+function uiRepoURL(): string {
+    const q = new URLSearchParams({
+        type: 'github', repo_url: UI_REPO_URL, language: 'en', branch: 'main',
+    });
+    return `${stack.frontendURL}/${UI_OWNER}/${UI_REPO}?${q.toString()}`;
+}
+
+/** Render the wiki, open the Regenerate modal, click Generate → drive the
+ *  409 so the IdempotencyConflictModal appears. */
+async function triggerConflict(page: Page) {
+    await expect(
+        page.getByRole('heading', { name: 'Wiki for main' }),
+    ).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId('generation-modal-button').click();
+    await expect(page.getByTestId('generation-modal')).toBeVisible();
+    await page.getByTestId('generation-confirm').click();
+    await expect(page.getByTestId('idempotency-modal')).toBeVisible({ timeout: 15_000 });
+}
+
+test.describe('IdempotencyConflictModal — UI contract (E-A28..E-A31)', () => {
+    test('E-A28: View existing job navigates to /jobs?selected=<existing id>', async ({
+        page,
+    }) => {
+        const state: UIState = { generateBodies: [], cancelPaths: [], conflictsRemaining: 99 };
+        await stubBackendUI(page, state);
+        await page.goto(uiRepoURL());
+        await triggerConflict(page);
+
+        // The diff panel renders (existing model=opus vs attempted sonnet).
+        await expect(page.getByTestId('modal-diff-list')).toBeVisible();
+
+        // "View existing job" is a Link to /jobs?selected=<id>.
+        await page.getByTestId('modal-view-existing').click();
+        await page.waitForURL(
+            new RegExp(`/jobs\\?selected=${EXISTING_JOB_ID}`), { timeout: 15_000 },
+        );
+        expect(page.url()).toContain(`selected=${EXISTING_JOB_ID}`);
+    });
+
+    test('E-A29: Cancel & retry cancels the existing job then POSTs a fresh generate', async ({
+        page,
+    }) => {
+        // Only the first generate conflicts; the retry (after cancel) succeeds.
+        const state: UIState = { generateBodies: [], cancelPaths: [], conflictsRemaining: 1 };
+        await stubBackendUI(page, state);
+        await page.goto(uiRepoURL());
+        await triggerConflict(page);
+
+        // First generate POST is the conflicting attempt.
+        expect(state.generateBodies).toHaveLength(1);
+
+        await page.getByTestId('modal-cancel-and-retry').click();
+
+        // The existing job's cancel endpoint was hit ...
+        await expect
+            .poll(() => state.cancelPaths.length, { timeout: 15_000 })
+            .toBeGreaterThan(0);
+        expect(state.cancelPaths[0]).toContain(`/api/jobs/${EXISTING_JOB_ID}/cancel`);
+
+        // ... and a NEW generate POST follows (2 total: conflict + retry).
+        await expect
+            .poll(() => state.generateBodies.length, { timeout: 15_000 })
+            .toBe(2);
+
+        // The modal closes once the retry is dispatched.
+        await expect(page.getByTestId('idempotency-modal')).toHaveCount(0);
+    });
+
+    test('E-A31: Dismiss removes the modal from the DOM', async ({ page }) => {
+        const state: UIState = { generateBodies: [], cancelPaths: [], conflictsRemaining: 99 };
+        await stubBackendUI(page, state);
+        await page.goto(uiRepoURL());
+        await triggerConflict(page);
+
+        await page.getByTestId('modal-dismiss').click();
+        await expect(page.getByTestId('idempotency-modal')).toHaveCount(0);
+
+        // Dismiss must NOT retry — no cancel, no second generate.
+        expect(state.cancelPaths).toHaveLength(0);
+        expect(state.generateBodies).toHaveLength(1);
     });
 });

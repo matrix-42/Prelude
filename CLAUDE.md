@@ -43,9 +43,11 @@ The wiki-generation subprocess strips `CLAUDECODE` and `CLAUDE_CODE_SESSION_ID` 
 One-time setup: `cd api && uv sync && cd .. && npm ci --legacy-peer-deps`
 
 ```bash
-make test          # API tests (pytest) + E2E tests (playwright)
+make test          # everything: pytest + BOTH Playwright tiers (release gate)
 make test-api      # pytest only        — equivalent: cd api && uv run pytest
-make test-e2e      # Playwright E2E      — npx playwright test --config=tests/e2e/playwright.config.ts
+make test-e2e      # all Playwright E2E  — npx playwright test --config=tests/e2e/playwright.config.ts
+make test-e2e-fast    # fast tier only: route-stubbed UI contracts (deterministic, no real backend state)
+make test-e2e-golden  # golden tier only: real-backend user journeys (*.golden.spec.ts; LLM stubbed — zero tokens)
 make test-deps     # cd api && uv sync --group dev
 make install-e2e   # one-time: install Playwright + chromium
 
@@ -59,6 +61,24 @@ cd api && uv run pytest -m unit          # filter by marker
 ```
 
 Test markers (`pytest.ini`): `unit` (pure functions), `api` (in-process FastAPI), `integration` (executor + store + scheduler), `real_llm` (opt out of the disarmed-LLM autouse fixture to run real `wiki_llm.call_llm` against a stubbed `subprocess.Popen`). By default LLM calls are disarmed in tests — opt in explicitly with `real_llm`. Test files ending `_qa.py` are the higher-level scenario suites; the conftest under `tests/api/` holds shared fixtures.
+
+## Testing tiers — when to run what
+
+Five tiers, cheap → expensive. Playwright specs split by filename: `*.golden.spec.ts` = golden tier (real backend spawned per spec via `tests/e2e/fixtures/server.ts`, LLM replaced by the `PRELUDE_TEST_HANDLER=instant_complete` stub — golden runs never consume LLM quota); everything else = fast tier (every backend route intercepted in-browser, fully deterministic).
+
+1. **pytest unit** (`-m unit`, seconds) — pure functions.
+2. **pytest full** (`make test-api`, ~3.5 min) — whole backend: in-process API contracts + executor/store/scheduler integration.
+3. **Playwright fast** (`make test-e2e-fast`) — UI contracts: modals, request bodies, banners, error rendering.
+4. **Playwright golden** (`make test-e2e-golden`) — the five golden flows end-to-end on a real backend: onboard via home form + Generate Context modal, regenerate, STALE_UPDATE from a real commit, conflict report + reconcile, skill package; plus delete-cascade cleanup.
+5. **Container e2e** (Jenkins-built image, deployed container) — release path only; catches packaging/clean-checkout/proxy/volume issues no local tier can.
+
+When to run (applies on any machine):
+- **While iterating**: the targeted pytest file(s) + the affected fast spec.
+- **Before committing** a substantive change: full pytest + fast tier + lint.
+- **Before merging or pushing to `main`**: everything through the golden tier (tiers 2-4; i.e. `make test` green on the exact commit).
+- **Container-relevant releases**: additionally tier 5 (see the validation ladder / deploy tooling notes, machine-local).
+
+Golden-tier specs must clean up after themselves (kill their spawned stack AND remove their temp HOME) and must not touch the developer stack on the `.env` ports.
 
 ## Design invariants (do not violate)
 

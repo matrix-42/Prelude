@@ -124,10 +124,38 @@ test.describe('QuotaBanner — with rate-limit stub', () => {
         });
         expect(seedRes.ok).toBeTruthy();
 
+        // FLAKE ROOT CAUSE (diagnosed 2026-07-09): `useQuota` polls /api/quota
+        // only every 30s and fires ONE fetch immediately on mount
+        // (useVisiblePolling — "Calls fetcher immediately on mount"). The
+        // seeded job takes ~1-3s to be dispatched, hit the rate-limit stub, and
+        // have the executor mark the provider unavailable. If we navigate
+        // straightaway, the mount fetch runs BEFORE that and sees an empty
+        // quota, so the banner can't appear until the NEXT poll at t≈30s — the
+        // exact deadline of the old 30s assertion, hence the boundary flake
+        // (passed only when the poll happened to land just under 30s).
+        //
+        // Fix (proper wait on the precondition, not a blind timeout bump): wait
+        // for the BACKEND to actually report the provider unavailable via
+        // /api/quota, THEN navigate — so the page's immediate-on-mount fetch
+        // already returns the unavailable provider and the banner shows without
+        // waiting on the 30s client poll.
+        await expect
+            .poll(async () => {
+                const r = await fetch(`${rlStack.backendURL}/api/quota`);
+                if (!r.ok) return 0;
+                const body = await r.json();
+                return Array.isArray(body) ? body.length : 0;
+            }, {
+                message:
+                    'executor never marked the provider unavailable (/api/quota stayed empty)',
+                timeout: 30_000,
+            })
+            .toBeGreaterThan(0);
+
         await page.goto(`${rlStack.frontendURL}/jobs`);
-        // Banner appears within ~30s polling cadence (we use a default
-        // page poll cadence ~2s).
+        // Quota is already unavailable server-side, so the immediate mount fetch
+        // surfaces the banner — no dependence on the 30s poll cycle.
         await expect(page.getByTestId('quota-banner'))
-            .toBeVisible({ timeout: 30_000 });
+            .toBeVisible({ timeout: 15_000 });
     });
 });
