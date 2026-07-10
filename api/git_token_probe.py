@@ -127,11 +127,13 @@ def _probe_github(token: str, remote_url: Optional[str]):
             raw = r.read(65536)
             exp = r.headers.get("github-authentication-token-expiration")
     except urllib.error.HTTPError as e:
-        # Chain condition (codex tightening): only path-not-found answers
-        # (404/405) suggest "this host is not a GitHub API at all" — a GHE
-        # 401/500 is a real GitHub speaking and must NOT be re-probed as
-        # GitLab.
-        chain = not public and e.code in (404, 405)
+        # Chain condition (codex tightening + LIVE e2e finding 2026-07-10):
+        # path-not-found/gone answers (404/405/410) mean "this host is not
+        # a live GitHub API" — 410 is what REAL GitLab returns for the
+        # retired /api/v3 path (observed on the production internal GitLab;
+        # 404-only missed it). A GHE 401/500 is a real GitHub speaking and
+        # must NOT be re-probed as GitLab.
+        chain = not public and e.code in (404, 405, 410)
         err = f"http {e.code}"
     except urllib.error.URLError as e:
         # Connection-level failure (e.g. the GHE path guessed https where

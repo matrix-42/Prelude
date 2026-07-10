@@ -146,6 +146,21 @@ def test_github_label_on_selfhosted_gitlab_chains_to_gitlab(monkeypatch):
     assert (exp, err) == ("2026-10-01", None)
     assert all("dops-git106.corp" in u for u in seen)   # never a foreign host
 
+    # LIVE-DISCOVERED (2026-07-10, production internal GitLab): the retired
+    # /api/v3 path answers 410 Gone, not 404 — the chain must fire on it.
+    seen.clear()
+    def fake_410(req, timeout):
+        seen.append(req.full_url)
+        if "/api/v3/" in req.full_url:
+            raise urllib.error.HTTPError(req.full_url, 410, "gone", {},
+                                         io.BytesIO(b""))
+        return _Resp(b'{"id": 7, "active": true, "expires_at": "2026-10-01"}')
+    monkeypatch.setattr(urllib.request, "urlopen", fake_410)
+    exp, err = gtp.probe_expiry(
+        "t", "github", "https://dops-git106.corp/o/r.git")
+    assert (exp, err) == ("2026-10-01", None)
+    assert all("dops-git106.corp" in u for u in seen)
+
     # HTTP-only internal host (the real deployment): the GHE guess fails at
     # the connection level (URLError) — the chain must still fire, over the
     # remote's own http scheme.

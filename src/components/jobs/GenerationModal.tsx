@@ -378,7 +378,7 @@ export function GenerationModal({
     if (state === 'auth_failing') {
       return (
         <p className="text-xs text-rose-600 dark:text-rose-400" data-testid="token-expiry-line">
-          Updates are failing with authentication errors ({tokenState.auth_fail_count ?? 1}× in a row) — the stored token is likely expired or revoked.
+          Updates are failing with authentication errors — the stored token is likely expired or revoked.
         </p>
       );
     }

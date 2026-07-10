@@ -294,7 +294,9 @@ test.describe('Token expiry (b) — repo page banner', () => {
         const banner = page.getByTestId('token-expiry-banner');
         await expect(banner).toBeVisible();
         await expect(banner).toContainText('failing with authentication errors');
-        await expect(banner).toContainText('3');
+        // Count deliberately absent from user copy (user feedback
+        // 2026-07-10) — it stays in the API payload for diagnostics.
+        await expect(banner).not.toContainText('3\u00d7');
         await expect(banner).toContainText('likely expired or revoked');
         // Not the amber tier — auth_failing renders like expired (rose).
         await expect(banner).not.toHaveClass(/amber/);

@@ -1980,7 +1980,7 @@ export default function RepoWikiPage() {
                 >
                   <p className="mb-1.5">
                     {tokenState.state === 'auth_failing'
-                      ? `Git updates are failing with authentication errors (${tokenState.auth_fail_count ?? 1}× in a row) — the stored token is likely expired or revoked.`
+                      ? 'Git updates are failing with authentication errors — the stored token is likely expired or revoked.'
                       : tokenState.state === 'expired'
                         ? `Git access token expired ${tokenState.expires_at} — updates will fail until it is replaced.`
                         : `Git access token expires ${tokenState.expires_at}${

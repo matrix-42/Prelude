@@ -90,7 +90,10 @@ describe('GenerationModal — token save section (D5)', () => {
     );
     const line = screen.getByTestId('token-expiry-line');
     expect(line).toHaveTextContent(/authentication errors/i);
-    expect(line).toHaveTextContent(/3×/);
+    // The failure COUNT is deliberately NOT in user-facing copy (user
+    // feedback 2026-07-10: the action is the same regardless of count —
+    // diagnostic detail stays in the API/stats, not the banner).
+    expect(line).not.toHaveTextContent(/×/);
   });
 
   it('sibling checkbox appears only when siblings are non-empty', () => {
