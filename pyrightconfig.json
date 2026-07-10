@@ -1,0 +1,17 @@
+{
+  // Backend type checking — basic mode, phased rollout (docs/TESTING_ROADMAP.md
+  // gap 2). Starts with the identity/parsers/credentials modules only; widen
+  // `include` as each module goes clean. Interpreter + third-party stubs come
+  // from the api uv venv.
+  "typeCheckingMode": "basic",
+  "venvPath": "api",
+  "venv": ".venv",
+  "include": [
+    "api/job_model.py",
+    "api/branch_resolve.py",
+    "api/git_auth.py",
+    "api/git_token_probe.py",
+    "api/claude_token_probe.py",
+    "api/git_log.py"
+  ]
+}

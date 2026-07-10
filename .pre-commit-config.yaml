@@ -1,0 +1,80 @@
+# Per-commit static gate (docs/TESTING_ROADMAP.md gap 3, commit-time row).
+#
+# HARD BUDGET: everything here must total < 30s on this machine, or the gate
+# gets bypassed and rots. Measured warm run is ~5-6s (see the roadmap/report).
+# Nothing minutes-tier (pytest, Playwright) belongs here — those run at the
+# pre-substantive-commit convention, the main-merge gate, Jenkins, and nightly.
+#
+# Install once per clone:   pre-commit install
+# Run manually on all files: pre-commit run --all-files
+#
+# NOTE: the `system` hooks below (tsc, eslint) call the project's local
+# node binaries and therefore need `node`/`npm` reachable on PATH when
+# `git commit` runs. On an nvm setup make sure the default node bin dir is
+# on PATH (it is here). pre-commit runs hooks WITHOUT a shell, so nvm's
+# lazy-load shell functions do not apply — only a real binary on PATH does.
+
+minimum_pre_commit_version: "3.5.0"
+default_stages: [pre-commit]
+
+repos:
+  - repo: local
+    hooks:
+      # (a) A NUL byte reached source earlier this week. Reject NUL and other
+      # control bytes (everything < 0x20 except tab/newline/CR) in staged text
+      # files. Inline python one-liner — no extra dependency, no script file.
+      # `entry` bakes in `python3 -c`; the code is passed verbatim as one argv
+      # via `args`, and pre-commit appends the staged text-file paths after it.
+      - id: no-control-bytes
+        name: reject NUL/control bytes in staged text files
+        language: system
+        entry: python3 -c
+        args:
+          - |
+            import sys
+            allowed = {9, 10, 13}  # tab, newline, carriage return
+            bad = []
+            for path in sys.argv[1:]:
+                try:
+                    data = open(path, "rb").read()
+                except OSError:
+                    continue
+                for offset, byte in enumerate(data):
+                    if byte == 0 or (byte < 32 and byte not in allowed):
+                        bad.append(f"{path}: control byte 0x{byte:02x} at offset {offset}")
+                        break
+            if bad:
+                sys.stderr.write("Rejected - NUL/control bytes in staged text files:\n")
+                sys.stderr.write("\n".join(bad) + "\n")
+                sys.exit(1)
+        types: [text]
+        pass_filenames: true
+
+      # (c) TypeScript typecheck. Whole-project (tsc needs the full graph), but
+      # only fires when a .ts/.tsx file is staged. Incremental cache keeps it
+      # ~1.4s warm. pass_filenames off — tsc reads tsconfig.json, not argv.
+      - id: tsc-noemit
+        name: typescript typecheck (tsc --noEmit)
+        language: system
+        entry: node_modules/.bin/tsc --noEmit
+        pass_filenames: false
+        files: \.(ts|tsx)$
+        require_serial: true
+
+      # (d) ESLint via next lint. next lint has no clean changed-files mode with
+      # the flat config, so this lints the whole project — but it is cheap
+      # (~2.2s) and only fires when a JS/TS file is staged. Warnings do not fail
+      # the commit (next lint exits 0 on warnings); only eslint errors block.
+      - id: next-lint
+        name: eslint (next lint, whole project)
+        language: system
+        entry: npm run lint
+        pass_filenames: false
+        files: \.(ts|tsx|js|jsx|mjs|cjs)$
+        require_serial: true
+
+  # (b) Secret scan — official gitleaks pre-commit hook. Scans the staged diff.
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks

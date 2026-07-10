@@ -123,7 +123,6 @@ function freshState(tokenGet: TokenGetBody): StubState {
         tokenGet,
         putBodies: [],
         putResponse: {
-            stored: true,
             ...tokenBody({ stored: true, state: 'ok' }),
             recovery_status: 'created',
             recovery_job_id: 'j1',

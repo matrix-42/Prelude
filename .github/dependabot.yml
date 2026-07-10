@@ -1,0 +1,31 @@
+# Dependency updates (docs/TESTING_ROADMAP.md, supply-chain section).
+# Weekly cadence, minor+patch grouped into one PR per ecosystem, at most 5 open
+# PRs per ecosystem so the queue never floods a solo maintainer.
+version: 2
+updates:
+  # Frontend (Next.js / React) — package.json + package-lock.json at the repo root.
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Backend (FastAPI) — pyproject.toml under api/. NOTE: the repo pins deps with
+  # uv (api/uv.lock). The "pip" ecosystem reads pyproject's [project] deps but
+  # does NOT update uv.lock; switch to `package-ecosystem: "uv"` (Dependabot's
+  # uv support) if you want the lockfile bumped too.
+  - package-ecosystem: "pip"
+    directory: "/api"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"

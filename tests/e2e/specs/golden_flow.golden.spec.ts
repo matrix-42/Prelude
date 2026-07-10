@@ -215,22 +215,15 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         // rewrite before anything else (proven onboarding pattern).
         await page.waitForURL(/[?&]branch=/, { timeout: 30_000 });
 
-        // KNOWN PRODUCT BUG (recorded, NOT fixed here — no production edits):
-        // on the home-form fresh onboard (?onboard=1) the modal that
-        // onGenerate just closed RE-OPENS itself whenever guidance/filters
-        // were edited. Chain: GenerationModal.handleGenerate awaits
-        // onSaveGuidance -> page.tsx saveGuidance setGuidanceFileText
-        // (src/app/[owner]/[repo]/page.tsx:1697) -> startBackendGeneration
-        // is recreated (guidanceFileText is a dep, page.tsx:964-966) -> the
-        // loader effect re-fires (startBackendGeneration is in its dep list,
-        // page.tsx:1583) while ?branch= is still unresolved -> the
-        // isFreshOnboard arm re-runs setIsGenerationModalOpen(true)
-        // (page.tsx:1236-1240). Generation itself proceeds correctly
-        // underneath (proven by the job-completion poll below); the stale
-        // modal is user-dismissable — do that here so the flow continues.
-        if (await page.getByTestId('generation-modal').count()) {
-            await page.getByRole('button', { name: 'Cancel' }).click();
-        }
+        // FIXED PRODUCT BUG (this spec's run-1 discovery, 2026-07-09): the
+        // fresh-onboard modal used to RE-OPEN itself after Generate whenever
+        // guidance/filters were edited (loader-effect re-fire through the
+        // recreated startBackendGeneration dep). Fixed with the one-shot
+        // autoOpenedOnboardModalRef. Pin the FIXED behavior on the real
+        // backend: the modal the user's Generate closed STAYS closed — the
+        // old conditional Cancel-dismissal is gone on purpose; if this
+        // assertion ever fails, the one-shot guard regressed. (Route-stub
+        // pins of the same contract: guidance_regression (a1)/(a2).)
         await expect(page.getByTestId('generation-modal')).toHaveCount(0, { timeout: 10_000 });
 
         // Resolve the canonical 5-part repo_key the same way the FE does
