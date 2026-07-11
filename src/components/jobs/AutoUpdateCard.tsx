@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
-import { FaChevronDown, FaClock } from 'react-icons/fa';
+import React, { useEffect, useMemo, useState } from 'react';
+import { FaChevronDown, FaClock, FaTimes } from 'react-icons/fa';
 import { Job, Schedule } from '@/types/jobs';
 import { useJobs } from '@/hooks/useJobs';
 import {
@@ -119,12 +119,15 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
         onClick={() => setExpanded(v => !v)}
         className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 border border-[var(--border-color)] transition-colors hover:cursor-pointer"
       >
-        {/* Leading meaning-icon (scheduled). The status dot beside it and
-            the FaChevronDown affordance keep their own roles. */}
-        <FaClock aria-hidden className="shrink-0" />
-        <span aria-hidden className={`ml-2 ${isActive ? 'text-green-600' : 'text-[var(--muted)]'}`}>
-          {isActive ? '●' : '○'}
-        </span>
+        {/* Leading meaning-icon (scheduled). Status is carried by the
+            clock's COLOUR — green when enabled, muted when off/paused —
+            so there is no separate status dot cluttering the row. Red is
+            deliberately reserved for a real failed run, not for the normal
+            "not enabled" state. */}
+        <FaClock
+          aria-hidden
+          className={`shrink-0 ${isActive ? 'text-green-600' : 'text-[var(--muted)]'}`}
+        />
         <span className="ml-2 flex-1 min-w-0 truncate text-left">{triggerLabel}</span>
         {activeJob && (
           <span className="ml-2 shrink-0">
@@ -145,109 +148,85 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
         >
           {isActive ? (
             <>
-              <div className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
-                <span aria-hidden className="text-green-600">●</span>
-                <span data-testid="cadence-summary">{formatCadence(schedule!.cron)}</span>
-                {activeJob && (
-                  <span className="ml-2 text-xs">
-                    <StatusBadge status={activeJob.status} />
-                  </span>
-                )}
-              </div>
-
+              {/* No status line here — the collapsed trigger already shows
+                  the cadence + running badge; repeating it in the panel was
+                  redundant (user UX feedback 2026-07-10). */}
               <div data-testid="last-run-summary" className="text-xs text-gray-600 dark:text-gray-400">
                 {lastRunSummary(recentJobs)}
               </div>
 
-              {editing ? (
-                <ScheduleEditor
-                  initialCron={schedule!.cron}
-                  initialEnabled={schedule!.enabled}
-                  onCancel={() => setEditing(false)}
-                  onSave={async (cron, enabled) => {
-                    const result = await updateSchedule('STALE_UPDATE', repoKey, { cron, enabled });
-                    if (!result.ok) {
-                      setActionError(result.error?.message || result.error?.error || 'save failed');
+              {/* 2x2 grid so the four actions align in clean columns. "Edit
+                  schedule" opens the editor in a MODAL — the narrow sidebar
+                  cramped the inline form (user UX feedback 2026-07-10). */}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  data-testid="edit-schedule"
+                  onClick={() => setEditing(true)}
+                  className="px-3 py-1 text-xs rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800"
+                >
+                  Edit schedule
+                </button>
+                <button
+                  type="button"
+                  data-testid="run-now"
+                  disabled={!!activeJob}
+                  onClick={async () => {
+                    setActionError(null);
+                    const resp = await fetch('/api/jobs/trigger/STALE_UPDATE', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ repo_key: repoKey }),
+                    });
+                    if (!resp.ok && resp.status !== 200) {
+                      const body = await resp.json().catch(() => ({}));
+                      setActionError(`run-now failed: ${body?.detail ?? resp.status}`);
                       return;
                     }
-                    setEditing(false);
+                    refreshJobs();
+                  }}
+                  className="px-3 py-1 text-xs rounded border border-blue-500 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950 disabled:opacity-50"
+                >
+                  {activeJob ? 'Already running' : 'Run now'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="pause-schedule"
+                  onClick={async () => {
                     setActionError(null);
+                    const result = await updateSchedule('STALE_UPDATE', repoKey, { enabled: false });
+                    if (!result.ok) {
+                      setActionError(result.error?.message || result.error?.error || 'pause failed');
+                      return;
+                    }
                     refreshSchedules();
                   }}
-                />
-              ) : (
-                // 2x2 grid so the four actions align in clean columns (user UX
-                // feedback 2026-07-10; the old flex-wrap left ragged rows).
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    data-testid="edit-schedule"
-                    onClick={() => setEditing(true)}
-                    className="px-3 py-1 text-xs rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800"
-                  >
-                    Edit schedule
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="run-now"
-                    disabled={!!activeJob}
-                    onClick={async () => {
-                      setActionError(null);
-                      const resp = await fetch('/api/jobs/trigger/STALE_UPDATE', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ repo_key: repoKey }),
-                      });
-                      if (!resp.ok && resp.status !== 200) {
-                        const body = await resp.json().catch(() => ({}));
-                        setActionError(`run-now failed: ${body?.detail ?? resp.status}`);
-                        return;
-                      }
-                      refreshJobs();
-                    }}
-                    className="px-3 py-1 text-xs rounded border border-blue-500 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950 disabled:opacity-50"
-                  >
-                    {activeJob ? 'Already running' : 'Run now'}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="pause-schedule"
-                    onClick={async () => {
-                      setActionError(null);
-                      const result = await updateSchedule('STALE_UPDATE', repoKey, { enabled: false });
-                      if (!result.ok) {
-                        setActionError(result.error?.message || result.error?.error || 'pause failed');
-                        return;
-                      }
-                      refreshSchedules();
-                    }}
-                    className="px-3 py-1 text-xs rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800"
-                  >
-                    Pause
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="delete-schedule"
-                    onClick={async () => {
-                      setActionError(null);
-                      const ok = await deleteSchedule('STALE_UPDATE', repoKey);
-                      if (!ok) {
-                        setActionError('delete failed');
-                        return;
-                      }
-                      refreshSchedules();
-                    }}
-                    // Removes THE SCHEDULE ONLY — never the wiki. The old label
-                    // "Disable + delete" read as if something bigger got deleted
-                    // (user UX feedback 2026-07-10); name the object instead.
-                    title="Remove this update schedule. The wiki itself is not affected."
-                    className="px-3 py-1 text-xs rounded border border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950"
-                  >
-                    Delete schedule
-                  </button>
-                </div>
-              )}
-              {actionError && (
+                  className="px-3 py-1 text-xs rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800"
+                >
+                  Pause
+                </button>
+                <button
+                  type="button"
+                  data-testid="delete-schedule"
+                  onClick={async () => {
+                    setActionError(null);
+                    const ok = await deleteSchedule('STALE_UPDATE', repoKey);
+                    if (!ok) {
+                      setActionError('delete failed');
+                      return;
+                    }
+                    refreshSchedules();
+                  }}
+                  // Removes THE SCHEDULE ONLY — never the wiki. The old label
+                  // "Disable + delete" read as if something bigger got deleted
+                  // (user UX feedback 2026-07-10); name the object instead.
+                  title="Remove this update schedule. The wiki itself is not affected."
+                  className="px-3 py-1 text-xs rounded border border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950"
+                >
+                  Delete schedule
+                </button>
+              </div>
+              {actionError && !editing && (
                 <div data-testid="card-error" className="text-xs text-red-600 dark:text-red-400">
                   {actionError}
                 </div>
@@ -255,43 +234,22 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
             </>
           ) : (
             <>
-              <div className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
-                <span aria-hidden>○</span>
-                <span>Auto-update is <strong>{schedule ? 'paused' : 'off'}</strong></span>
-              </div>
+              {/* No duplicate "Auto-update is off" line — the collapsed
+                  trigger label already states off/paused (user UX feedback
+                  2026-07-10). */}
               <p className="text-xs text-gray-500">
                 When on, the wiki refreshes only the pages whose source files
                 changed since the last run. Click below to set a cadence.
               </p>
-              {editing ? (
-                <ScheduleEditor
-                  initialCron={schedule?.cron ?? '0 2 * * *'}
-                  initialEnabled={true}
-                  onCancel={() => setEditing(false)}
-                  onSave={async (cron, enabled) => {
-                    const result = await updateSchedule('STALE_UPDATE', repoKey, {
-                      cron, enabled,
-                    });
-                    if (!result.ok) {
-                      setActionError(result.error?.message || result.error?.error || 'save failed');
-                      return;
-                    }
-                    setEditing(false);
-                    setActionError(null);
-                    refreshSchedules();
-                  }}
-                />
-              ) : (
-                <button
-                  type="button"
-                  data-testid="enable-auto-update"
-                  onClick={() => setEditing(true)}
-                  className="px-3 py-1 text-xs rounded border border-blue-500 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950"
-                >
-                  Enable auto-update
-                </button>
-              )}
-              {actionError && (
+              <button
+                type="button"
+                data-testid="enable-auto-update"
+                onClick={() => setEditing(true)}
+                className="px-3 py-1 text-xs rounded border border-blue-500 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950"
+              >
+                Enable auto-update
+              </button>
+              {actionError && !editing && (
                 <div data-testid="card-error" className="text-xs text-red-600 dark:text-red-400">
                   {actionError}
                 </div>
@@ -300,6 +258,92 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
           )}
         </div>
       )}
+
+      {/* Schedule editor lives in a modal — the sidebar column is too narrow
+          for the cadence form; a dialog gives it room and matches the app's
+          other modals (user UX feedback 2026-07-10). */}
+      {editing && (
+        <ScheduleEditorModal
+          initialCron={schedule?.cron ?? '0 2 * * *'}
+          initialEnabled={schedule?.enabled ?? true}
+          error={actionError}
+          onClose={() => { setEditing(false); setActionError(null); }}
+          onSave={async (cron, enabled) => {
+            setActionError(null);
+            const result = await updateSchedule('STALE_UPDATE', repoKey, { cron, enabled });
+            if (!result.ok) {
+              setActionError(result.error?.message || result.error?.error || 'save failed');
+              return;
+            }
+            setEditing(false);
+            refreshSchedules();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+
+function ScheduleEditorModal({
+  initialCron,
+  initialEnabled,
+  error,
+  onSave,
+  onClose,
+}: {
+  initialCron: string;
+  initialEnabled: boolean;
+  error: string | null;
+  onSave: (cron: string, enabled: boolean) => Promise<void>;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Update schedule"
+        className="bg-[var(--card-bg)] border border-[var(--border-color)] rounded-lg shadow-xl w-full max-w-md mx-4 p-6"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between mb-4">
+          <h3 className="text-base font-semibold text-[var(--foreground)] font-serif">
+            Update schedule
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="text-[var(--muted)] hover:text-[var(--foreground)]"
+          >
+            <FaTimes />
+          </button>
+        </div>
+        <ScheduleEditor
+          initialCron={initialCron}
+          initialEnabled={initialEnabled}
+          onSave={onSave}
+          onCancel={onClose}
+        />
+        {error && (
+          <div
+            data-testid="schedule-editor-error"
+            className="mt-3 text-xs text-red-600 dark:text-red-400"
+          >
+            {error}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

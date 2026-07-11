@@ -2058,7 +2058,7 @@ export default function RepoWikiPage() {
                       setSkillServerUrl(window.location.origin);
                       setSkillModalOpen(true);
                     }}
-                    className="btn-japanese flex items-center w-full text-xs px-3 py-2 rounded-md"
+                    className="flex items-center w-full text-xs px-3 py-2 rounded-md border border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white hover:bg-[var(--highlight)] transition-colors hover:cursor-pointer"
                   >
                     <FaDownload className="mr-2" />
                     Download Bound Skill
