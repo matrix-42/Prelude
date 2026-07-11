@@ -106,14 +106,25 @@ async def test_sibling_keys_head_equality_repo_vs_prefix_extension(tmp_path):
     """Dual-review finding: repo `foo` and repo `foo__bar` share a PREFIX
     (`t__o__foo__` prefix-matches every `t__o__foo__bar__...` key), so a
     prefix-only match would leak `foo__bar` keys into `foo`'s sibling set.
-    The fix re-derives each candidate's own rsplit-head and requires exact
-    EQUALITY. Both directions must stay disjoint."""
-    from api.job_model import make_repo_key
+    The store's fix re-derives each candidate's own rsplit-head and requires
+    exact EQUALITY, so both directions stay disjoint.
+
+    NOTE (2026-07-10): make_repo_key now REJECTS "__" in owner/repo, so a
+    `foo__bar` key can no longer be minted through it (asserted below). The
+    store's head-equality guard is kept and still exercised here as
+    defense-in-depth — such a key could still arrive from legacy data — by
+    building the legacy-shape keys directly via scope_id (byte-identical to
+    what make_repo_key used to emit)."""
+    from api.job_model import make_repo_key, scope_id
     store = JobStore(db_path=str(tmp_path / "jobs.db"))
     foo_main = make_repo_key("github", "acme", "foo", "en", "main")
     foo_dev = make_repo_key("github", "acme", "foo", "en", "dev")
-    foobar_main = make_repo_key("github", "acme", "foo__bar", "en", "main")
-    foobar_dev = make_repo_key("github", "acme", "foo__bar", "en", "dev")
+    # `foo__bar` can no longer be constructed through make_repo_key…
+    with pytest.raises(ValueError):
+        make_repo_key("github", "acme", "foo__bar", "en", "main")
+    # …so build the legacy-shape keys directly to exercise the store's guard.
+    foobar_main = f"github__acme__foo__bar__{scope_id('main', '')}__en"
+    foobar_dev = f"github__acme__foo__bar__{scope_id('dev', '')}__en"
     for rk in (foo_main, foo_dev, foobar_main, foobar_dev):
         await store.put_secret_ct(rk, "token", b"CT")
 

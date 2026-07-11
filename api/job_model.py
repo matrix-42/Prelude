@@ -389,6 +389,31 @@ def make_repo_key(
             "make_repo_key requires a non-empty branch — branchless 4-part "
             "keys are no longer supported (resolve the canonical branch first)"
         )
+    # Identity safety (user decision 2026-07-10, codex-gated): the POSITIONAL
+    # head fields are joined with "__" WITHOUT escaping and must be recovered by
+    # `split("__", 4)`, so a "__" in any of them shifts the boundaries and makes
+    # two distinct repos collide onto one repo_key — and therefore one storage
+    # dir / jobs.db row / schedule. Reject it fail-closed rather than silently
+    # alias. GitHub owners can't contain "_", but repo names and self-hosted
+    # GitLab project paths can, so this is reachable.
+    #   Exempt: branch/subfolder (hashed into scope_id b-<hex>, not raw) and
+    #   `language` — it is the split TAIL (parts[4] keeps the remainder), so a
+    #   "__" there still round-trips unambiguously.
+    # A head field must not contain "__" AND must not start/end with "_": a
+    # leading/trailing "_" fuses with an adjacent "__" separator into "___",
+    # which both mis-parses and ALIASES two distinct repos onto one key
+    # (owner="a_",repo="b" vs owner="a",repo="_b" → github__a___b__…). Rejecting
+    # all three fully closes the raw-join collision class (codex review).
+    for _name, _val in (("repo_type", repo_type), ("owner", owner),
+                        ("repo", repo)):
+        if _val is not None and (
+            "__" in _val or _val.startswith("_") or _val.endswith("_")
+        ):
+            raise ValueError(
+                f"make_repo_key: {_name} may not contain '__' or start/end with "
+                f"'_' (repo_key uses '__' as the segment separator; adjacent "
+                f"underscores collide two repos onto one key); got {_val!r}"
+            )
     return f"{repo_type}__{owner}__{repo}__{scope_id(branch, subfolder)}__{language}"
 
 

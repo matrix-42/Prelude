@@ -82,10 +82,14 @@ _TEXT = st.text(st.characters(exclude_categories=("Cs",)), max_size=24)
 
 
 def _head_ok(s: str) -> bool:
-    """A head field (type/owner/repo) survives make -> parse iff it neither
-    contains the "__" separator nor ends in "_" (trailing "_" + "__" -> "___",
-    which split mis-partitions one char early). Verified empirically."""
-    return "__" not in s and not s.endswith("_")
+    """A head field (type/owner/repo) is accepted by make_repo_key iff it
+    neither contains the "__" separator nor starts/ends with "_". A leading or
+    trailing "_" fuses with an adjacent "__" separator into "___", which split
+    mis-partitions — and, worse, aliases two distinct repos onto one key
+    (owner="a_",repo="b" vs owner="a",repo="_b"). make_repo_key now rejects all
+    three cases fail-closed; this strategy mirrors that so round-trip inputs are
+    always constructible."""
+    return "__" not in s and not s.startswith("_") and not s.endswith("_")
 
 
 HEAD = _TEXT.filter(_head_ok)          # repo_type / owner / repo
@@ -176,31 +180,52 @@ def test_subfolder_scoping_both_poles(rt, ow, rp, lg, br, sub):
 # ---------------------------------------------------------------------------
 @BOUNDED
 @given(rt=HEAD, a=HEAD, b=HEAD, rp=HEAD, lg=LANG, br=BRANCH)
-def test_double_underscore_in_head_breaks_roundtrip(rt, a, b, rp, lg, br):
-    """A head field carrying the "__" separator NEVER faithfully round-trips:
-    parse either raises ValueError or returns a tuple whose owner cannot equal
-    the injected value (parts[1] can never contain "__")."""
-    owner = f"{a}__{b}"
-    key = make_repo_key(rt, owner, rp, lg, br)
-    try:
-        result = parse_repo_key(key)
-    except ValueError:
-        return  # round-trip broke by raising — an acceptable outcome
-    assert "__" not in result[1]
-    assert result != (rt, owner, rp, lg)
+def test_make_repo_key_rejects_double_underscore_in_owner(rt, a, b, rp, lg, br):
+    """Identity safety (user decision 2026-07-10): a head field carrying the
+    "__" separator is rejected fail-closed at construction, so it can no longer
+    collide two repos onto one key."""
+    with pytest.raises(ValueError):
+        make_repo_key(rt, f"{a}__{b}", rp, lg, br)   # owner contains "__"
 
 
 @BOUNDED
-@given(rt=HEAD, x=HEAD, y=HEAD, z=HEAD, lg=LANG, br=BRANCH)
-def test_make_repo_key_not_injective_across_double_underscore(rt, x, y, z, lg, br):
-    """LATENT ALIASING RISK: because make_repo_key is plain "__"-join with no
-    sanitization, two DISTINCT (owner, repo) pairs collapse to the BYTE-IDENTICAL
-    repo_key when one carries "__". The key is used as an opaque identity for
-    storage dirs, jobs.db rows and schedules, so this is a genuine collision
-    surface for repo names containing "__" (reported, no source change)."""
-    k1 = make_repo_key(rt, f"{x}__{y}", z, lg, br)      # owner="x__y", repo="z"
-    k2 = make_repo_key(rt, x, f"{y}__{z}", lg, br)      # owner="x", repo="y__z"
-    assert k1 == k2
+@given(rt=HEAD, a=HEAD, rp=HEAD, b=HEAD, lg=LANG, br=BRANCH)
+def test_make_repo_key_rejects_double_underscore_in_repo(rt, a, rp, b, lg, br):
+    with pytest.raises(ValueError):
+        make_repo_key(rt, a, f"{rp}__{b}", lg, br)   # repo contains "__"
+
+
+def test_make_repo_key_double_underscore_no_longer_aliases():
+    """The former latent collision (owner="x__y",repo="z" byte-identical to
+    owner="x",repo="y__z") is now impossible: both raise instead of aliasing
+    onto one storage-dir / jobs.db / schedule identity."""
+    with pytest.raises(ValueError):
+        make_repo_key("github", "x__y", "z", "en", "main")
+    with pytest.raises(ValueError):
+        make_repo_key("github", "x", "y__z", "en", "main")
+
+
+def test_make_repo_key_rejects_boundary_underscore_alias():
+    """Adjacent-underscore alias (codex review): a trailing "_" on one field
+    and a leading "_" on the next both fuse with the "__" separator into "___",
+    so owner="a_",repo="b" and owner="a",repo="_b" would otherwise collide onto
+    github__a___b__…. Both — and the repo_type boundary variant — are rejected."""
+    with pytest.raises(ValueError):
+        make_repo_key("github", "a_", "b", "en", "main")   # trailing "_" owner
+    with pytest.raises(ValueError):
+        make_repo_key("github", "a", "_b", "en", "main")   # leading "_" repo
+    with pytest.raises(ValueError):
+        make_repo_key("github_", "acme", "r", "en", "main")  # trailing "_" type
+    with pytest.raises(ValueError):
+        make_repo_key("github", "_acme", "r", "en", "main")  # leading "_" owner
+
+
+@BOUNDED
+@given(rt=HEAD, a=HEAD, rp=HEAD, lg=LANG, br=BRANCH)
+def test_make_repo_key_rejects_trailing_underscore_head(rt, a, rp, lg, br):
+    """Any head field ending in "_" is rejected (fuses with the next "__")."""
+    with pytest.raises(ValueError):
+        make_repo_key(rt, f"{a}_", rp, lg, br)
 
 
 # ---------------------------------------------------------------------------
