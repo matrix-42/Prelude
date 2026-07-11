@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
-import { FaTimes, FaTh, FaList, FaGithub, FaGitlab, FaBitbucket, FaFolder } from 'react-icons/fa';
+import { FaTimes, FaTh, FaList, FaGithub, FaGitlab, FaBitbucket, FaFolder, FaGitAlt } from 'react-icons/fa';
 import GitBanner, { GitInfo } from './GitBanner';
 
 interface AutoUpdateStatus {
@@ -87,16 +87,43 @@ function formatCadence(cron?: string | null): string | null {
   return cron;
 }
 
-/** Platform glyph for the type chip. DISPLAY only, derived from the stored
- *  repo_type — never changes identity (existing github-typed wikis keep
- *  their icon; no migration). `web`/unknown render no icon. */
-function PlatformIcon({ type }: { type: string }) {
-  switch (type.toLowerCase()) {
+/** Resolve the real git provider for the type chip. DISPLAY only — the
+ *  stored repo_type is unreliable (historically 'github' even for GitLab
+ *  repos), so derive from the ACTUAL remote URL's host instead:
+ *   - local              → folder
+ *   - host github.com    → GitHub
+ *   - host has bitbucket → Bitbucket
+ *   - host has gitlab    → GitLab
+ *   - any other self-hosted host → GitLab (enterprise self-hosted git is
+ *     overwhelmingly GitLab, and internal hosts like an org's own GitLab
+ *     rarely carry 'gitlab' in the domain). Never mutates identity/keys.
+ *  A more robust long-term fix is to persist the provider the token probe
+ *  already determines at onboarding. */
+function platformOf(repoType: string, remoteUrl?: string | null): { key: string; label: string } {
+  if ((repoType || '').toLowerCase() === 'local') return { key: 'local', label: 'local' };
+  let host = '';
+  try { host = new URL(remoteUrl || '').host.toLowerCase(); } catch { host = ''; }
+  if (host) {
+    if (host === 'github.com' || host.endsWith('.github.com')) return { key: 'github', label: 'GitHub' };
+    if (host.includes('bitbucket')) return { key: 'bitbucket', label: 'Bitbucket' };
+    // gitlab.com, a *.gitlab.* host, OR any other self-hosted host.
+    return { key: 'gitlab', label: 'GitLab' };
+  }
+  // No usable URL — fall back to the stored type (may be historically off).
+  const t = (repoType || '').toLowerCase();
+  if (t === 'github') return { key: 'github', label: 'GitHub' };
+  if (t === 'gitlab') return { key: 'gitlab', label: 'GitLab' };
+  if (t === 'bitbucket') return { key: 'bitbucket', label: 'Bitbucket' };
+  return { key: 'git', label: repoType || 'git' };
+}
+
+function PlatformIcon({ platform }: { platform: string }) {
+  switch (platform) {
     case 'github': return <FaGithub className="shrink-0" aria-hidden />;
     case 'gitlab': return <FaGitlab className="shrink-0" aria-hidden />;
     case 'bitbucket': return <FaBitbucket className="shrink-0" aria-hidden />;
     case 'local': return <FaFolder className="shrink-0" aria-hidden />;
-    default: return null;
+    default: return <FaGitAlt className="shrink-0" aria-hidden />;
   }
 }
 
@@ -323,10 +350,15 @@ export default function ProcessedProjects({
                     )}
                   </h3>
                   <div className="flex flex-wrap gap-2 mb-2">
-                    <span className="inline-flex items-center gap-1 px-2 py-1 text-xs bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] rounded-full border border-[var(--accent-primary)]/20">
-                      <PlatformIcon type={project.repo_type} />
-                      {project.repo_type}
-                    </span>
+                    {(() => {
+                      const p = platformOf(project.repo_type, project.repo_url || project.git?.remote_url);
+                      return (
+                        <span className="inline-flex items-center gap-1 px-2 py-1 text-xs bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] rounded-full border border-[var(--accent-primary)]/20">
+                          <PlatformIcon platform={p.key} />
+                          {p.label}
+                        </span>
+                      );
+                    })()}
                     <span className="px-2 py-1 text-xs bg-[var(--background)] text-[var(--muted)] rounded-full border border-[var(--border-color)]">
                       {project.language}
                     </span>
@@ -344,31 +376,26 @@ export default function ProcessedProjects({
                       </span>
                     )}
                   </div>
-                  {/* Content stats — pages / modules / FAQs. One muted line
-                      (restraint); each stat omitted when absent, and modules
-                      only when the wiki actually has more than one. */}
-                  {(project.page_count != null || (project.faq_count ?? 0) > 0 || (project.module_count ?? 0) > 1) && (
-                    <p className="text-xs text-[var(--muted)] mb-2">
-                      {[
-                        project.page_count != null
-                          ? `${project.page_count} ${project.page_count === 1 ? 'page' : 'pages'}` : null,
-                        (project.module_count ?? 0) > 1 ? `${project.module_count} modules` : null,
-                        (project.faq_count ?? 0) > 0
-                          ? `${project.faq_count} ${project.faq_count === 1 ? 'FAQ' : 'FAQs'}` : null,
-                      ].filter(Boolean).join(' · ')}
-                    </p>
-                  )}
-
                   {/* Source identity + age: branch @ commit · committed …ago */}
                   {project.git && <GitBanner git={project.git} variant="compact" className="mb-1" />}
 
-                  {/* Wiki freshness: when auto-update last ran (falls back to
-                      initial generation). Distinct from the commit date — the
-                      gap between them is how far the wiki trails its source. */}
+                  {/* The WIKI itself, one line: its size (pages / modules /
+                      FAQs) sits right next to when it was last refreshed, so
+                      "updated …" reads unambiguously as the wiki's freshness
+                      (distinct from the commit date above). modules shown
+                      only when > 1; FAQs shown whenever a count exists. */}
                   {(() => {
                     const ago = timeAgo(project.auto_update?.last_run_at || project.git?.generated_at);
-                    return ago
-                      ? <p className="text-xs text-[var(--muted)] font-mono mb-2">updated {ago}</p>
+                    const parts = [
+                      project.page_count != null
+                        ? `${project.page_count} ${project.page_count === 1 ? 'page' : 'pages'}` : null,
+                      (project.module_count ?? 0) > 1 ? `${project.module_count} modules` : null,
+                      project.faq_count != null
+                        ? `${project.faq_count} ${project.faq_count === 1 ? 'FAQ' : 'FAQs'}` : null,
+                      ago ? `updated ${ago}` : null,
+                    ].filter(Boolean);
+                    return parts.length
+                      ? <p className="text-xs text-[var(--muted)] mb-2">{parts.join(' · ')}</p>
                       : null;
                   })()}
 
