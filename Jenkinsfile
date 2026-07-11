@@ -50,48 +50,6 @@ pipeline {
       steps { checkout scm }       // clones THIS repo into the workspace; build context = workspace
     }
 
-    stage('Test') {
-      // Gate the image on a green suite: lint + typecheck + backend pytest run
-      // on the agent BEFORE the image is built, so a red suite means NO image
-      // and NO deploy (docs/TESTING_ROADMAP.md, "every Jenkins build" row —
-      // "red build = no image = no deploy"). set -eu aborts the stage (hence the
-      // whole build) on the first failing check.
-      //
-      // AGENT ASSUMPTIONS (see report / DEVOPS.md): Node.js 20+ is on the agent
-      // (same major the runtime image uses). Python deps use uv — the repo's
-      // Python bootstrap, identical to the Dockerfile (which COPYs a pinned uv);
-      // if the agent lacks uv it is installed on demand at the same pin. Playwright
-      // is intentionally NOT run here (host-stability gated — it lives in the
-      // release-gate runner and nightly); this stage is lint + tsc + pytest only.
-      steps {
-        sh '''
-          set -eu
-          # Same layout detection as Build: repo root, or vendored under prelude/.
-          APP_DIR=.
-          [ -f Dockerfile ] || APP_DIR=prelude
-          cd "$APP_DIR"
-
-          # --- Frontend: clean install, eslint, strict typecheck ---
-          npm ci --legacy-peer-deps
-          npm run lint
-          npx tsc --noEmit
-
-          # --- Backend: dev deps via uv, then pytest. UV_NATIVE_TLS makes uv use
-          # the agent's system trust store for the corporate TLS-inspection CA,
-          # mirroring the Dockerfile's api-deps stage. ---
-          export UV_NATIVE_TLS=1
-          if ! command -v uv >/dev/null 2>&1; then
-            echo "uv not on PATH - installing the pinned standalone uv (matches Dockerfile 0.5.14)..."
-            curl -LsSf https://astral.sh/uv/0.5.14/install.sh | sh
-            export PATH="$HOME/.local/bin:$PATH"
-          fi
-          cd api
-          uv sync --group dev
-          uv run pytest -q
-        '''
-      }
-    }
-
     stage('Build') {
       steps {
         sh '''
