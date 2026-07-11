@@ -2221,40 +2221,52 @@ export default function RepoWikiPage() {
 
       {/* Download Skill modal */}
       {skillModalOpen && effectiveRepoKey && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-          <div className="bg-[var(--card-bg)] border border-[var(--border-color)] rounded-lg shadow-xl w-full max-w-md mx-4 p-6">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50"
+          onClick={() => setSkillModalOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Download Bound Skill"
+            className="bg-[var(--card-bg)] border border-[var(--border-color)] rounded-lg shadow-xl w-full max-w-md mx-4 p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-base font-semibold text-[var(--foreground)] font-serif">Download Bound Skill</h3>
-              <button onClick={() => setSkillModalOpen(false)} className="text-[var(--muted)] hover:text-[var(--foreground)]">
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setSkillModalOpen(false)}
+                className="text-[var(--muted)] hover:text-[var(--foreground)]"
+              >
                 <FaTimes />
               </button>
             </div>
-
-            <div className="mb-4">
-              <label className="block text-xs font-semibold text-[var(--muted)] uppercase tracking-wide mb-1">
-                Prelude server URL
-              </label>
-              <input
-                type="text"
-                value={skillServerUrl}
-                onChange={(e) => setSkillServerUrl(e.target.value)}
-                className="input-japanese w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] font-mono"
-              />
-              <p className="mt-1 text-xs text-[var(--muted)]">
-                Edit if agents connect from a different network (VPN, SSH tunnel, etc.)
-              </p>
-            </div>
-
-            <div className="mb-5 p-3 bg-[var(--background)] rounded-md border border-[var(--border-color)]">
-              <p className="text-xs font-semibold text-[var(--muted)] uppercase tracking-wide mb-2">Installation</p>
-              <ol className="text-xs text-[var(--foreground)] space-y-1 list-decimal list-inside">
-                <li>Unzip into your repo&apos;s <code className="font-mono">.claude/skills/</code> directory</li>
-                <li>Edit <code className="font-mono">config.env</code> if PRELUDE_SOURCE needs adjusting</li>
-              </ol>
-            </div>
-
+            <p className="text-xs text-[var(--muted)] mb-4">
+              A skill bound to <span className="text-[var(--foreground)]">this context</span> — your
+              agents always get exactly this repo, branch, and folder, with no
+              runtime matching.
+            </p>
+            <label
+              htmlFor="bound-skill-server-url"
+              className="block text-[10px] font-semibold uppercase tracking-wide text-[var(--muted)] mb-1"
+            >
+              Prelude server URL
+            </label>
+            <input
+              id="bound-skill-server-url"
+              type="text"
+              value={skillServerUrl}
+              onChange={(e) => setSkillServerUrl(e.target.value)}
+              className="input-japanese w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] font-mono mb-2"
+            />
+            <p className="text-xs text-[var(--muted)] mb-4">
+              Edit if agents connect from a different network (VPN, SSH tunnel, etc.)
+            </p>
             <div className="flex justify-end gap-2">
               <button
+                type="button"
                 onClick={() => setSkillModalOpen(false)}
                 className="px-4 py-2 text-sm rounded-md border border-[var(--border-color)] text-[var(--muted)] hover:text-[var(--foreground)] hover:bg-[var(--background)] transition-colors"
               >

@@ -510,7 +510,7 @@ export default function Home() {
         // NOT btn-japanese here: that class sets position:relative, which
         // beats Tailwind's `fixed` on a specificity tie and dropped the FAB
         // in-flow at the top-left. Apply the accent styling directly instead.
-        className="fixed bottom-5 right-5 md:bottom-6 md:right-6 z-40 flex items-center justify-center h-11 w-11 rounded-full shadow-custom bg-[var(--accent-primary)] text-white hover:bg-[var(--highlight)] transition-colors hover:cursor-pointer"
+        className="group fixed bottom-5 right-5 md:bottom-7 md:right-7 z-40 flex items-center justify-center h-14 w-14 rounded-full shadow-lg bg-[var(--accent-primary)] text-white text-xl hover:bg-[var(--highlight)] hover:scale-110 hover:shadow-xl transition-all duration-200 hover:cursor-pointer"
       >
         <FaDownload />
       </button>
@@ -539,8 +539,8 @@ export default function Home() {
               </button>
             </div>
             <p className="text-xs text-[var(--muted)] mb-4">
-              One skill package for every wiki on this server — your agents pick the
-              matching wiki from the repo, branch, and folder at runtime.
+              One skill package for every context on this server — your agents
+              pick the matching one from the repo, branch, and folder at runtime.
             </p>
             <label
               htmlFor="home-skill-server-url"

@@ -25,6 +25,10 @@ const TARGET_SERVER_BASE_URL = `http://127.0.0.1:${_BACKEND_PORT}`;
 const nextConfig: NextConfig = {
   /* config options here */
   output: 'standalone',
+  // Hide the Next.js dev overlay button (the floating "N" at bottom-left) —
+  // dev-only cosmetic, user asked for it gone (2026-07-10). Takes effect on
+  // the next dev-server start (config is read at startup, not hot-reloaded).
+  devIndicators: false,
   // Build dir. Defaults to `.next`. E2E (startStack) overrides this via
   // NEXT_DIST_DIR so a test's Next dev server gets its OWN cache and never
   // shares/pollutes the running dev server's `.next` — which is how a stale
