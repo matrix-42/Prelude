@@ -68,3 +68,41 @@ describe('TokenInput', () => {
     expect(screen.getByText(/stored encrypted on the server/i)).toBeInTheDocument();
   });
 });
+
+// ─── negative poles: the collapsed / gated-off configurations ─────────────────
+describe('TokenInput — negative poles', () => {
+  it('showTokenSection=false collapses the box: no token input, no platform buttons', () => {
+    // The toggle stays (it is what re-opens the box) but the whole
+    // token panel below it is gated behind showTokenSection.
+    render(
+      <TokenInput {...baseProps} showTokenSection={false} onToggleTokenSection={() => {}} />,
+    );
+    expect(screen.getByRole('button', { name: /access tokens/i })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Personal Access Token/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /show token/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'GitHub' })).not.toBeInTheDocument();
+  });
+
+  it('no onToggleTokenSection ⇒ no toggle button (the home/regen shape keeps the box always-open)', () => {
+    render(<TokenInput {...baseProps} />);
+    expect(screen.queryByRole('button', { name: /access tokens/i })).not.toBeInTheDocument();
+    // Panel itself still renders (showTokenSection defaults to true).
+    expect(screen.getByLabelText(/Personal Access Token/i)).toBeInTheDocument();
+  });
+
+  it('allowPlatformChange=false hides the platform selector (GenerationModal shape)', () => {
+    render(<TokenInput {...baseProps} allowPlatformChange={false} />);
+    expect(screen.queryByRole('button', { name: 'GitHub' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'GitLab' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Bitbucket' })).not.toBeInTheDocument();
+    // The token input is still there — only the platform switch is gone.
+    expect(screen.getByLabelText(/Personal Access Token/i)).toBeInTheDocument();
+  });
+
+  it('Clear button needs BOTH hasStoredToken AND onClearStoredToken — stored alone is not enough', () => {
+    // hasStoredToken true but no handler wired (line: `hasStoredToken &&
+    // onClearStoredToken`) → the Clear affordance must not appear.
+    render(<TokenInput {...baseProps} hasStoredToken />);
+    expect(screen.queryByRole('button', { name: /clear stored token/i })).not.toBeInTheDocument();
+  });
+});

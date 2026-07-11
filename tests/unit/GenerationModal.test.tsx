@@ -186,6 +186,228 @@ describe('GenerationModal — guidance status chip', () => {
     render(<GenerationModal {...makeProps(props)} />);
     expect(screen.getByText(label)).toBeInTheDocument();
   });
+
+  // Negative-pole boundaries where computeStatus regressions would hide.
+  it('whitespace-only guidance (equal to file) reads as "Empty", not "Unsaved changes"', () => {
+    // text === fileText so it is NOT "Unsaved changes"; !text.trim() then
+    // classifies whitespace as Empty rather than "Saved — not yet applied".
+    render(<GenerationModal {...makeProps({ guidanceText: '   ', guidanceFileText: '   ', guidanceUsed: null })} />);
+    expect(screen.getByText('Empty')).toBeInTheDocument();
+    expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
+    expect(screen.queryByText('Saved — not yet applied')).not.toBeInTheDocument();
+  });
+
+  it('saved-but-null-used reads as "Saved — not yet applied" (null used, not just stale used)', () => {
+    render(<GenerationModal {...makeProps({ guidanceText: 'x', guidanceFileText: 'x', guidanceUsed: null })} />);
+    expect(screen.getByText('Saved — not yet applied')).toBeInTheDocument();
+    expect(screen.queryByText('In effect')).not.toBeInTheDocument();
+  });
+});
+
+// ─── (e) token save — negative poles (empty / whitespace / failure) ──────────
+describe('GenerationModal — token save negative poles', () => {
+  it('empty field: Save token surfaces a validation message and fires NO request', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const user = userEvent.setup();
+    render(<GenerationModal {...makeProps({ showTokenInput: true, repoKey: 'rk', tokenState: tokenState() })} />);
+
+    await user.click(screen.getByTestId('token-save-button'));
+
+    const result = await screen.findByTestId('token-save-result');
+    expect(result).toHaveTextContent(/enter a token to save/i);
+    expect(result).not.toHaveTextContent(/token saved/i);
+    expect(fetchMock).not.toHaveBeenCalled(); // negative pole: no PUT on empty
+  });
+
+  it('whitespace-only field trims to empty: validation message, NO request (proves .trim())', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const user = userEvent.setup();
+    render(<GenerationModal {...makeProps({ showTokenInput: true, repoKey: 'rk', tokenState: tokenState() })} />);
+
+    await user.type(screen.getByLabelText(/Personal Access Token/i), '   ');
+    await user.click(screen.getByTestId('token-save-button'));
+
+    const result = await screen.findByTestId('token-save-result');
+    expect(result).toHaveTextContent(/enter a token to save/i);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('non-2xx response: shows "Save failed", keeps the typed token, renders NO success', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false, status: 401, json: async () => ({ detail: 'bad credentials' }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const user = userEvent.setup();
+    render(<GenerationModal {...makeProps({ showTokenInput: true, repoKey: 'rk', tokenState: tokenState() })} />);
+
+    const input = screen.getByLabelText(/Personal Access Token/i) as HTMLInputElement;
+    await user.type(input, 'ghp_bad');
+    await user.click(screen.getByTestId('token-save-button'));
+
+    const result = await screen.findByTestId('token-save-result');
+    expect(result).toHaveTextContent(/save failed/i);
+    expect(result).toHaveTextContent(/bad credentials/i);
+    expect(result).not.toHaveTextContent(/token saved/i);
+    expect(input.value).toBe('ghp_bad'); // NOT cleared — clearing is success-only
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][1].method).toBe('PUT');
+  });
+
+  it('fetch rejects (network error): shows "Save failed", renders NO success', async () => {
+    const fetchMock = vi.fn().mockRejectedValue(new Error('network down'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const user = userEvent.setup();
+    render(<GenerationModal {...makeProps({ showTokenInput: true, repoKey: 'rk', tokenState: tokenState() })} />);
+
+    await user.type(screen.getByLabelText(/Personal Access Token/i), 'ghp_x');
+    await user.click(screen.getByTestId('token-save-button'));
+
+    const result = await screen.findByTestId('token-save-result');
+    expect(result).toHaveTextContent(/save failed/i);
+    expect(result).toHaveTextContent(/network down/i);
+    expect(result).not.toHaveTextContent(/token saved/i);
+  });
+
+  it('no tokenState (sibling list unknown): PUT forces apply_to_siblings=false, no checkbox shown', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true, json: async () => ({ recovery_status: 'created' }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const user = userEvent.setup();
+    // repoKey present (save section renders) but tokenState omitted entirely.
+    render(<GenerationModal {...makeProps({ showTokenInput: true, repoKey: 'rk' })} />);
+
+    // Undisclosed multi-wiki writes are forbidden ⇒ the checkbox never renders.
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/Personal Access Token/i), 'ghp_new');
+    await user.click(screen.getByTestId('token-save-button'));
+
+    await screen.findByTestId('token-save-result');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body).toMatchObject({ repo_key: 'rk', token: 'ghp_new', apply_to_siblings: false });
+  });
+});
+
+// ─── (f) token-health copy variants — the four states + the no-warning pole ──
+// Copy lives OUTSIDE page.tsx (GenerationModal.expiryLine). Product rule
+// (user 2026-07-10): messaging must be SIMPLE — no consecutive-failure jargon.
+describe('GenerationModal — token-health copy variants', () => {
+  const renderExpiry = (over: Parameters<typeof tokenState>[0]) =>
+    render(<GenerationModal {...makeProps({ showTokenInput: true, repoKey: 'rk', tokenState: tokenState(over) })} />);
+
+  it('no stored token: renders NO expiry line at all (nothing to warn about)', () => {
+    renderExpiry({ stored: false });
+    expect(screen.getByTestId('token-save-section')).toBeInTheDocument(); // section still there
+    expect(screen.queryByTestId('token-expiry-line')).not.toBeInTheDocument();
+  });
+
+  it('healthy (state=ok): informational copy only — NO warning phrasing', () => {
+    renderExpiry({ state: 'ok', expires_at: '2027-01-01', days_left: 120, verified_at: '2026-06-01T00:00:00Z' });
+    const line = screen.getByTestId('token-expiry-line');
+    expect(line).toHaveTextContent(/token expires 2027-01-01/i);
+    expect(line).toHaveTextContent(/120 days left/i);
+    // The healthy pole must NOT read as a warning.
+    expect(line).not.toHaveTextContent(/save a replacement/i);
+    expect(line).not.toHaveTextContent(/will fail/i);
+    expect(line).not.toHaveTextContent(/authentication errors/i);
+  });
+
+  it('expiring-soon: warns to replace soon', () => {
+    renderExpiry({ state: 'expiring', expires_at: '2026-07-20', days_left: 5 });
+    const line = screen.getByTestId('token-expiry-line');
+    expect(line).toHaveTextContent(/token expires 2026-07-20/i);
+    expect(line).toHaveTextContent(/5 days left/i);
+    expect(line).toHaveTextContent(/save a replacement soon/i);
+  });
+
+  it('expired: states updates will fail until replaced', () => {
+    renderExpiry({ state: 'expired', expires_at: '2026-07-01' });
+    const line = screen.getByTestId('token-expiry-line');
+    expect(line).toHaveTextContent(/token expired 2026-07-01/i);
+    expect(line).toHaveTextContent(/updates will fail until it is replaced/i);
+  });
+
+  it('auth-failing: simple copy — NO failure-count / consecutive jargon, NO digits', () => {
+    renderExpiry({ state: 'auth_failing', auth_fail_count: 7 });
+    const line = screen.getByTestId('token-expiry-line');
+    expect(line).toHaveTextContent(/authentication errors/i);
+    expect(line).toHaveTextContent(/likely expired or revoked/i);
+    // Simplicity rule: none of the internal diagnostic vocabulary leaks.
+    expect(line).not.toHaveTextContent(/three in a row/i);
+    expect(line).not.toHaveTextContent(/consecutive/i);
+    expect(line).not.toHaveTextContent(/count/i);
+    expect(line).not.toHaveTextContent(/\d/); // the 7 fail-count must not appear
+  });
+
+  it('unknown provider expiry: states expiry is unknown', () => {
+    renderExpiry({ state: 'unknown', probe_error: null });
+    const line = screen.getByTestId('token-expiry-line');
+    expect(line).toHaveTextContent(/token expiry unknown/i);
+  });
+});
+
+// ─── (g) modal-level negative poles: disabled/absent affordances ─────────────
+describe('GenerationModal — disabled / absent affordances', () => {
+  it('regen Save-to-file is disabled when guidance is not dirty, enabled once it differs', () => {
+    const { rerender } = render(
+      <GenerationModal {...makeProps({ isRegen: true, guidanceText: 'x', guidanceFileText: 'x' })} />,
+    );
+    expect(screen.getByTestId('guidance-save-button')).toBeDisabled(); // not dirty
+
+    rerender(<GenerationModal {...makeProps({ isRegen: true, guidanceText: 'x', guidanceFileText: 'y' })} />);
+    expect(screen.getByTestId('guidance-save-button')).not.toBeDisabled(); // dirty
+  });
+
+  it('"Revert to saved" is absent when not dirty and present once dirty', () => {
+    const { rerender } = render(
+      <GenerationModal {...makeProps({ guidanceText: 'x', guidanceFileText: 'x' })} />,
+    );
+    expect(screen.queryByRole('button', { name: /revert to saved/i })).not.toBeInTheDocument();
+
+    rerender(<GenerationModal {...makeProps({ guidanceText: 'edited', guidanceFileText: 'x' })} />);
+    expect(screen.getByRole('button', { name: /revert to saved/i })).toBeInTheDocument();
+  });
+
+  it('Generate is disabled while guidanceBusy', () => {
+    render(<GenerationModal {...makeProps({ guidanceBusy: true })} />);
+    expect(screen.getByTestId('generation-confirm')).toBeDisabled();
+  });
+
+  it('no token/auth flags: the whole Access section is absent (public/local shape)', () => {
+    render(<GenerationModal {...makeProps({ showTokenInput: false, authRequired: false, isAuthLoading: false })} />);
+    expect(screen.queryByLabelText(/Personal Access Token/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Access' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Authorization Code/i)).not.toBeInTheDocument();
+  });
+
+  it('isAuthLoading gates the auth-code input off; clearing it reveals the field', () => {
+    const { rerender } = render(
+      <GenerationModal {...makeProps({ authRequired: true, isAuthLoading: true })} />,
+    );
+    expect(screen.getByText(/loading authentication status/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Authorization Code/i)).not.toBeInTheDocument();
+
+    rerender(<GenerationModal {...makeProps({ authRequired: true, isAuthLoading: false })} />);
+    expect(screen.getByLabelText(/Authorization Code/i)).toBeInTheDocument();
+  });
+
+  it('token-required warning shows only while the field is empty, clears once a token is typed', async () => {
+    const user = userEvent.setup();
+    render(<GenerationModal {...makeProps({ showTokenInput: true })} />);
+    expect(screen.getByText(/a personal access token is required/i)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/Personal Access Token/i), 'ghp_typed');
+    expect(screen.queryByText(/a personal access token is required/i)).not.toBeInTheDocument();
+  });
 });
 
 beforeEach(() => {
