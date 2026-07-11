@@ -220,7 +220,7 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
                   // Removes THE SCHEDULE ONLY — never the wiki. The old label
                   // "Disable + delete" read as if something bigger got deleted
                   // (user UX feedback 2026-07-10); name the object instead.
-                  title="Remove this update schedule. The wiki itself is not affected."
+                  title="Remove this update schedule. The context itself is not affected."
                   className="px-3 py-1 text-xs rounded border border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950"
                 >
                   Delete schedule

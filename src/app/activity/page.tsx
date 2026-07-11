@@ -374,7 +374,7 @@ function ConflictsTab() {
         onRowClick={setSel}
         isLoading={isLoading}
         error={error}
-        emptyText="No conflicts match — the wiki agrees with the source."
+        emptyText="No conflicts match — the context agrees with the source."
       />
 
       <DetailDrawer
@@ -397,7 +397,7 @@ function ConflictsTab() {
                 ? [['job', <JobLink key="j" jobId={sel.processing_job_id} onOpen={setSelJob} />]] as Array<[string, React.ReactNode]>
                 : []),
             ]} />
-            <DetailBlock label="Wiki claim">{sel.wiki_claim || '—'}</DetailBlock>
+            <DetailBlock label="Context claim">{sel.wiki_claim || '—'}</DetailBlock>
             <DetailBlock label="Source truth">{sel.source_truth || '—'}</DetailBlock>
             {sel.source_ref && <DetailBlock label="Source ref">{sel.source_ref}</DetailBlock>}
             {sel.note && <DetailBlock label="Note">{sel.note}</DetailBlock>}

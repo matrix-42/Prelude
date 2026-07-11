@@ -140,7 +140,7 @@ interface StatsEvent {
 }
 
 const HEADLINE_CARDS: Array<{ key: keyof Headline; label: string; hint?: string }> = [
-  { key: 'available_wikis', label: 'Available Wikis', hint: 'current state' },
+  { key: 'available_wikis', label: 'Available Contexts', hint: 'current state' },
   { key: 'active_installations', label: 'Active Installations' },
   { key: 'active_actors', label: 'Active Actors', hint: 'observed identities' },
   { key: 'skill_interactions', label: 'Skill Interactions' },
@@ -354,7 +354,7 @@ export default function StatsPage() {
       render: (r) => <span className="whitespace-nowrap">{fmtTs(r.started_at)}</span> },
     { key: 'status', header: 'Status',
       render: (r) => <span className={statusColor(r.status)}>{r.status}</span> },
-    { key: 'repo_key', header: 'Wiki',
+    { key: 'repo_key', header: 'Context',
       render: (r) => <span className="font-mono text-xs">{r.repo_key ?? '—'}</span> },
     { key: 'sync_outcome', header: 'Sync', render: (r) => r.sync_outcome ?? '—' },
     { key: 'pages_used_count', header: 'Pages used' },
@@ -527,7 +527,7 @@ export default function StatsPage() {
                 { key: 'git_name', header: 'Name', render: (r) => maskName(r.git_name) },
                 { key: 'git_email', header: 'Email', render: (r) => maskEmail(r.git_email) },
                 { key: 'interactions', header: 'Interactions' },
-                { key: 'repos', header: 'Wikis used' },
+                { key: 'repos', header: 'Contexts used' },
                 { key: 'last_seen', header: 'Last active',
                   render: (r) => fmtTs(r.last_seen) },
               ] as Column<ActorRow>[]}
@@ -557,11 +557,11 @@ export default function StatsPage() {
             />
           </section>
           <section>
-            <h2 className="text-base font-semibold mb-2">Wikis by usage</h2>
+            <h2 className="text-base font-semibold mb-2">Contexts by usage</h2>
             <ActivityTable
               testid="repos-table"
               columns={[
-                { key: 'repo_key', header: 'Wiki',
+                { key: 'repo_key', header: 'Context',
                   render: (r) => <span className="font-mono text-xs">{r.repo_key}</span> },
                 { key: 'actors', header: 'Actors' },
                 { key: 'interactions', header: 'Interactions' },
@@ -572,7 +572,7 @@ export default function StatsPage() {
               getRowKey={(r) => r.repo_key}
               onRowClick={(r) => setParam('repo_key', r.repo_key)}
               isLoading={loading}
-              emptyText="No wiki usage in this range."
+              emptyText="No context usage in this range."
             />
           </section>
         </div>
@@ -655,7 +655,7 @@ export default function StatsPage() {
                   render: (r) => <span className="line-clamp-2">{r.question}</span> },
                 { key: 'status', header: 'Outcome',
                   render: (r) => <span className={statusColor(r.status)}>{r.status}</span> },
-                { key: 'context_assisted', header: 'Wiki helped',
+                { key: 'context_assisted', header: 'Context helped',
                   render: (r) => (r.context_assisted ? 'yes' : 'no') },
               ] as Column<InteractionRow>[]}
               rows={quality?.recent_questions ?? []}
@@ -681,7 +681,7 @@ export default function StatsPage() {
               ['ID', <span key="id" className="font-mono text-xs">{drawer.interaction.interaction_id}</span>],
               ['Status', <span key="st" className={statusColor(drawer.interaction.status)}>{drawer.interaction.status}</span>],
               ['Started', fmtTs(drawer.interaction.started_at)],
-              ['Wiki', drawer.interaction.repo_key ?? '—'],
+              ['Context', drawer.interaction.repo_key ?? '—'],
               ['Sync', drawer.interaction.sync_outcome ?? '—'],
               ['Pages used', String(drawer.interaction.pages_used_count)],
               ['Sources checked', String(drawer.interaction.source_checks_count)],

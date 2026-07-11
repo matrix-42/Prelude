@@ -450,7 +450,7 @@ export function GenerationModal({
         )}
       </div>
       <p className="text-xs text-[var(--muted)]">
-        Saves the token without generating. The next update of this wiki uses it.
+        Saves the token without generating. The next update of this context uses it.
       </p>
     </div>
   ) : undefined;
@@ -635,8 +635,8 @@ export function GenerationModal({
               />
               <span className="text-xs text-[var(--muted)]">
                 {isRegen
-                  ? 'Branch is fixed for this wiki — create a new wiki to target a different branch.'
-                  : "Leave empty for the repo’s default branch. Different branches = separate wikis."}
+                  ? 'Branch is fixed for this context — create a new context to target a different branch.'
+                  : "Leave empty for the repo’s default branch. Different branches = separate contexts."}
               </span>
             </div>
 
@@ -663,7 +663,7 @@ export function GenerationModal({
               />
               <span className="text-xs text-[var(--muted)]">
                 {isRegen
-                  ? 'Subfolder is fixed for this wiki — create a new wiki to scope a different subfolder.'
+                  ? 'Subfolder is fixed for this context — create a new context to scope a different subfolder.'
                   : 'Leave blank for the whole repo. A subfolder builds a separate, scoped wiki.'}
               </span>
             </div>

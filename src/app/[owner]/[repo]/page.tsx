@@ -2011,7 +2011,7 @@ export default function RepoWikiPage() {
                   <FaSync className={`mr-2 ${isLoading ? 'animate-spin' : ''}`} />
                   {Object.keys(generatedPages).length > 0
                     ? (messages.repoPage?.refreshWiki || 'Configure Context')
-                    : 'Generate wiki'}
+                    : 'Generate context'}
                 </button>
               </div>
 
