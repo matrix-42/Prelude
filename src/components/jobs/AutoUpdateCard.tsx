@@ -265,7 +265,13 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
       {editing && (
         <ScheduleEditorModal
           initialCron={schedule?.cron ?? '0 2 * * *'}
-          initialEnabled={schedule?.enabled ?? true}
+          // Opening the editor is always to (re)enable: "Edit schedule" on an
+          // active one keeps it on, "Enable auto-update" on an off/PAUSED one
+          // turns it on. Defaulting to schedule.enabled reopened a paused
+          // schedule with the box unchecked, so "Enable" silently saved it
+          // still-paused (codex review 2026-07-10). Default on; Pause is the
+          // explicit way to disable.
+          initialEnabled={true}
           error={actionError}
           onClose={() => { setEditing(false); setActionError(null); }}
           onSave={async (cron, enabled) => {
@@ -298,16 +304,26 @@ function ScheduleEditorModal({
   onSave: (cron: string, enabled: boolean) => Promise<void>;
   onClose: () => void;
 }) {
+  // Owns the in-flight save so the modal can't be dismissed mid-save (which
+  // would unmount ScheduleEditor while its onSave promise is still pending
+  // and hide a save error behind the closed dialog) — codex review 2026-07-10.
+  const [saving, setSaving] = useState(false);
+  const closeIfIdle = () => { if (!saving) onClose(); };
+  const handleSave = async (cron: string, enabled: boolean) => {
+    setSaving(true);
+    try { await onSave(cron, enabled); } finally { setSaving(false); }
+  };
+
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') closeIfIdle(); };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  });
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50"
-      onClick={onClose}
+      onClick={closeIfIdle}
     >
       <div
         role="dialog"
@@ -322,9 +338,10 @@ function ScheduleEditorModal({
           </h3>
           <button
             type="button"
-            onClick={onClose}
+            onClick={closeIfIdle}
+            disabled={saving}
             aria-label="Close"
-            className="text-[var(--muted)] hover:text-[var(--foreground)]"
+            className="text-[var(--muted)] hover:text-[var(--foreground)] disabled:opacity-50"
           >
             <FaTimes />
           </button>
@@ -332,8 +349,8 @@ function ScheduleEditorModal({
         <ScheduleEditor
           initialCron={initialCron}
           initialEnabled={initialEnabled}
-          onSave={onSave}
-          onCancel={onClose}
+          onSave={handleSave}
+          onCancel={closeIfIdle}
         />
         {error && (
           <div
