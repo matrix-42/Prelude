@@ -72,7 +72,7 @@ function timeAgo(iso?: string | null): string | null {
 
 /** Human cadence from a 5-field cron ("daily 14:00", "Mon 09:30"), or the
  *  raw cron when it isn't a simple daily/weekly pattern. */
-function formatCadence(cron?: string | null): string | null {
+export function formatCadence(cron?: string | null): string | null {
   if (!cron) return null;
   const p = cron.trim().split(/\s+/);
   if (p.length !== 5) return cron;
@@ -99,7 +99,7 @@ function formatCadence(cron?: string | null): string | null {
  *     rarely carry 'gitlab' in the domain). Never mutates identity/keys.
  *  A more robust long-term fix is to persist the provider the token probe
  *  already determines at onboarding. */
-function platformOf(repoType: string, remoteUrl?: string | null): { key: string; label: string } {
+export function platformOf(repoType: string, remoteUrl?: string | null): { key: string; label: string } {
   if ((repoType || '').toLowerCase() === 'local') return { key: 'local', label: 'local' };
   let host = '';
   try { host = new URL(remoteUrl || '').host.toLowerCase(); } catch { host = ''; }
