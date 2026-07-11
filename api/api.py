@@ -293,6 +293,13 @@ class ProcessedProjectEntry(BaseModel):
     token_days_left: Optional[int] = None
     local_path: Optional[str] = None  # absolute path for local repos
     auto_update: Optional[AutoUpdateStatus] = None
+    # Card stat chips (2026-07-10): additive, Optional — a count that can't
+    # be computed (fs hiccup, FAQ store absent) stays None and the card
+    # simply omits that chip. `module_count` is None for a single-module /
+    # whole-repo wiki; the FE shows it only when > 1.
+    page_count: Optional[int] = None
+    module_count: Optional[int] = None
+    faq_count: Optional[int] = None
 
 class RepoInfo(BaseModel):
     owner: str
@@ -4245,6 +4252,43 @@ async def root():
     }
 
 # --- Processed Projects Endpoint --- (New Endpoint)
+def _wiki_page_module_counts(storage_dir: str) -> tuple[Optional[int], Optional[int]]:
+    """(page_count, module_count) from the on-disk wiki layout.
+
+    Pages live in `<dir>/pages/*.md` (repo-level) and
+    `<dir>/modules/<m>/pages/*.md` (per module). `page_count` sums both;
+    `module_count` is the number of module subdirs, or None for a
+    single-module / whole-repo wiki (the FE shows it only when > 1).
+    Best-effort — any fs error yields (None, None) rather than breaking the
+    listing.
+    """
+    def _count_md(d: str) -> int:
+        try:
+            return sum(
+                1 for f in os.listdir(d)
+                if f.endswith(".md") and f != "INDEX.md"
+                and os.path.isfile(os.path.join(d, f))
+            )
+        except OSError:
+            return 0
+
+    try:
+        total = _count_md(os.path.join(storage_dir, "pages"))
+        modules_dir = os.path.join(storage_dir, "modules")
+        try:
+            mods = [
+                m for m in os.listdir(modules_dir)
+                if os.path.isdir(os.path.join(modules_dir, m))
+            ]
+        except OSError:
+            mods = []
+        for m in mods:
+            total += _count_md(os.path.join(modules_dir, m, "pages"))
+        return total, (len(mods) if len(mods) > 1 else None)
+    except Exception:  # noqa: BLE001 — fail-open, never break the listing
+        return None, None
+
+
 @app.get("/api/processed_projects", response_model=List[ProcessedProjectEntry])
 async def get_processed_projects():
     """
@@ -4279,6 +4323,17 @@ async def get_processed_projects():
             }
         except Exception:  # noqa: BLE001
             pass
+
+        # FAQ store for the per-card published-FAQ count (2026-07-10). One
+        # shared instance; skipped entirely when the FAQ db doesn't exist yet
+        # (fresh deploy) so the listing never depends on FAQ being set up.
+        _faq_store = None
+        try:
+            from api.faq_store import FAQStore as _FAQStore, faq_db_exists as _faq_db_exists
+            if _faq_db_exists():
+                _faq_store = _FAQStore()
+        except Exception:  # noqa: BLE001 — fail-open
+            _faq_store = None
 
         for wiki in wikis:
             try:
@@ -4350,6 +4405,18 @@ async def get_processed_projects():
                         last_run_status=last_job.status.value if last_job else None,
                     )
 
+                # Card stat chips (2026-07-10). Each count is best-effort:
+                # a failure leaves it None and the card omits that chip —
+                # never breaks the listing.
+                page_count_val, module_count_val = _wiki_page_module_counts(storage_dir)
+                faq_count_val: Optional[int] = None
+                if _faq_store is not None:
+                    try:
+                        _pub = await _faq_store.list_clusters(repo_key, status="published")
+                        faq_count_val = len(_pub)
+                    except Exception:  # noqa: BLE001 — fail-open per count
+                        faq_count_val = None
+
                 project_entries.append(
                     ProcessedProjectEntry(
                         id=wiki["key"],
@@ -4388,6 +4455,9 @@ async def get_processed_projects():
                         auto_update=auto_update,
                         token_state=token_state_val,
                         token_days_left=token_days_left_val,
+                        page_count=page_count_val,
+                        module_count=module_count_val,
+                        faq_count=faq_count_val,
                     )
                 )
             except Exception as e:

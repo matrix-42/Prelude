@@ -98,3 +98,64 @@ async def test_processed_projects_token_badge_fields(client, app, monkeypatch):
         # The REAL remote is passed through — never synthesized, never absent
         # when generation.yaml carries it (provider-diff review B5).
         assert e["repo_url"] == f"https://git.corp/acme/{e['repo']}.git"
+
+
+async def test_processed_projects_page_and_module_counts(client):
+    """Card stat chips (2026-07-10): page_count sums repo-level + per-module
+    pages; module_count is None for a single-module/whole-repo wiki and the
+    module subdir count for a multi-module one (both poles). faq_count is
+    present (None when no FAQ db is set up)."""
+    import os
+    from api import wiki_storage
+
+    # Whole-repo wiki: 2 repo-level pages, no modules/ dir.
+    solo_dir = wiki_storage.get_storage_dir("alice", "solo", "local", "en", "main")
+    wiki_storage.update_generation_yaml_safe(
+        solo_dir,
+        updates={"init": {"owner": "alice", "repo": "solo",
+                          "repo_type": "local", "language": "en",
+                          "branch": "main"}},
+    )
+    os.makedirs(os.path.join(solo_dir, "pages"), exist_ok=True)
+    for pid in ("overview", "architecture"):
+        with open(os.path.join(solo_dir, "pages", f"{pid}.md"), "w") as f:
+            f.write("# page\n")
+    # An INDEX.md in pages/ must NOT be counted as a content page.
+    with open(os.path.join(solo_dir, "pages", "INDEX.md"), "w") as f:
+        f.write("# index\n")
+
+    # Multi-module wiki: 1 repo-level page + 2 modules with 2 + 1 pages.
+    multi_dir = wiki_storage.get_storage_dir("alice", "multi", "local", "en", "main")
+    wiki_storage.update_generation_yaml_safe(
+        multi_dir,
+        updates={"init": {"owner": "alice", "repo": "multi",
+                          "repo_type": "local", "language": "en",
+                          "branch": "main"}},
+    )
+    os.makedirs(os.path.join(multi_dir, "pages"), exist_ok=True)
+    with open(os.path.join(multi_dir, "pages", "index.md"), "w") as f:
+        f.write("# repo index\n")
+    for mod, pages in (("core", ("a", "b")), ("api", ("c",))):
+        pdir = os.path.join(multi_dir, "modules", mod, "pages")
+        os.makedirs(pdir, exist_ok=True)
+        for pid in pages:
+            with open(os.path.join(pdir, f"{pid}.md"), "w") as f:
+                f.write("# m page\n")
+
+    resp = await client.get("/api/processed_projects")
+    assert resp.status_code == 200
+    body = resp.json()
+    solo = next(e for e in body if e["repo"] == "solo")
+    multi = next(e for e in body if e["repo"] == "multi")
+
+    # solo: 2 content pages (INDEX.md excluded), no module chip.
+    assert solo["page_count"] == 2
+    assert solo["module_count"] is None
+    # multi: 1 repo page + 2 + 1 module pages = 4; 2 modules.
+    assert multi["page_count"] == 4
+    assert multi["module_count"] == 2
+
+    # faq_count is part of the contract on every entry (None with no FAQ db).
+    for e in (solo, multi):
+        assert "faq_count" in e
+        assert e["faq_count"] is None or isinstance(e["faq_count"], int)
