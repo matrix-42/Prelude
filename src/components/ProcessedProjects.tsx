@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useMemo } from 'react';
 import Link from 'next/link';
-import { FaTimes, FaTh, FaList } from 'react-icons/fa';
+import { FaTimes, FaTh, FaList, FaGithub, FaGitlab, FaBitbucket, FaFolder } from 'react-icons/fa';
 import GitBanner, { GitInfo } from './GitBanner';
 
 interface AutoUpdateStatus {
@@ -39,6 +39,12 @@ interface ProcessedProject {
   // for wikis without a stored token, so old payloads render unchanged.
   token_state?: string | null;
   token_days_left?: number | null;
+  // Card stat chips (2026-07-10): additive counts from the listing API.
+  // Absent/null ⇒ the card omits that stat. `module_count` is null for a
+  // single-module/whole-repo wiki (shown only when > 1).
+  page_count?: number | null;
+  module_count?: number | null;
+  faq_count?: number | null;
 }
 
 interface ProcessedProjectsProps {
@@ -46,6 +52,52 @@ interface ProcessedProjectsProps {
   maxItems?: number;
   className?: string;
   messages?: Record<string, Record<string, string>>; // Translation messages with proper typing
+}
+
+// ── Card helpers ────────────────────────────────────────────────────────
+/** Relative "time ago" for a card's freshness line (browser clock). */
+function timeAgo(iso?: string | null): string | null {
+  if (!iso) return null;
+  const t = new Date(iso).getTime();
+  if (isNaN(t)) return null;
+  const h = Math.round((Date.now() - t) / 3_600_000);
+  if (h < 1) return 'just now';
+  if (h < 24) return `${h}h ago`;
+  const d = Math.round(h / 24);
+  if (d < 30) return `${d}d ago`;
+  const mo = Math.round(d / 30);
+  if (mo < 12) return `${mo}mo ago`;
+  return `${Math.round(mo / 12)}y ago`;
+}
+
+/** Human cadence from a 5-field cron ("daily 14:00", "Mon 09:30"), or the
+ *  raw cron when it isn't a simple daily/weekly pattern. */
+function formatCadence(cron?: string | null): string | null {
+  if (!cron) return null;
+  const p = cron.trim().split(/\s+/);
+  if (p.length !== 5) return cron;
+  const [m, h, dom, mon, dow] = p;
+  if (!/^\d+$/.test(m) || !/^\d+$/.test(h)) return cron;
+  const hhmm = `${h.padStart(2, '0')}:${m.padStart(2, '0')}`;
+  if (dom === '*' && mon === '*' && dow === '*') return `daily ${hhmm}`;
+  if (dom === '*' && mon === '*' && /^\d+$/.test(dow)) {
+    const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    return `${days[Number(dow)] ?? dow} ${hhmm}`;
+  }
+  return cron;
+}
+
+/** Platform glyph for the type chip. DISPLAY only, derived from the stored
+ *  repo_type — never changes identity (existing github-typed wikis keep
+ *  their icon; no migration). `web`/unknown render no icon. */
+function PlatformIcon({ type }: { type: string }) {
+  switch (type.toLowerCase()) {
+    case 'github': return <FaGithub className="shrink-0" aria-hidden />;
+    case 'gitlab': return <FaGitlab className="shrink-0" aria-hidden />;
+    case 'bitbucket': return <FaBitbucket className="shrink-0" aria-hidden />;
+    case 'local': return <FaFolder className="shrink-0" aria-hidden />;
+    default: return null;
+  }
 }
 
 export default function ProcessedProjects({ 
@@ -137,26 +189,6 @@ export default function ProcessedProjects({
 
   const clearSearch = () => {
     setSearchQuery('');
-  };
-
-  const handleAutoUpdateToggle = async (project: ProcessedProject, enable: boolean) => {
-    const repoKey = project.id;
-    const jobType = 'STALE_UPDATE';
-    try {
-      const resp = await fetch(`/api/schedules/${jobType}/${encodeURIComponent(repoKey)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: enable }),
-      });
-      if (!resp.ok) throw new Error(`${resp.status}`);
-      setProjects(prev => prev.map(p =>
-        p.id === project.id
-          ? { ...p, auto_update: { ...(p.auto_update ?? { enabled: false }), enabled: enable } }
-          : p
-      ));
-    } catch (e) {
-      console.error('Failed to toggle auto-update:', e);
-    }
   };
 
   const handleDelete = async (project: ProcessedProject) => {
@@ -290,8 +322,9 @@ export default function ProcessedProjects({
                       <span className="text-[var(--muted)] font-normal"> &rsaquo; {project.subfolder}</span>
                     )}
                   </h3>
-                  <div className="flex flex-wrap gap-2 mb-3">
-                    <span className="px-2 py-1 text-xs bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] rounded-full border border-[var(--accent-primary)]/20">
+                  <div className="flex flex-wrap gap-2 mb-2">
+                    <span className="inline-flex items-center gap-1 px-2 py-1 text-xs bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] rounded-full border border-[var(--accent-primary)]/20">
+                      <PlatformIcon type={project.repo_type} />
                       {project.repo_type}
                     </span>
                     <span className="px-2 py-1 text-xs bg-[var(--background)] text-[var(--muted)] rounded-full border border-[var(--border-color)]">
@@ -311,32 +344,57 @@ export default function ProcessedProjects({
                       </span>
                     )}
                   </div>
-                  {project.git && <GitBanner git={project.git} variant="compact" className="mb-2" />}
-                  {/* Auto-update status chip */}
-                  {project.auto_update ? (
-                    <div className={`flex items-center gap-1.5 mb-2 text-xs px-2 py-0.5 rounded-full w-fit border ${
-                      project.auto_update.last_run_status === 'failed'
-                        ? 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-400/30'
-                        : project.auto_update.enabled
-                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
-                          : 'bg-[var(--background)] text-[var(--muted)] border-[var(--border-color)]'
-                    }`}>
-                      <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
-                        project.auto_update.last_run_status === 'failed' ? 'bg-red-500'
-                          : project.auto_update.enabled ? 'bg-emerald-500' : 'bg-gray-400'
-                      }`} />
-                      {project.auto_update.last_run_status === 'failed'
-                        ? `Auto: FAILED${project.auto_update.last_run_at ? ' ' + new Date(project.auto_update.last_run_at).toLocaleDateString() : ''}`
-                        : project.auto_update.enabled
-                          ? `Auto: ON${project.auto_update.last_run_at ? ' · updated ' + new Date(project.auto_update.last_run_at).toLocaleDateString() : ''}`
-                          : 'Auto: OFF'}
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-1.5 mb-2 text-xs px-2 py-0.5 rounded-full w-fit border bg-[var(--background)] text-[var(--muted)] border-[var(--border-color)]">
-                      <span className="w-1.5 h-1.5 rounded-full flex-shrink-0 bg-gray-400" />
-                      Auto: OFF
-                    </div>
+                  {/* Content stats — pages / modules / FAQs. One muted line
+                      (restraint); each stat omitted when absent, and modules
+                      only when the wiki actually has more than one. */}
+                  {(project.page_count != null || (project.faq_count ?? 0) > 0 || (project.module_count ?? 0) > 1) && (
+                    <p className="text-xs text-[var(--muted)] mb-2">
+                      {[
+                        project.page_count != null
+                          ? `${project.page_count} ${project.page_count === 1 ? 'page' : 'pages'}` : null,
+                        (project.module_count ?? 0) > 1 ? `${project.module_count} modules` : null,
+                        (project.faq_count ?? 0) > 0
+                          ? `${project.faq_count} ${project.faq_count === 1 ? 'FAQ' : 'FAQs'}` : null,
+                      ].filter(Boolean).join(' · ')}
+                    </p>
                   )}
+
+                  {/* Source identity + age: branch @ commit · committed …ago */}
+                  {project.git && <GitBanner git={project.git} variant="compact" className="mb-1" />}
+
+                  {/* Wiki freshness: when auto-update last ran (falls back to
+                      initial generation). Distinct from the commit date — the
+                      gap between them is how far the wiki trails its source. */}
+                  {(() => {
+                    const ago = timeAgo(project.auto_update?.last_run_at || project.git?.generated_at);
+                    return ago
+                      ? <p className="text-xs text-[var(--muted)] font-mono mb-2">updated {ago}</p>
+                      : null;
+                  })()}
+
+                  {/* Auto-update chip — status + cadence (freshness lives in
+                      the "updated" line above, so this stays date-free). */}
+                  {(() => {
+                    const au = project.auto_update;
+                    const failed = au?.last_run_status === 'failed';
+                    const on = !!au?.enabled;
+                    const chipCls = failed
+                      ? 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-400/30'
+                      : on
+                        ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                        : 'bg-[var(--background)] text-[var(--muted)] border-[var(--border-color)]';
+                    const dotCls = failed ? 'bg-red-500' : on ? 'bg-emerald-500' : 'bg-gray-400';
+                    const cad = formatCadence(au?.cron);
+                    const label = failed
+                      ? 'Auto: FAILED'
+                      : on ? `Auto: ON${cad ? ` · ${cad}` : ''}` : 'Auto: OFF';
+                    return (
+                      <div className={`flex items-center gap-1.5 mb-2 text-xs px-2 py-0.5 rounded-full w-fit border ${chipCls}`}>
+                        <span className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${dotCls}`} />
+                        {label}
+                      </div>
+                    );
+                  })()}
                   {/* Token badge — only for expiring/expired/auth_failing;
                       ok/unknown/no-token cards render exactly as before. */}
                   {(project.token_state === 'expired' || project.token_state === 'expiring' || project.token_state === 'auth_failing') && (
@@ -360,19 +418,7 @@ export default function ProcessedProjects({
                             : 'Token expiring soon'}
                     </div>
                   )}
-                  <p className="text-xs text-[var(--muted)]">
-                    {t('processedOn')} {new Date(project.submittedAt).toLocaleDateString()}
-                  </p>
                 </Link>
-                {/* Auto-update toggle (outside Link so click doesn't navigate) */}
-                <button
-                  type="button"
-                  onClick={(e) => { e.preventDefault(); handleAutoUpdateToggle(project, !(project.auto_update?.enabled ?? false)); }}
-                  className="mt-2 text-xs text-[var(--muted)] hover:text-[var(--accent-primary)] transition-colors"
-                  title={project.auto_update?.enabled ? 'Disable auto-update' : 'Enable auto-update'}
-                >
-                  {project.auto_update?.enabled ? 'Disable auto-update' : 'Enable auto-update'}
-                </button>
               </div>
             ) : (
               <div key={project.id} className="relative p-3 border border-[var(--border-color)] rounded-lg bg-[var(--card-bg)] hover:bg-[var(--background)] transition-colors">

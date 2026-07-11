@@ -55,10 +55,14 @@ export default function GitBanner({ git, variant = 'compact', className = '' }: 
   const author = git.commit_author;
 
   if (variant === 'compact') {
-    // One-line summary for list cards
+    // One-line source-identity summary for cards: branch @ commit, plus how
+    // old the SOURCE is (commit date, relative). The wiki-freshness date
+    // ("updated …") is owned by the card, kept distinct on purpose — the gap
+    // between commit age and update age is how far the wiki trails source.
+    const committedAgo = formatDate(git.commit_date, true);
     const parts = [
       `${branch} @ ${short}`,
-      generatedOn ? `generated ${generatedOn}` : null,
+      committedAgo ? `committed ${committedAgo}` : null,
     ].filter(Boolean);
 
     return (
