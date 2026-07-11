@@ -81,3 +81,65 @@ describe('ProcessedProjects — healthy token renders no badge', () => {
     expect(screen.queryByTestId('project-token-badge')).not.toBeInTheDocument();
   });
 });
+
+// ─── card redesign (2026-07-10): platform from real URL, merged stats +
+//     freshness line, cadence chip, and removal of the old date/toggle ───────
+describe('ProcessedProjects — redesigned card contract', () => {
+  it('platform chip reflects the REAL remote URL, not the historical key', async () => {
+    // repo_type is 'github' (historical) but the remote is an internal GitLab.
+    await renderWithProject(baseProject({
+      repo_type: 'github',
+      repo_url: 'https://dops-git106.fortinet-us.com/fortinac/FortiNAC.git',
+    }));
+    expect(screen.getByText('GitLab')).toBeInTheDocument();
+    expect(screen.queryByText('github')).not.toBeInTheDocument();
+  });
+
+  it('local repo shows the local chip', async () => {
+    await renderWithProject(baseProject({ repo_type: 'local', local_path: '/x/y' }));
+    expect(screen.getByText('local')).toBeInTheDocument();
+  });
+
+  it('stats + freshness share one line; "updated" sits with the counts', async () => {
+    await renderWithProject(baseProject({
+      page_count: 12, module_count: 3, faq_count: 2,
+      git: { branch: 'main', commit_short: 'abc1234',
+             commit_date: '2026-01-01T00:00:00Z',
+             generated_at: '2026-01-05T00:00:00Z' },
+    }));
+    const line = screen.getByText(/12 pages/);
+    expect(line).toHaveTextContent(/12 pages · 3 modules · 2 FAQs · updated/);
+  });
+
+  it('single-module wiki hides the module count', async () => {
+    await renderWithProject(baseProject({
+      page_count: 8, module_count: null, faq_count: 0,
+      git: { branch: 'main', commit_short: 'abc1234', generated_at: '2026-01-05T00:00:00Z' },
+    }));
+    const line = screen.getByText(/8 pages/);
+    expect(line).toHaveTextContent(/8 pages · 0 FAQs · updated/);
+    expect(line).not.toHaveTextContent(/module/);
+  });
+
+  it('auto-update chip shows the cadence, not a date', async () => {
+    await renderWithProject(baseProject({
+      auto_update: { enabled: true, cron: '40 12 * * *', last_run_at: '2026-01-05T00:00:00Z' },
+    }));
+    expect(screen.getByText(/Auto: ON · daily 12:40/)).toBeInTheDocument();
+  });
+
+  it('paused/off auto-update chip reads "Auto: OFF"', async () => {
+    await renderWithProject(baseProject({ auto_update: { enabled: false, cron: '40 12 * * *' } }));
+    expect(screen.getByText('Auto: OFF')).toBeInTheDocument();
+  });
+
+  it('removed clutter: no "Processed on" date and no inline enable/disable toggle', async () => {
+    await renderWithProject(baseProject({
+      page_count: 5,
+      git: { branch: 'main', commit_short: 'abc1234', generated_at: '2026-01-05T00:00:00Z' },
+    }));
+    expect(screen.queryByText(/processed on/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/disable auto-update/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/enable auto-update/i)).not.toBeInTheDocument();
+  });
+});
