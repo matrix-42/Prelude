@@ -469,7 +469,13 @@ export default function ProcessedProjects({
                       )}
                     </h3>
                     <p className="text-xs text-[var(--muted)] mt-1">
-                      {t('processedOn')} {new Date(project.submittedAt).toLocaleDateString()} • {project.repo_type} • {project.language}
+                      {/* Parity with the grid card: platform is shown by the
+                          chip on the right; drop the onboard date + redundant
+                          type here and lead with language + wiki freshness. */}
+                      {(() => {
+                        const ago = timeAgo(project.auto_update?.last_run_at || project.git?.generated_at);
+                        return ago ? `${project.language} • updated ${ago}` : project.language;
+                      })()}
                       {project.subfolder && <> • 📁 {project.subfolder}</>}
                       {project.token_state === 'expired' && (
                         <> • <span className="text-red-600 dark:text-red-400">token expired</span></>
@@ -486,10 +492,16 @@ export default function ProcessedProjects({
                       )}
                     </p>
                   </div>
-                  <div className="flex gap-2 ml-4">
-                    <span className="px-2 py-1 text-xs bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] rounded border border-[var(--accent-primary)]/20">
-                      {project.repo_type}
-                    </span>
+                  <div className="flex gap-2 ml-4 shrink-0">
+                    {(() => {
+                      const p = platformOf(project.repo_type, project.repo_url || project.git?.remote_url);
+                      return (
+                        <span className="inline-flex items-center gap-1 px-2 py-1 text-xs bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] rounded border border-[var(--accent-primary)]/20">
+                          <PlatformIcon platform={p.key} />
+                          {p.label}
+                        </span>
+                      );
+                    })()}
                   </div>
                 </Link>
               </div>

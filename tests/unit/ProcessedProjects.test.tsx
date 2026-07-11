@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup } from '@testing-library/react';
+import { render, screen, cleanup, fireEvent } from '@testing-library/react';
 import React from 'react';
 
 // next/link needs an App Router context that jsdom has no provider for; the
@@ -141,5 +141,26 @@ describe('ProcessedProjects — redesigned card contract', () => {
     expect(screen.queryByText(/processed on/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/disable auto-update/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/enable auto-update/i)).not.toBeInTheDocument();
+  });
+});
+
+// ─── list view parity (platform chip + freshness, no onboard date) ──────────
+describe('ProcessedProjects — list view parity', () => {
+  it('list rows show the platform chip and drop the onboard date', async () => {
+    await renderWithProject(baseProject({
+      repo_type: 'github',
+      repo_url: 'https://dops-git106.fortinet-us.com/fortinac/FortiNAC.git',
+      git: { branch: 'main', commit_short: 'abc1234', generated_at: '2026-01-05T00:00:00Z' },
+    }));
+    fireEvent.click(screen.getByTitle('List View'));
+    // Platform derived from the real URL (github-typed but internal GitLab).
+    expect(screen.getByText('GitLab')).toBeInTheDocument();
+    // The row leads with language + wiki freshness…
+    expect(screen.getByText(/updated/)).toBeInTheDocument();
+    // …and the onboard date is gone entirely — not just its "Processed on"
+    // label (codex: assert the DATE value is absent, not only the label).
+    const onboardDate = new Date(Date.UTC(2026, 0, 1)).toLocaleDateString();
+    expect(screen.queryByText(/processed on/i)).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(onboardDate);
   });
 });
