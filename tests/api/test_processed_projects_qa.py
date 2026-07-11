@@ -159,3 +159,25 @@ async def test_processed_projects_page_and_module_counts(client):
     for e in (solo, multi):
         assert "faq_count" in e
         assert e["faq_count"] is None or isinstance(e["faq_count"], int)
+
+
+def test_processed_project_entry_contract_covers_frontend_fields():
+    """FE↔BE contract: the ProcessedProjects card's `ProcessedProject`
+    interface (src/components/ProcessedProjects.tsx) declares these fields off
+    each entry (most are rendered; `description` is declared but not shown). If
+    the backend model ever renames/drops one, the card silently breaks — pin
+    the set here so that regression fails loudly. (Additions to the model are
+    fine; this only asserts the declared names remain present.)"""
+    from api.api import ProcessedProjectEntry
+    fe_consumed = {
+        "id", "owner", "repo", "name", "repo_type", "submittedAt", "language",
+        "branch", "subfolder", "title", "description", "git", "repo_url",
+        "local_path", "auto_update", "token_state", "token_days_left",
+        "page_count", "module_count", "faq_count",
+    }
+    model_fields = set(ProcessedProjectEntry.model_fields)
+    missing = fe_consumed - model_fields
+    assert not missing, f"backend model dropped FE-consumed fields: {missing}"
+    # The three stat-chip counts specifically are Optional[int].
+    for f in ("page_count", "module_count", "faq_count"):
+        assert f in model_fields

@@ -21,6 +21,20 @@ interface ApiProcessedProject {
   branch?: string | null;  // Phase 4 E: branch identity round-trips here
   subfolder?: string | null;  // P5: subfolder scope ('' / null ⇒ whole repo)
   auto_update?: AutoUpdateStatus | null;
+  // Kept in sync with the backend ProcessedProjectEntry model and the card's
+  // ProcessedProject interface (test_processed_projects_qa.py pins the field
+  // set). This route passes the payload through verbatim, so these are here to
+  // DOCUMENT the contract, not to reshape it.
+  title?: string | null;
+  description?: string | null;
+  git?: Record<string, unknown> | null;
+  repo_url?: string | null;
+  local_path?: string | null;
+  token_state?: string | null;
+  token_days_left?: number | null;
+  page_count?: number | null;
+  module_count?: number | null;
+  faq_count?: number | null;
 }
 // Payload for deleting a project cache. Phase 4 E (no backward compat):
 // `branch` is REQUIRED — the backend rejects DELETE /api/wiki_cache
