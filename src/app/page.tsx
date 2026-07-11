@@ -2,8 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
-import { FaBookOpen } from 'react-icons/fa';
-import ThemeToggle from '@/components/theme-toggle';
+import { FaBookOpen, FaDownload, FaTimes } from 'react-icons/fa';
 import Mermaid from '../components/Mermaid';
 import ProcessedProjects from '@/components/ProcessedProjects';
 import { extractUrlPath, extractUrlDomain } from '@/utils/urlDecoder';
@@ -102,6 +101,16 @@ export default function Home() {
   // repo page.
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  // Generic (repo-unbound) skill download — moved out of the hidden Settings
+  // gear to a prominent home button (user decision 2026-07-10). Server URL
+  // defaults to the origin the browser reached (single-ingress: correct by
+  // construction) and is editable in the modal.
+  const [skillModalOpen, setSkillModalOpen] = useState(false);
+  const [skillServerUrl, setSkillServerUrl] = useState('');
+  // Mirrors api.py _validate_skill_server_url (baked into a bash config.env).
+  const skillUrlValid =
+    skillServerUrl.trim().length <= 500 &&
+    /^https?:\/\/[A-Za-z0-9._~%\-:/\[\]]+$/.test(skillServerUrl.trim());
   // Existing-wiki detection: when the user-typed URL resolves to an
   // already-onboarded (repo, default-branch) pair, surface a "fork"
   // affordance with TWO actions: open the existing wiki, OR onboard
@@ -484,13 +493,101 @@ export default function Home() {
 
   return (
     <div className="h-screen paper-texture p-4 md:p-8 flex flex-col">
-      {/* Paper-lantern theme toggle — floats in the page margin, clear of all content */}
-      <div className="fixed top-4 right-4 md:top-6 md:right-6 z-50 group">
-        <div className="absolute -inset-1.5 rounded-full bg-[var(--accent-primary)]/25 blur-md opacity-60 group-hover:opacity-90 transition-opacity duration-500" />
-        <div className="relative rounded-full bg-[var(--card-bg)]/90 backdrop-blur-sm border border-[var(--border-color)] shadow-custom overflow-hidden transition-transform duration-300 group-hover:rotate-[8deg]">
-          <ThemeToggle />
+      {/* Generic-skill download — a prominent, always-reachable action for
+          every viewer (moved out of the hidden Settings gear, user decision
+          2026-07-10). Fixed bottom-right so it's one click from any scroll
+          position; the theme toggle now lives in Settings, so nothing else
+          claims this corner. */}
+      <button
+        type="button"
+        data-testid="home-download-skill"
+        onClick={() => {
+          setSkillServerUrl(window.location.origin);
+          setSkillModalOpen(true);
+        }}
+        aria-label="Download Skill"
+        title="Download the Prelude skill for your AI agents"
+        // NOT btn-japanese here: that class sets position:relative, which
+        // beats Tailwind's `fixed` on a specificity tie and dropped the FAB
+        // in-flow at the top-left. Apply the accent styling directly instead.
+        className="fixed bottom-5 right-5 md:bottom-6 md:right-6 z-40 flex items-center justify-center h-11 w-11 rounded-full shadow-custom bg-[var(--accent-primary)] text-white hover:bg-[var(--highlight)] transition-colors hover:cursor-pointer"
+      >
+        <FaDownload />
+      </button>
+
+      {skillModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50"
+          onClick={() => setSkillModalOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Download Skill"
+            className="bg-[var(--card-bg)] border border-[var(--border-color)] rounded-lg shadow-xl w-full max-w-md mx-4 p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-base font-semibold text-[var(--foreground)] font-serif">Download Skill</h3>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setSkillModalOpen(false)}
+                className="text-[var(--muted)] hover:text-[var(--foreground)]"
+              >
+                <FaTimes />
+              </button>
+            </div>
+            <p className="text-xs text-[var(--muted)] mb-4">
+              One skill package for every wiki on this server — your agents pick the
+              matching wiki from the repo, branch, and folder at runtime.
+            </p>
+            <label
+              htmlFor="home-skill-server-url"
+              className="block text-[10px] font-semibold uppercase tracking-wide text-[var(--muted)] mb-1"
+            >
+              Prelude server URL
+            </label>
+            <input
+              id="home-skill-server-url"
+              type="text"
+              value={skillServerUrl}
+              onChange={(e) => setSkillServerUrl(e.target.value)}
+              data-testid="generic-skill-server-url"
+              className="input-japanese w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] font-mono mb-2"
+            />
+            <p className="text-xs text-[var(--muted)] mb-4">
+              Edit if agents connect from a different network (VPN, SSH tunnel, etc.)
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setSkillModalOpen(false)}
+                className="px-4 py-2 text-sm rounded-md border border-[var(--border-color)] text-[var(--muted)] hover:text-[var(--foreground)] hover:bg-[var(--background)] transition-colors"
+              >
+                Cancel
+              </button>
+              <a
+                href={`/api/wiki/skill-package-generic?server_url=${encodeURIComponent(skillServerUrl)}`}
+                download="prelude-skill.zip"
+                data-testid="generic-skill-download"
+                aria-disabled={!skillUrlValid}
+                onClick={(e) => {
+                  if (!skillUrlValid) { e.preventDefault(); return; }
+                  setSkillModalOpen(false);
+                }}
+                className={
+                  'btn-japanese px-4 py-2 text-sm rounded-md flex items-center gap-2 ' +
+                  (skillUrlValid ? '' : 'opacity-50 cursor-not-allowed')
+                }
+              >
+                <FaDownload />
+                Download
+              </a>
+            </div>
+          </div>
         </div>
-      </div>
+      )}
 
       <header className="max-w-6xl mx-auto mb-6 h-fit w-full">
         <div

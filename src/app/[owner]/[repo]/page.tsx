@@ -2,7 +2,6 @@
 'use client';
 
 import Markdown from '@/components/Markdown';
-import ThemeToggle from '@/components/theme-toggle';
 import GitBanner from '@/components/GitBanner';
 import WikiTreeView from '@/components/WikiTreeView';
 import { useLanguage } from '@/contexts/LanguageContext';
@@ -1833,7 +1832,8 @@ export default function RepoWikiPage() {
           <Link href="/" className="text-[var(--accent-primary)] hover:text-[var(--highlight)] flex items-center gap-1.5 transition-colors border-b border-[var(--border-color)] hover:border-[var(--accent-primary)] pb-0.5">
             <FaHome /> {messages.repoPage?.home || 'Home'}
           </Link>
-          <ThemeToggle />
+          {/* Theme toggle now lives in the Settings gear (top nav), so it is
+              not repeated here (user decision 2026-07-10). */}
         </div>
       </header>
 
