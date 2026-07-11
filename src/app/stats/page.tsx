@@ -457,7 +457,7 @@ export default function StatsPage() {
               <h2 className="text-base font-semibold mb-3">Sync outcomes</h2>
               <DistBars data={delivery?.sync_outcomes ?? {}}
                 colorFor={(k) => k === 'refreshed' || k === 'no_change'
-                  ? 'bg-emerald-500' : 'bg-amber-500'} />
+                  ? 'bg-emerald-500 dark:bg-emerald-600' : 'bg-amber-500 dark:bg-amber-600'} />
             </div>
           </div>
 
@@ -586,7 +586,7 @@ export default function StatsPage() {
               <h2 className="text-base font-semibold mb-3">Sync outcomes</h2>
               <DistBars data={delivery?.sync_outcomes ?? {}}
                 colorFor={(k) => k === 'refreshed' || k === 'no_change'
-                  ? 'bg-emerald-500' : 'bg-amber-500'} />
+                  ? 'bg-emerald-500 dark:bg-emerald-600' : 'bg-amber-500 dark:bg-amber-600'} />
             </div>
             <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
               <h2 className="text-base font-semibold mb-3">Server deliveries</h2>
@@ -626,11 +626,11 @@ export default function StatsPage() {
               <h2 className="text-base font-semibold mb-3">Interaction outcomes</h2>
               <DistBars data={quality?.interaction_statuses ?? {}}
                 colorFor={(k) => ({
-                  completed: 'bg-emerald-500',
-                  conflict_found: 'bg-amber-500',
-                  failed: 'bg-red-500',
+                  completed: 'bg-emerald-500 dark:bg-emerald-600',
+                  conflict_found: 'bg-amber-500 dark:bg-amber-600',
+                  failed: 'bg-red-500 dark:bg-red-600',
                   incomplete: 'bg-gray-400',
-                  active: 'bg-blue-500',
+                  active: 'bg-blue-500 dark:bg-blue-600',
                 } as Record<string, string>)[k] ?? 'bg-violet-500'} />
             </div>
             <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
