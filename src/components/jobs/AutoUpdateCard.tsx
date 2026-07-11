@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
+import { FaChevronDown, FaClock } from 'react-icons/fa';
 import { Job, Schedule } from '@/types/jobs';
 import { useJobs } from '@/hooks/useJobs';
 import {
@@ -88,175 +89,215 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
 
   const [editing, setEditing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  // Collapsed by default: the card now lives behind a single trigger
+  // button that matches its sidebar siblings; expanding reveals the
+  // full status/action panel below.
+  const [expanded, setExpanded] = useState(false);
 
-  // Idle state
-  if (!schedule || !schedule.enabled) {
-    return (
-      <div
-        data-testid="auto-update-card"
-        data-state={schedule ? 'paused' : 'off'}
-        className="rounded border border-gray-200 dark:border-gray-700 p-3 space-y-2"
-      >
-        <div className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
-          <span aria-hidden>○</span>
-          <span>Auto-update is <strong>{schedule ? 'paused' : 'off'}</strong></span>
-        </div>
-        <p className="text-xs text-gray-500">
-          When on, the wiki refreshes only the pages whose source files
-          changed since the last run. Click below to set a cadence.
-        </p>
-        {editing ? (
-          <ScheduleEditor
-            initialCron={schedule?.cron ?? '0 2 * * *'}
-            initialEnabled={true}
-            onCancel={() => setEditing(false)}
-            onSave={async (cron, enabled) => {
-              const result = await updateSchedule('STALE_UPDATE', repoKey, {
-                cron, enabled,
-              });
-              if (!result.ok) {
-                setActionError(result.error?.message || result.error?.error || 'save failed');
-                return;
-              }
-              setEditing(false);
-              setActionError(null);
-              refreshSchedules();
-            }}
-          />
-        ) : (
-          <button
-            type="button"
-            data-testid="enable-auto-update"
-            onClick={() => setEditing(true)}
-            className="px-3 py-1 text-xs rounded border border-blue-500 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950"
-          >
-            Enable auto-update
-          </button>
-        )}
-        {actionError && (
-          <div data-testid="card-error" className="text-xs text-red-600 dark:text-red-400">
-            {actionError}
-          </div>
-        )}
-      </div>
-    );
-  }
+  const isActive = !!schedule && schedule.enabled;
 
-  // Configured / active state.
+  // A STALE_UPDATE in flight — surfaced in the collapsed trigger so a
+  // running update stays visible without expanding the panel.
   const activeJob = (recentJobs ?? []).find(j =>
     ['PENDING', 'RUNNING', 'RATE_LIMITED'].includes(j.status));
 
+  const triggerLabel = isActive
+    ? `Auto-update · ${formatCadence(schedule!.cron)}`
+    : schedule
+      ? 'Auto-update · paused'
+      : 'Auto-update · off';
+
+  const panelId = `auto-update-panel-${repoKey}`;
+
   return (
-    <div
-      data-testid="auto-update-card"
-      data-state="active"
-      className="rounded border border-gray-200 dark:border-gray-700 p-3 space-y-2"
-    >
-      <div className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
-        <span aria-hidden className="text-green-600">●</span>
-        <span data-testid="cadence-summary">{formatCadence(schedule.cron)}</span>
+    <div>
+      <button
+        type="button"
+        data-testid="auto-update-toggle"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        onClick={() => setExpanded(v => !v)}
+        className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 border border-[var(--border-color)] transition-colors hover:cursor-pointer"
+      >
+        {/* Leading meaning-icon (scheduled). The status dot beside it and
+            the FaChevronDown affordance keep their own roles. */}
+        <FaClock aria-hidden className="shrink-0" />
+        <span aria-hidden className={`ml-2 ${isActive ? 'text-green-600' : 'text-[var(--muted)]'}`}>
+          {isActive ? '●' : '○'}
+        </span>
+        <span className="ml-2 flex-1 min-w-0 truncate text-left">{triggerLabel}</span>
         {activeJob && (
-          <span className="ml-2 text-xs">
+          <span className="ml-2 shrink-0">
             <StatusBadge status={activeJob.status} />
           </span>
         )}
-      </div>
-
-      <div data-testid="last-run-summary" className="text-xs text-gray-600 dark:text-gray-400">
-        {lastRunSummary(recentJobs)}
-      </div>
-
-      {editing ? (
-        <ScheduleEditor
-          initialCron={schedule.cron}
-          initialEnabled={schedule.enabled}
-          onCancel={() => setEditing(false)}
-          onSave={async (cron, enabled) => {
-            const result = await updateSchedule('STALE_UPDATE', repoKey, { cron, enabled });
-            if (!result.ok) {
-              setActionError(result.error?.message || result.error?.error || 'save failed');
-              return;
-            }
-            setEditing(false);
-            setActionError(null);
-            refreshSchedules();
-          }}
+        <FaChevronDown
+          className={`ml-2 shrink-0 transition-transform ${expanded ? 'rotate-180' : ''}`}
         />
-      ) : (
-        // 2x2 grid so the four actions align in clean columns (user UX
-        // feedback 2026-07-10; the old flex-wrap left ragged rows).
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            data-testid="edit-schedule"
-            onClick={() => setEditing(true)}
-            className="px-3 py-1 text-xs rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800"
-          >
-            Edit schedule
-          </button>
-          <button
-            type="button"
-            data-testid="run-now"
-            disabled={!!activeJob}
-            onClick={async () => {
-              setActionError(null);
-              const resp = await fetch('/api/jobs/trigger/STALE_UPDATE', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ repo_key: repoKey }),
-              });
-              if (!resp.ok && resp.status !== 200) {
-                const body = await resp.json().catch(() => ({}));
-                setActionError(`run-now failed: ${body?.detail ?? resp.status}`);
-                return;
-              }
-              refreshJobs();
-            }}
-            className="px-3 py-1 text-xs rounded border border-blue-500 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950 disabled:opacity-50"
-          >
-            {activeJob ? 'Already running' : 'Run now'}
-          </button>
-          <button
-            type="button"
-            data-testid="pause-schedule"
-            onClick={async () => {
-              setActionError(null);
-              const result = await updateSchedule('STALE_UPDATE', repoKey, { enabled: false });
-              if (!result.ok) {
-                setActionError(result.error?.message || result.error?.error || 'pause failed');
-                return;
-              }
-              refreshSchedules();
-            }}
-            className="px-3 py-1 text-xs rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800"
-          >
-            Pause
-          </button>
-          <button
-            type="button"
-            data-testid="delete-schedule"
-            onClick={async () => {
-              setActionError(null);
-              const ok = await deleteSchedule('STALE_UPDATE', repoKey);
-              if (!ok) {
-                setActionError('delete failed');
-                return;
-              }
-              refreshSchedules();
-            }}
-            // Removes THE SCHEDULE ONLY — never the wiki. The old label
-            // "Disable + delete" read as if something bigger got deleted
-            // (user UX feedback 2026-07-10); name the object instead.
-            title="Remove this update schedule. The wiki itself is not affected."
-            className="px-3 py-1 text-xs rounded border border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950"
-          >
-            Delete schedule
-          </button>
-        </div>
-      )}
-      {actionError && (
-        <div data-testid="card-error" className="text-xs text-red-600 dark:text-red-400">
-          {actionError}
+      </button>
+
+      {expanded && (
+        <div
+          id={panelId}
+          data-testid="auto-update-card"
+          data-state={isActive ? 'active' : schedule ? 'paused' : 'off'}
+          className="mt-2 rounded border border-gray-200 dark:border-gray-700 p-3 space-y-2"
+        >
+          {isActive ? (
+            <>
+              <div className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+                <span aria-hidden className="text-green-600">●</span>
+                <span data-testid="cadence-summary">{formatCadence(schedule!.cron)}</span>
+                {activeJob && (
+                  <span className="ml-2 text-xs">
+                    <StatusBadge status={activeJob.status} />
+                  </span>
+                )}
+              </div>
+
+              <div data-testid="last-run-summary" className="text-xs text-gray-600 dark:text-gray-400">
+                {lastRunSummary(recentJobs)}
+              </div>
+
+              {editing ? (
+                <ScheduleEditor
+                  initialCron={schedule!.cron}
+                  initialEnabled={schedule!.enabled}
+                  onCancel={() => setEditing(false)}
+                  onSave={async (cron, enabled) => {
+                    const result = await updateSchedule('STALE_UPDATE', repoKey, { cron, enabled });
+                    if (!result.ok) {
+                      setActionError(result.error?.message || result.error?.error || 'save failed');
+                      return;
+                    }
+                    setEditing(false);
+                    setActionError(null);
+                    refreshSchedules();
+                  }}
+                />
+              ) : (
+                // 2x2 grid so the four actions align in clean columns (user UX
+                // feedback 2026-07-10; the old flex-wrap left ragged rows).
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    data-testid="edit-schedule"
+                    onClick={() => setEditing(true)}
+                    className="px-3 py-1 text-xs rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800"
+                  >
+                    Edit schedule
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="run-now"
+                    disabled={!!activeJob}
+                    onClick={async () => {
+                      setActionError(null);
+                      const resp = await fetch('/api/jobs/trigger/STALE_UPDATE', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ repo_key: repoKey }),
+                      });
+                      if (!resp.ok && resp.status !== 200) {
+                        const body = await resp.json().catch(() => ({}));
+                        setActionError(`run-now failed: ${body?.detail ?? resp.status}`);
+                        return;
+                      }
+                      refreshJobs();
+                    }}
+                    className="px-3 py-1 text-xs rounded border border-blue-500 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950 disabled:opacity-50"
+                  >
+                    {activeJob ? 'Already running' : 'Run now'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="pause-schedule"
+                    onClick={async () => {
+                      setActionError(null);
+                      const result = await updateSchedule('STALE_UPDATE', repoKey, { enabled: false });
+                      if (!result.ok) {
+                        setActionError(result.error?.message || result.error?.error || 'pause failed');
+                        return;
+                      }
+                      refreshSchedules();
+                    }}
+                    className="px-3 py-1 text-xs rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800"
+                  >
+                    Pause
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="delete-schedule"
+                    onClick={async () => {
+                      setActionError(null);
+                      const ok = await deleteSchedule('STALE_UPDATE', repoKey);
+                      if (!ok) {
+                        setActionError('delete failed');
+                        return;
+                      }
+                      refreshSchedules();
+                    }}
+                    // Removes THE SCHEDULE ONLY — never the wiki. The old label
+                    // "Disable + delete" read as if something bigger got deleted
+                    // (user UX feedback 2026-07-10); name the object instead.
+                    title="Remove this update schedule. The wiki itself is not affected."
+                    className="px-3 py-1 text-xs rounded border border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950"
+                  >
+                    Delete schedule
+                  </button>
+                </div>
+              )}
+              {actionError && (
+                <div data-testid="card-error" className="text-xs text-red-600 dark:text-red-400">
+                  {actionError}
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+                <span aria-hidden>○</span>
+                <span>Auto-update is <strong>{schedule ? 'paused' : 'off'}</strong></span>
+              </div>
+              <p className="text-xs text-gray-500">
+                When on, the wiki refreshes only the pages whose source files
+                changed since the last run. Click below to set a cadence.
+              </p>
+              {editing ? (
+                <ScheduleEditor
+                  initialCron={schedule?.cron ?? '0 2 * * *'}
+                  initialEnabled={true}
+                  onCancel={() => setEditing(false)}
+                  onSave={async (cron, enabled) => {
+                    const result = await updateSchedule('STALE_UPDATE', repoKey, {
+                      cron, enabled,
+                    });
+                    if (!result.ok) {
+                      setActionError(result.error?.message || result.error?.error || 'save failed');
+                      return;
+                    }
+                    setEditing(false);
+                    setActionError(null);
+                    refreshSchedules();
+                  }}
+                />
+              ) : (
+                <button
+                  type="button"
+                  data-testid="enable-auto-update"
+                  onClick={() => setEditing(true)}
+                  className="px-3 py-1 text-xs rounded border border-blue-500 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950"
+                >
+                  Enable auto-update
+                </button>
+              )}
+              {actionError && (
+                <div data-testid="card-error" className="text-xs text-red-600 dark:text-red-400">
+                  {actionError}
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
     </div>

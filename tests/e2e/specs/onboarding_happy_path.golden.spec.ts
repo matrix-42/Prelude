@@ -155,6 +155,13 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
         // The AutoUpdateCard isn't necessarily mounted on the repo
         // page yet — the integration is part of slice 14 followup. If
         // it's not present, skip steps 6-7 with a soft-skip annotation.
+        // It now sits behind a collapsed trigger button; expand it first
+        // (idempotent — only clicks when the panel isn't already open).
+        const autoUpdateToggle = page.getByTestId('auto-update-toggle');
+        if ((await autoUpdateToggle.count()) > 0
+            && !(await page.getByTestId('auto-update-card').isVisible())) {
+            await autoUpdateToggle.click();
+        }
         const autoUpdateCard = page.getByTestId('auto-update-card');
         const cardCount = await autoUpdateCard.count();
         if (cardCount > 0) {
@@ -173,6 +180,11 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
             await page.goto(repoPageURL);
             // See step 3 note: settle the ?branch= rewrite before clicking.
             await page.waitForURL(/[?&]branch=/, { timeout: 30_000 });
+            // The reload remounts the AutoUpdateCard collapsed — re-expand
+            // before reaching the Run now button inside the panel.
+            if (!(await page.getByTestId('auto-update-card').isVisible())) {
+                await page.getByTestId('auto-update-toggle').click();
+            }
             await page.getByTestId('run-now').click();
             // Jobs live in the Activity hub now (see step 3 note).
             await page.getByTestId('top-nav-activity').click();

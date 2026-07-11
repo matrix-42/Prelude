@@ -352,7 +352,14 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
 
         // Enable auto-update on the repo page (AutoUpdateCard renders once
         // pages exist and the canonical key is resolved).
+        // The card now sits behind a collapsed trigger button — expand it
+        // first (idempotent — only clicks when the panel isn't already open).
+        const autoUpdateToggle = page.getByTestId('auto-update-toggle');
+        await expect(autoUpdateToggle).toBeVisible({ timeout: 15_000 });
         const card = page.getByTestId('auto-update-card');
+        if (!(await card.isVisible())) {
+            await autoUpdateToggle.click();
+        }
         await expect(card).toBeVisible({ timeout: 15_000 });
         await page.getByTestId('enable-auto-update').click();
         await page.getByTestId('cadence-daily').check();
@@ -370,6 +377,11 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         // Back on the repo page: Run now -> STALE_UPDATE job -> COMPLETED.
         await page.goto(repoViewURL());
         await page.waitForURL(/[?&]branch=/, { timeout: 30_000 });
+        // The reload remounts the AutoUpdateCard collapsed — re-expand
+        // before reaching the Run now button inside the panel.
+        if (!(await page.getByTestId('auto-update-card').isVisible())) {
+            await page.getByTestId('auto-update-toggle').click();
+        }
         await expect(page.getByTestId('run-now')).toBeVisible({ timeout: 15_000 });
         await page.getByTestId('run-now').click();
         await expect.poll(async () => countJobs('STALE_UPDATE', 'COMPLETED'), {

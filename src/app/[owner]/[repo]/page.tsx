@@ -2024,7 +2024,7 @@ export default function RepoWikiPage() {
                   branch-scoped. Gated on the resolved key so a 4-part
                   query can never reach the schedule endpoints. */}
               {Object.keys(generatedPages).length > 0 && effectiveRepoKey && (
-                <div className="mb-5">
+                <div className="mb-3">
                   <AutoUpdateCard repoKey={effectiveRepoKey} />
                 </div>
               )}
@@ -2032,16 +2032,13 @@ export default function RepoWikiPage() {
 
               {/* Export pages as ZIP */}
               {Object.keys(generatedPages).length > 0 && effectiveRepoKey && (
-                <div className="mb-5">
-                  <h4 className="text-sm font-semibold text-[var(--foreground)] mb-3 font-serif">
-                    {messages.repoPage?.exportWiki || 'Export Context'}
-                  </h4>
+                <div className="mb-3">
                   <a
                     href={`/api/wiki/pages-zip/${effectiveRepoKey}`}
                     download
-                    className="btn-japanese flex items-center text-xs px-3 py-2 rounded-md"
+                    className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 border border-[var(--border-color)] transition-colors hover:cursor-pointer"
                   >
-                    <FaDownload className="mr-2" />
+                    <FaFileExport className="mr-2" />
                     {messages.repoPage?.exportAsMarkdown || 'Export as Markdown'}
                   </a>
                 </div>
@@ -2049,7 +2046,7 @@ export default function RepoWikiPage() {
 
               {/* Download Skill button — shown when wiki exists and key is resolved */}
               {Object.keys(generatedPages).length > 0 && effectiveRepoKey && (
-                <div className="mb-5">
+                <div className="mb-3">
                   <button
                     onClick={() => {
                       // Single-ingress (docs/SINGLE_INGRESS_IMPL.md S4):
@@ -2061,7 +2058,7 @@ export default function RepoWikiPage() {
                       setSkillServerUrl(window.location.origin);
                       setSkillModalOpen(true);
                     }}
-                    className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 border border-[var(--border-color)] transition-colors"
+                    className="btn-japanese flex items-center w-full text-xs px-3 py-2 rounded-md"
                   >
                     <FaDownload className="mr-2" />
                     Download Bound Skill
