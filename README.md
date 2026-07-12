@@ -157,7 +157,7 @@ The token entered once at onboarding is reused for the later `STALE_UPDATE` pull
 
 ## Job system & scheduling
 
-All long work runs as jobs in a SQLite store (`docs/SCHEDULER.md`); `job_store.py` solely owns `jobs.db`. Three job types: **`GENERATE_WIKI`** (build context), **`STALE_UPDATE`** (refresh changed pages), **`CONFLICT_RECONCILE`** (a global singleton keyed `__global__`, the self-healing job).
+All long work runs as jobs in a SQLite store (`docs/JOBS_AND_SCHEDULING.md`); `job_store.py` solely owns `jobs.db`. Three job types: **`GENERATE_WIKI`** (build context), **`STALE_UPDATE`** (refresh changed pages), **`CONFLICT_RECONCILE`** (a global singleton keyed `__global__`, the self-healing job).
 
 - **Executor** (`job_executor.py`) — asyncio dispatch with a **per-provider LLM lock** (no two LLM jobs share quota). Routes `RateLimitError` (→ `RATE_LIMITED` + `retry_at`, after the handler checkpoints resume state), `RetryableError` (→ exponential backoff), `CancelledError`. On startup it **rescues** `RUNNING` rows to `PENDING`, so a crash or redeploy never loses work; two-phase graceful shutdown drains in-flight jobs.
 - **Scheduler** (`job_scheduler.py`) — a periodic loop promotes due rate-limited jobs and fires cron schedules (`croniter`), enriching params with `local_path`/`branch` from `generation.yaml`, skipping if an active job exists, and refusing any branchless `STALE_UPDATE`.
