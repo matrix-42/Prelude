@@ -100,7 +100,7 @@ The README's file map predates several subsystems. Key modules:
 - `wiki_prompts/` — all LLM prompt templates, one per round/synthesis pass.
 - `wiki_guidance.py` — read/resolve/append per-repo guidance.
 
-**Job lifecycle / scheduling** (`docs/JOBS_AND_SCHEDULING.md`):
+**Job lifecycle / scheduling**:
 - `job_store.py` — SQLite-backed store, **sole owner of `jobs.db`**; all public methods async (sync sqlite wrapped in `asyncio.to_thread`). Owns status transitions, idempotency, events.
 - `job_executor.py` — asyncio dispatch loop; per-provider LLM lock (no two LLM jobs burn the same quota concurrently); routes `RateLimitError`/`RetryableError`/`CancelledError`; two-phase shutdown with grace window.
 - `job_scheduler.py` — periodic loop: re-queue rate-limited jobs, fire cron schedules (drives `croniter` itself).
@@ -112,7 +112,7 @@ The README's file map predates several subsystems. Key modules:
 - `secret_store.py` — Fernet-encrypted-at-rest credential store; master key from `PRELUDE_SECRET_KEY` / `PRELUDE_SECRET_KEY_FILE`. **Fail-closed:** no key → store unavailable. Replaces plaintext tokens in `jobs.db` params.
 - `git_info.py`, `git_log.py` — repo metadata and pull.
 
-**Multi-module generation** (`docs/GENERATION.md`):
+**Multi-module generation**:
 - `wiki_modules.py` — `discover_modules` / `classify_tier` (skip/small/medium/large by file count) / `plan_module`, plus `generation.yaml` I/O and legacy-guidance migration. Reshapes guidance into a per-repo `guidance.md` co-located with the cache.
 
 **Frontend** (`src/`, Next.js App Router):
