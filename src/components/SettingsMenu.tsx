@@ -1,7 +1,41 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import ThemeToggle from '@/components/theme-toggle';
+import { useTheme } from 'next-themes';
+
+/** U63: one shared pill switch so every Settings row uses the SAME control. */
+function Switch({
+  checked, onClick, disabled, label, testid,
+}: {
+  checked: boolean;
+  onClick: () => void;
+  disabled?: boolean;
+  label: string;
+  testid?: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      data-testid={testid}
+      disabled={disabled}
+      onClick={onClick}
+      className={
+        'shrink-0 relative inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-50 ' +
+        (checked ? 'bg-[color:var(--accent)]' : 'bg-[color:var(--surface-2)] border border-[color:var(--border-default)]')
+      }
+    >
+      <span
+        className={
+          'inline-block h-4 w-4 transform rounded-full bg-white transition-transform ' +
+          (checked ? 'translate-x-4' : 'translate-x-0.5')
+        }
+      />
+    </button>
+  );
+}
 
 /**
  * Global Settings dropdown (extensible). For now it holds a single toggle:
@@ -33,6 +67,13 @@ export function SettingsMenu({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const ref = useRef<HTMLDivElement>(null);
+  // Theme as a controlled switch (light↔dark). `mounted` guards the initial
+  // SSR render where next-themes' value is undefined (avoids a hydration
+  // mismatch on the switch's checked state).
+  const { resolvedTheme, setTheme } = useTheme();
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => { setMounted(true); }, []);
+  const isDark = mounted && resolvedTheme === 'dark';
 
   async function load() {
     setError(null); // clear any prior error so a retry shows the loading state
@@ -95,7 +136,7 @@ export function SettingsMenu({
         onClick={() => setOpen(o => !o)}
         className={
           isSidebar
-            ? 'flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-[13px] text-sidebar-foreground/70 transition-colors duration-150 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-2'
+            ? 'flex h-10 w-full items-center gap-2 rounded-md px-2.5 text-left text-[13px] text-sidebar-foreground/70 transition-colors duration-150 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-2'
             : 'text-[color:var(--text-muted)] hover:text-[color:var(--text-default)] rounded p-1.5 transition-colors'
         }
       >
@@ -130,43 +171,37 @@ export function SettingsMenu({
             Settings
           </div>
 
-          {/* Theme toggle lives here (user decision 2026-07-10) — it used to
-              float top-right and overlap this gear; tucking it into the menu
-              removes the collision and keeps one settings surface. */}
-          <div className="flex items-center justify-between gap-3 mb-3 pb-3 border-b border-[color:var(--border-subtle)]">
-            <div className="text-sm font-medium text-[color:var(--text-default)]">
-              Theme
+          {/* U63 (user): both settings rows share ONE layout — a left text
+              block (title + description) with the control on the RIGHT. */}
+
+          {/* Dark mode (moved into this menu 2026-07-10 to end the top-right
+              overlap; one settings surface). Titled "Dark mode" — not "Theme" —
+              because the control is a binary on/off switch, and a switch labeled
+              "Theme" reads as nonsensical (user, 2026-07-14). */}
+          <div className="flex items-center justify-between gap-3 py-2.5 border-b border-[color:var(--border-subtle)]">
+            <div className="min-w-0">
+              <div className="text-sm font-medium text-[color:var(--text-default)]">
+                Dark mode
+              </div>
+              <div className="text-xs text-[color:var(--text-muted)] mt-0.5">
+                Use a dark color scheme across the app.
+              </div>
             </div>
-            <ThemeToggle />
+            <Switch
+              checked={isDark}
+              onClick={() => setTheme(isDark ? 'light' : 'dark')}
+              label="Toggle dark mode"
+              testid="theme-switch"
+            />
           </div>
 
-          <div className="flex items-start gap-3">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={!!enabled}
-              aria-label="Auto Correction"
-              data-testid="auto-correction-toggle"
-              disabled={busy || enabled === null}
-              onClick={toggle}
-              className={
-                'mt-0.5 shrink-0 relative inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-50 ' +
-                (enabled ? 'bg-[color:var(--accent)]' : 'bg-[color:var(--surface-2)] border border-[color:var(--border-default)]')
-              }
-            >
-              <span
-                className={
-                  'inline-block h-4 w-4 transform rounded-full bg-white transition-transform ' +
-                  (enabled ? 'translate-x-4' : 'translate-x-0.5')
-                }
-              />
-            </button>
-            <div>
+          <div className="flex items-center justify-between gap-3 py-2.5">
+            <div className="min-w-0">
               <div className="text-sm font-medium text-[color:var(--text-default)]">
                 Auto Correction
               </div>
               <div className="text-xs text-[color:var(--text-muted)] mt-0.5">
-                Automatically review and fix reported wiki/source conflicts each night.
+                Automatically review and fix reported documentation/source conflicts each night.
               </div>
               {enabled === null && !error && (
                 <div className="text-xs text-[color:var(--text-muted)] mt-1">Loading…</div>
@@ -185,6 +220,13 @@ export function SettingsMenu({
                 </div>
               )}
             </div>
+            <Switch
+              checked={!!enabled}
+              onClick={toggle}
+              disabled={busy || enabled === null}
+              label="Auto Correction"
+              testid="auto-correction-toggle"
+            />
           </div>
           {/* Generic skill download moved OUT of this hidden menu to a
               prominent home-page button (user decision 2026-07-10) — it's a

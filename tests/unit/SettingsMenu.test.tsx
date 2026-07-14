@@ -15,14 +15,17 @@ beforeEach(() => {
 // toggle moved IN, and the generic-skill download moved OUT to the home FAB.
 
 describe('SettingsMenu', () => {
-  it('opens to show the Theme row and the Auto Correction toggle', async () => {
+  it('opens to show the Dark mode row and the Auto Correction toggle', async () => {
     render(<SettingsMenu />);
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     const panel = await screen.findByTestId('settings-panel');
     expect(panel).toBeInTheDocument();
-    expect(screen.getByText('Theme')).toBeInTheDocument();
-    // The theme toggle itself (title from ThemeToggle) is present.
-    expect(screen.getByTitle('Toggle theme')).toBeInTheDocument();
+    // U65: titled "Dark mode" (not "Theme") — the control is a binary switch.
+    expect(screen.getByText('Dark mode')).toBeInTheDocument();
+    // U63: the control is a pill switch (unified with the Auto-Correction
+    // switch), reachable by its testid / accessible name.
+    expect(screen.getByTestId('theme-switch')).toBeInTheDocument();
+    expect(screen.getByRole('switch', { name: 'Toggle dark mode' })).toBeInTheDocument();
     // Auto Correction toggle still lives here.
     await waitFor(() =>
       expect(screen.getByTestId('auto-correction-toggle')).toBeInTheDocument());
