@@ -215,7 +215,7 @@ const errorBox = (p: Page) =>
     // selector (p.text-[var(--foreground)]) silently broke when the D4 token
     // migration renamed the class (caught 2026-07-13, first unmasked run).
     p.getByTestId('page-error-text').filter({
-        hasText: 'This wiki was generated from branch',
+        hasText: 'This context was generated from branch',
     });
 
 // ---------------------------------------------------------------------------
