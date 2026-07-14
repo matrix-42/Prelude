@@ -106,6 +106,15 @@ const ACTION_OPTIONS = [
   'conflict.report', 'filters.save', 'stale_update.baseline_advanced',
   'conflict_reconcile.run', 'system.startup', 'system.shutdown',
 ];
+
+// U58: the two legacy 'wiki*' action keys keep their backend values (filter
+// matching) but display in the app's "context" vocabulary — no "wiki" wording
+// is shown to the user anywhere.
+const ACTION_LABELS: Record<string, string> = {
+  'wiki.generate': 'context.generate',
+  'wiki_cache.delete': 'context.delete',
+};
+const actionLabel = (a: string): string => ACTION_LABELS[a] ?? a;
 const ACTOR_KINDS = ['api', 'scheduler', 'system'];
 // Exact ConflictStatus vocabulary (api/conflict_model.py).
 const CONFLICT_STATUSES = [
@@ -142,13 +151,14 @@ function FilterBar({ children, count }: { children: React.ReactNode; count?: num
 }
 
 function FilterSelect({
-  value, onChange, options, allLabel, testid,
+  value, onChange, options, allLabel, testid, labelOf,
 }: {
   value: string;
   onChange: (v: string) => void;
   options: readonly string[];
   allLabel: string;
   testid?: string;
+  labelOf?: (v: string) => string;
 }) {
   return (
     <select
@@ -158,7 +168,7 @@ function FilterSelect({
       className="px-2 py-1 text-xs border rounded bg-transparent border-[color:var(--border-default)] text-[color:var(--text-default)]"
     >
       <option value="">{allLabel}</option>
-      {options.map(o => <option key={o} value={o}>{o}</option>)}
+      {options.map(o => <option key={o} value={o}>{labelOf ? labelOf(o) : o}</option>)}
     </select>
   );
 }
@@ -176,7 +186,7 @@ const ACTION_COLUMNS: Column<AuditEntry>[] = [
       </span>
     ) },
   { key: 'action', header: 'Action',
-    render: r => <code className={actionColor(r.action)}>{r.action}</code> },
+    render: r => <code className={actionColor(r.action)}>{actionLabel(r.action)}</code> },
   { key: 'repo_key', header: 'Repo', render: r => repoLabel(r.repo_key) },
   { key: 'target', header: 'Target', className: 'max-w-[14rem] truncate',
     render: r => <span title={r.target ?? ''}>{r.target ?? '—'}</span> },
@@ -218,7 +228,7 @@ function ActionsTab() {
     <>
       <FilterBar count={rows.length}>
         <FilterSelect testid="filter-action" value={action} onChange={setAction}
-          options={ACTION_OPTIONS} allLabel="All actions" />
+          options={ACTION_OPTIONS} allLabel="All actions" labelOf={actionLabel} />
         <FilterSelect testid="filter-actor" value={actorKind} onChange={setActorKind}
           options={ACTOR_KINDS} allLabel="All actors" />
         <select
@@ -308,7 +318,7 @@ function ConflictsTab() {
       const qs = new URLSearchParams({ limit: '500' });
       if (effStatus) qs.set('status', effStatus);
       const r = await fetch(`/api/wiki/conflicts?${qs}`, { signal });
-      if (!r.ok) throw new Error(`/api/wiki/conflicts ${r.status}`);
+      if (!r.ok) throw new Error(`conflicts request failed (${r.status})`);
       return r.json();
     },
     { intervalMs: 10_000, deps: [effStatus] },
@@ -451,7 +461,7 @@ function JobsTab() {
           data-testid="jobs-empty-state"
           className="rounded border border-dashed border-[color:var(--border-default)] px-6 py-12 text-center text-sm text-[color:var(--text-muted)]"
         >
-          No jobs yet — generate a wiki to start.
+          No jobs yet — generate a context to start.
         </div>
       ) : (
         <JobsTable jobs={data ?? []} onRowClick={(j: Job) => setSelJob(j.job_id)} initialStatus={urlStatus} />

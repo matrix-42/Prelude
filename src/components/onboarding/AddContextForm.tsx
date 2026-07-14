@@ -506,7 +506,7 @@ export default function AddContextForm({
             What shall we document?
           </h1>
           <p className="mt-1.5 mb-7 text-[15px] text-[color:var(--text-muted)]">
-            Point Prelude at a repository — it becomes a wiki your AI can trust.
+            Point Prelude at a repository — it becomes documentation your AI can trust.
           </p>
           <div className="relative w-full">
             <input
@@ -662,7 +662,7 @@ export default function AddContextForm({
                 rows={3}
                 value={guidance} onChange={(e) => setGuidance(e.target.value)}
                 className={inputCls + ' font-mono resize-y'}
-                placeholder="Steer the wiki: what matters in this codebase, what to emphasize…"
+                placeholder="Steer the docs: what matters in this codebase, what to emphasize…"
               />
             </div>
             {exactExisting && (

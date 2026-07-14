@@ -72,7 +72,7 @@ function newsCopy(n: FeedItem, byKey: Map<string, ProjectContext>): string | nul
       return `Prelude refreshed ${repo}${n.count ? ` · ${n.count} pages updated` : ''}`;
     case 'context_generated':
       if (!repo) return null;
-      return `Prelude generated the ${repo} wiki${n.count ? ` · ${n.count} pages` : ''}`;
+      return `Prelude generated documentation for ${repo}${n.count ? ` · ${n.count} pages` : ''}`;
     case 'commits_incorporated':
       if (!repo) return null;
       return `${repo} incorporated ${n.count ?? 'new'} commit${n.count === 1 ? '' : 's'}`;
@@ -358,7 +358,7 @@ function HomeInner() {
         {contexts.length === 0 && (
           <p className="mt-2 flex items-center gap-2 text-sm text-muted-foreground">
             <FaBookOpen className="text-[color:var(--accent-fg)]" aria-hidden />
-            Point Prelude at your first repository — it becomes a wiki your AI can trust.
+            Point Prelude at your first repository — it becomes documentation your AI can trust.
           </p>
         )}
       </div>

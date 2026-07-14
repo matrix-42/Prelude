@@ -969,9 +969,9 @@ export default function RepoWikiPage() {
                 const builtBranch = (cachedData.git?.branch ?? '').trim();
                 if (reqBranch && builtBranch && reqBranch !== builtBranch) {
                   setError(
-                    `This wiki was generated from branch "${builtBranch}", ` +
+                    `This context was generated from branch "${builtBranch}", ` +
                     `but you requested "${reqBranch}". They are different ` +
-                    `wikis. Generate the "${reqBranch}" wiki, or open the ` +
+                    `contexts. Generate the "${reqBranch}" context, or open the ` +
                     `"${builtBranch}" one.`,
                   );
                   setIsLoading(false);
@@ -1130,7 +1130,7 @@ export default function RepoWikiPage() {
             const builtBranch = (cachedData?.git?.branch ?? '').trim();
             if (reqBranch && builtBranch && reqBranch !== builtBranch) {
               setRegen({ active: false, error:
-                `Regenerated wiki reports branch "${builtBranch}", but "${reqBranch}" was requested. The previous version is still shown.` });
+                `Regenerated context reports branch "${builtBranch}", but "${reqBranch}" was requested. The previous version is still shown.` });
               return;
             }
             // S-001 (bootstrap form): adopt ONLY a genuinely complete
@@ -1863,9 +1863,9 @@ export default function RepoWikiPage() {
               const builtBranch = (cachedData.git?.branch ?? '').trim();
               if (reqBranch && builtBranch && reqBranch !== builtBranch) {
                 setError(
-                  `This wiki was generated from branch "${builtBranch}", but ` +
-                  `you requested "${reqBranch}". They are different wikis. ` +
-                  `Generate the "${reqBranch}" wiki, or open the "${builtBranch}" one.`,
+                  `This context was generated from branch "${builtBranch}", but ` +
+                  `you requested "${reqBranch}". They are different contexts. ` +
+                  `Generate the "${reqBranch}" context, or open the "${builtBranch}" one.`,
                 );
                 setIsLoading(false);
                 setLoadingMessage(undefined);

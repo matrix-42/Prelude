@@ -52,7 +52,7 @@ export default function ContextsPage() {
     const scopeBits = [ctx.branch, normalizeSubfolder(ctx.subfolder)]
       .filter(Boolean).join(' · ');
     if (!confirm(
-      `Delete the wiki for ${ctx.owner}/${ctx.repo}` +
+      `Delete the context for ${ctx.owner}/${ctx.repo}` +
       `${scopeBits ? ` (${scopeBits})` : ''}?`,
     )) return;
     setDeleteError(null);
@@ -144,7 +144,7 @@ export default function ContextsPage() {
           }}
         >
           <span>CONTEXT</span>
-          <span>WIKI</span>
+          <span>CONTENT</span>
           <span>UPDATED</span>
           <span className="text-right">ACTIONS</span>
         </div>

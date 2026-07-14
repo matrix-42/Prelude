@@ -6,7 +6,7 @@ import AppShell from "@/components/AppShell";
 
 export const metadata: Metadata = {
   title: "Prelude",
-  description: "Turn a large codebase into a wiki your AI can trust.",
+  description: "Turn a large codebase into documentation your AI can trust.",
 };
 
 export default function RootLayout({
