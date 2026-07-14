@@ -40,6 +40,11 @@ def _isolate_env(monkeypatch, tmp_path):
     # Analytics telemetry gets its own isolated DB (analytics_store.py) so
     # tests never write to the real ~/.prelude/analytics.db.
     monkeypatch.setenv("PRELUDE_ANALYTICS_DB_PATH", str(tmp_path / "analytics.db"))
+    # Same isolation for the FAQ store — without this, any endpoint that
+    # falls back to the default path (e.g. /api/home/feed) READS the
+    # developer's real ~/.prelude/faq.db during tests (U16 find). The tmp
+    # file does not exist, so faq_db_exists() is False unless a test seeds it.
+    monkeypatch.setenv("PRELUDE_FAQ_DB_PATH", str(tmp_path / "faq.db"))
     monkeypatch.setenv("PRELUDE_TIMEZONE", "UTC")
     # The single-instance flock holds a module-global fd for the process
     # lifetime; that leaks across tests in one pytest process. Disable it for

@@ -766,6 +766,24 @@ class FAQStore:
     async def list_clusters(self, repo_key: str, status: Optional[str] = None):
         return await self._run(self._list_clusters_sync, repo_key, status)
 
+    def _list_served_recent_sync(self, limit: int) -> List[sqlite3.Row]:
+        """CROSS-repo served clusters by last occurrence — the Home page's
+        "Recent questions" feed (U16). Genuinely recency-ordered (last_seen),
+        unlike the score-ordered per-window rankings; served-only so every
+        row has a published, source-verified answer page."""
+        conn = self._conn()
+        try:
+            return conn.execute(
+                "SELECT repo_key, canonical, slug, last_seen FROM clusters"
+                " WHERE status = 'served'"
+                " ORDER BY last_seen DESC, id LIMIT ?",
+                (max(1, min(int(limit), 20)),)).fetchall()
+        finally:
+            conn.close()
+
+    async def list_served_recent(self, limit: int = 5):
+        return await self._run(self._list_served_recent_sync, limit)
+
     # =======================================================================
     # Scores (design §5) — recompute caches from daily_signals
     # =======================================================================

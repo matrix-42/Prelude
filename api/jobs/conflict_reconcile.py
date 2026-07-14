@@ -81,11 +81,13 @@ async def _handle_conflict_reconcile_impl(job, store) -> None:
         current_step=f"reconciling {total} conflict(s)",
         pages_total=total, pages_completed=0, pages_done=[]))
 
-    async def _note_resolved(cid, status, action=""):
+    async def _note_resolved(c, status, action=""):
+        # repo_key attribution (codex U16 consult find): without it, no
+        # consumer can say WHICH context a resolution belongs to.
         await analytics.record(
             event_type=analytics.E.CONFLICT_RESOLVED, source="worker",
-            job_id=job.job_id, conflict_id=cid, outcome=status.value,
-            detail={"action": action})
+            job_id=job.job_id, conflict_id=c.id, repo_key=c.repo_key,
+            outcome=status.value, detail={"action": action})
 
     ctx_cache: dict = {}
 
@@ -104,7 +106,7 @@ async def _handle_conflict_reconcile_impl(job, store) -> None:
                 resolution={"action": "dismissed_invalid",
                             "reason": "unsafe page_id",
                             "phase": "deterministic"})
-            await _note_resolved(c.id, ConflictStatus.DISMISSED_INVALID,
+            await _note_resolved(c, ConflictStatus.DISMISSED_INVALID,
                                  "unsafe_page_id")
             resolved += 1
             continue
@@ -127,7 +129,7 @@ async def _handle_conflict_reconcile_impl(job, store) -> None:
                 resolution={"action": "dismissed_invalid",
                             "reason": "wiki not found / unparseable repo_key",
                             "phase": "deterministic"})
-            await _note_resolved(c.id, ConflictStatus.DISMISSED_INVALID,
+            await _note_resolved(c, ConflictStatus.DISMISSED_INVALID,
                                  "wiki_not_found")
             resolved += 1
             continue
@@ -138,7 +140,7 @@ async def _handle_conflict_reconcile_impl(job, store) -> None:
                 resolution={"action": "dismissed_invalid",
                             "reason": "page no longer exists",
                             "phase": "deterministic"})
-            await _note_resolved(c.id, ConflictStatus.DISMISSED_INVALID,
+            await _note_resolved(c, ConflictStatus.DISMISSED_INVALID,
                                  "page_missing")
             resolved += 1
             continue
@@ -165,7 +167,7 @@ async def _handle_conflict_reconcile_impl(job, store) -> None:
                 c.id, status=ConflictStatus.DISMISSED_INVALID, job_id=job.job_id,
                 resolution={"action": "dismissed_invalid",
                             "reason": "page disappeared before processing"})
-            await _note_resolved(c.id, ConflictStatus.DISMISSED_INVALID,
+            await _note_resolved(c, ConflictStatus.DISMISSED_INVALID,
                                  "page_disappeared")
             resolved += 1
             continue
@@ -183,7 +185,7 @@ async def _handle_conflict_reconcile_impl(job, store) -> None:
             await store.resolve_conflict(
                 c.id, status=status, resolution=resolution,
                 last_checked_page_hash=page_hash, job_id=job.job_id)
-            await _note_resolved(c.id, status,
+            await _note_resolved(c, status,
                                  str(resolution.get("verdict") or ""))
             resolved += 1
         except (RateLimitError, RetryableError):

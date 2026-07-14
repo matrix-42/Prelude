@@ -241,6 +241,12 @@ app.add_middleware(
     allow_headers=["*"],  # Allows all headers
 )
 
+# Compress large JSON responses (U14e, 2026-07-13): /api/wiki_cache for a
+# 217-page wiki is ~9.5 MB raw and dominated the repo page's time-to-content;
+# gzip cuts it ~3-4x. minimum_size keeps small responses untouched.
+from fastapi.middleware.gzip import GZipMiddleware
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
 # Helper function to get the prelude cache root path
 def get_prelude_default_root_path():
     return os.path.expanduser(os.path.join("~", ".prelude"))
@@ -1431,7 +1437,11 @@ async def resolve_branch_canonical(body: _BranchResolveBody):
         body.repo_type, body.owner, body.repo, body.language, canonical,
         body.subfolder,
     )
-    return {"branch": canonical, "repo_key": repo_key}
+    # U14L-003: hand the NORMALIZED subfolder back so the client can use the
+    # exact identity value (aliased inputs like './x/' otherwise leak the raw
+    # form into URLs/handoff keys and split the identity).
+    return {"branch": canonical, "repo_key": repo_key,
+            "subfolder": _norm(body.subfolder)}
 
 
 @app.post("/api/jobs/{job_id}/cancel")
@@ -3057,6 +3067,68 @@ async def stats_raw_events(request: Request,
     return {"from": frm, "to": t, "events": rows}
 
 
+# --- Home feed (U16, codex round-2 consult) ---------------------------------
+# One narrow, UNGATED projection powering the Home page's positive strip and
+# "Recent questions" — the /api/stats/* diag-token gates stay untouched.
+# POSITIVE events only, SAFE FIELDS ONLY: kind, repo_key, timestamp, count.
+# Never analytics detail, actor/install/machine identity, raw question
+# variants, job parameters, errors, or paths.
+
+_HOME_FEED_KINDS = {
+    "stale_update.completed": "context_refreshed",
+    "generation.completed": "context_generated",
+    "commits.incorporated": "commits_incorporated",
+    "conflict.resolved": "conflict_resolved",
+    "skill.package_downloaded": "skill_downloaded",
+}
+
+
+@app.get("/api/home/feed")
+async def home_feed():
+    """Positive-only Home feed: recent good news (30d window) + recently
+    asked served questions. Every section fails open to empty — Home must
+    render even when analytics/FAQ stores are absent (fresh deploy)."""
+    from datetime import timedelta
+    now = datetime.now(timezone.utc)
+    frm = (now - timedelta(days=30)).isoformat()
+    to = now.isoformat()
+
+    news: list = []
+    try:
+        rows = await _get_analytics_store().list_raw_events(frm, to, limit=200)
+        for r in rows:
+            kind = _HOME_FEED_KINDS.get(r.get("event_type") or "")
+            if not kind:
+                continue
+            news.append({
+                "kind": kind,
+                "repo_key": r.get("repo_key"),
+                "at": r.get("occurred_at"),
+                "count": r.get("count_value"),
+            })
+            if len(news) >= 50:
+                break
+    except Exception:  # noqa: BLE001 — fail-open per section
+        news = []
+
+    questions: list = []
+    try:
+        from api.faq_store import FAQStore, faq_db_exists
+        if faq_db_exists():
+            for q in await FAQStore().list_served_recent(5):
+                questions.append({
+                    "repo_key": q["repo_key"],
+                    "question": q["canonical"],
+                    "last_asked_at": q["last_seen"],
+                    "page_id": q["slug"],
+                })
+    except Exception:  # noqa: BLE001 — fail-open per section
+        questions = []
+
+    return {"as_of": to, "window_days": 30,
+            "news": news, "recent_questions": questions}
+
+
 # --- Auto Correction toggle (the global CONFLICT_RECONCILE schedule) --------
 # The toggle IS the sentinel schedule's `enabled` flag (single source of truth).
 # Exposed via dedicated endpoints because the generic schedule API is 5-part
@@ -3630,6 +3702,43 @@ async def save_wiki_cache(data: WikiCacheRequest) -> bool:
         return False
 
 # --- Wiki Cache API Endpoints ---
+
+@app.get("/api/wiki/bootstrap")
+async def get_wiki_bootstrap(
+    owner: str = Query(...),
+    repo: str = Query(...),
+    repo_type: str = Query(...),
+    language: str = Query(...),
+    branch: str = Query(..., description="Canonical branch (required, like /api/wiki_cache)"),
+    subfolder: str = Query("", description="Subfolder scope; empty = whole repo"),
+    page: str = Query("", description="Initial page id to inline (else the first page)"),
+):
+    """U14e structure-first bootstrap (docs/PERF_BOOTSTRAP_PLAN.md): the wiki's
+    NAVIGATION model + git/guidance/filters + revision + completeness + ONE
+    initial page's content — everything the repo page needs for first paint,
+    WITHOUT the other pages' bodies. Page bodies load lazily via
+    GET /api/wiki/lookup/page/{key}/{page_id}."""
+    branch_norm = (branch or "").strip()
+    if not branch_norm:
+        raise HTTPException(status_code=400, detail="branch is required")
+    from api.job_model import normalize_subfolder
+    try:
+        _sub = normalize_subfolder(subfolder)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    from api.wiki_storage import read_wiki_bootstrap
+    data = await asyncio.to_thread(
+        read_wiki_bootstrap, owner, repo, repo_type, language, branch_norm,
+        _sub, (page or "").strip() or None,
+    )
+    if data is not None:
+        # Contract field (perf consult step 2): lets the client skip the
+        # duplicate canonical resolve and key its page-lookup calls.
+        from api.job_model import make_repo_key
+        data["repo_key"] = make_repo_key(
+            repo_type, owner, repo, language, branch_norm, _sub)
+    return data  # null when no wiki exists (same contract as wiki_cache)
+
 
 @app.get("/api/wiki_cache", response_model=Optional[WikiCacheData])
 async def get_cached_wiki(
@@ -4412,7 +4521,10 @@ async def get_processed_projects():
                 faq_count_val: Optional[int] = None
                 if _faq_store is not None:
                     try:
-                        _pub = await _faq_store.list_clusters(repo_key, status="published")
+                        # 'served' is the store's published-lifecycle value —
+                        # "published" matched nothing, so this chip was always
+                        # empty (codex U16 consult find).
+                        _pub = await _faq_store.list_clusters(repo_key, status="served")
                         faq_count_val = len(_pub)
                     except Exception:  # noqa: BLE001 — fail-open per count
                         faq_count_val = None

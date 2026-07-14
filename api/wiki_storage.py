@@ -673,6 +673,10 @@ def read_manifest(
     Branch-aware: `branch` selects the 5-part storage dir (required —
     a missing branch raises via make_repo_key). `subfolder` (default '')
     scopes the identity dir.
+
+    `include_content=False` (U14e bootstrap): assemble the SAME navigation
+    structure but skip reading page bodies — page entries carry content=''
+    and `generated_pages` stays empty. One assembly path, no drift.
     """
     storage_dir = get_storage_dir(owner, repo, repo_type, language, branch, subfolder)
     gen_path = os.path.join(storage_dir, "generation.yaml")
@@ -926,6 +930,7 @@ def pages_affected_by(
 def read_full_wiki_multi(
     owner: str, repo: str, repo_type: str, language: str,
     branch: Optional[str] = None, subfolder: str = "",
+    include_content: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """
     Assemble a multi-module wiki into the WikiCacheData shape.
@@ -940,6 +945,10 @@ def read_full_wiki_multi(
     Branch-aware: `branch` selects the 5-part storage dir (required —
     a missing branch raises via make_repo_key). `subfolder` (default '')
     scopes the identity dir.
+
+    `include_content=False` (U14e bootstrap): assemble the SAME navigation
+    structure but skip reading page bodies — page entries carry content=''
+    and `generated_pages` stays empty. One assembly path, no drift.
     """
     try:
         import yaml
@@ -970,9 +979,10 @@ def read_full_wiki_multi(
         pid = f"__repo__{slug}"
         md_path = os.path.join(pages_dir, f"{slug}.md")
         if os.path.isfile(md_path):
-            content = open(md_path, encoding="utf-8").read()
+            content = open(md_path, encoding="utf-8").read() if include_content else ""
             all_pages.append({"id": pid, "title": title, "content": content, "filePaths": [], "importance": "high", "relatedPages": []})
-            generated_pages[pid] = {"id": pid, "title": title, "content": content, "filePaths": [], "importance": "high", "relatedPages": []}
+            if include_content:
+                generated_pages[pid] = {"id": pid, "title": title, "content": content, "filePaths": [], "importance": "high", "relatedPages": []}
             repo_section_pages.append(pid)
     # FAQ rankings sits ADJACENT, directly below Architecture Overview (user
     # requirement; codex consult: sibling page, not a one-page section). The
@@ -982,11 +992,12 @@ def read_full_wiki_multi(
                                     "rankings.md")
     if os.path.isfile(_faq_rankings_md):
         pid = "prelude-faq__rankings"
-        content = open(_faq_rankings_md, encoding="utf-8").read()
+        content = open(_faq_rankings_md, encoding="utf-8").read() if include_content else ""
         entry = {"id": pid, "title": "FAQ Rankings", "content": content,
                  "filePaths": [], "importance": "medium", "relatedPages": []}
         all_pages.append(entry)
-        generated_pages[pid] = entry
+        if include_content:
+            generated_pages[pid] = entry
         repo_section_pages.append(pid)
 
     if repo_section_pages:
@@ -1029,7 +1040,9 @@ def read_full_wiki_multi(
         for _stem in _order:
             _fp = os.path.join(_faq_pages_dir, f"{_stem}.md")
             try:
-                _content = open(_fp, encoding="utf-8").read()
+                _content = open(_fp, encoding="utf-8").read() if include_content else ""
+                if not include_content and not os.path.isfile(_fp):
+                    continue
             except OSError:
                 continue
             _title = _titles.get(_stem) or _extract_h1(_fp) or \
@@ -1039,7 +1052,8 @@ def read_full_wiki_multi(
                       "filePaths": [], "importance": "medium",
                       "relatedPages": []}
             all_pages.append(_entry)
-            generated_pages[_pid] = _entry
+            if include_content:
+                generated_pages[_pid] = _entry
             faq_section_pages.append(_pid)
         if faq_section_pages:
             sections.append({"id": "prelude-faq", "title": "FAQ",
@@ -1096,10 +1110,11 @@ def read_full_wiki_multi(
                 fp = os.path.join(mod_pages_dir, fname)
                 title = _extract_h1(fp) or meta.get("title") or " ".join(w.capitalize() for w in stem.replace("-", " ").split())
                 importance = meta.get("importance") or "medium"
-                content = open(os.path.join(mod_pages_dir, fname), encoding="utf-8").read()
+                content = open(os.path.join(mod_pages_dir, fname), encoding="utf-8").read() if include_content else ""
                 entry = {"id": pid, "title": title, "content": content, "filePaths": [], "importance": importance, "relatedPages": []}
                 all_pages.append(entry)
-                generated_pages[pid] = entry
+                if include_content:
+                    generated_pages[pid] = entry
 
             # Build sub-sections from module manifest if available
             mod_sections = (mod_manifest.get("wiki_structure") or {}).get("sections") or []
@@ -1180,6 +1195,96 @@ def read_full_wiki_multi(
         "multi_module": True,
         "file_filters": load_file_filters(owner, repo, repo_type, language, branch, subfolder),
     }
+
+
+def read_wiki_bootstrap(
+    owner: str, repo: str, repo_type: str, language: str,
+    branch: Optional[str] = None, subfolder: str = "",
+    initial_page_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """U14e structure-first bootstrap: the full navigation model WITHOUT page
+    bodies, plus ONE initial page's content, a revision signature and a
+    completeness verdict — so the repo page renders in one small round-trip
+    instead of downloading every page (9.5MB for a 217-page wiki).
+
+    Completeness: every page id DECLARED by a module manifest exists on disk
+    (partial generations declare more than they have). The structure itself
+    is disk-derived, so structure pages always exist.
+    """
+    base = read_full_wiki_multi(owner, repo, repo_type, language, branch,
+                                subfolder, include_content=False)
+    if not base:
+        return None
+    storage_dir = get_storage_dir(owner, repo, repo_type, language, branch, subfolder)
+
+    # Revision: generation timestamp + FAQ revision (same synthesis as the
+    # skill lookup surface — FAQ-only changes must move the signature).
+    revision = None
+    gen_path = os.path.join(storage_dir, "generation.yaml")
+    if os.path.isfile(gen_path):
+        try:
+            import yaml
+            gen = yaml.safe_load(open(gen_path, encoding="utf-8")) or {}
+            generated_at = (gen.get("git") or {}).get("generated_at")
+            faq_rev = (gen.get("faq") or {}).get("revision")
+            revision = (f"{generated_at or ''}+faq:{faq_rev}"
+                        if faq_rev else generated_at)
+        except Exception:
+            revision = None
+
+    # Completeness: manifest-declared page ids vs disk.
+    is_complete = True
+    modules_dir = os.path.join(storage_dir, "modules")
+    if os.path.isdir(modules_dir):
+        import json as _json
+        for mod in sorted(os.listdir(modules_dir)):
+            mpath = os.path.join(modules_dir, mod, "manifest.json")
+            pdir = os.path.join(modules_dir, mod, "pages")
+            if not os.path.isfile(mpath):
+                continue
+            try:
+                manifest = _json.load(open(mpath, encoding="utf-8"))
+            except Exception:
+                continue
+            declared = [p.get("id") for p in
+                        (manifest.get("wiki_structure") or {}).get("pages", [])
+                        if p.get("id")]
+            for pid in declared:
+                stem = pid[len("__repo__"):] if pid.startswith("__repo__") else pid
+                if not os.path.isfile(os.path.join(pdir, f"{stem}.md")):
+                    is_complete = False
+                    break
+            if not is_complete:
+                break
+    pages = (base.get("wiki_structure") or {}).get("pages", [])
+    if not pages:
+        is_complete = False
+
+    # Initial page content: the requested id, else the first structure page.
+    # The requested id is QUERY-CONTROLLED: honor it only when it exactly
+    # matches a structure page id — anything else (unknown ids, ../ traversal
+    # attempts) falls back to the first page instead of reaching the resolver.
+    initial_page = None
+    structure_ids = {p["id"] for p in pages if p.get("id")}
+    want = (initial_page_id if initial_page_id in structure_ids
+            else (pages[0]["id"] if pages else None))
+    if want:
+        ppath = _resolve_multi_page_path(storage_dir, want)
+        if ppath and os.path.isfile(ppath):
+            try:
+                initial_page = {"id": want,
+                                "content": open(ppath, encoding="utf-8").read()}
+            except OSError:
+                initial_page = None
+
+    base.pop("generated_pages", None)
+    base.update({
+        "revision": revision,
+        "is_complete": is_complete,
+        "completed_page_ids": [p["id"] for p in pages],
+        "initial_page": initial_page,
+    })
+    return base
 
 
 def read_full_wiki(

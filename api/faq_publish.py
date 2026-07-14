@@ -604,11 +604,12 @@ def _render_rankings(rows: list, cfg: FaqConfig) -> str:
         if not ranked:
             out += ["_No published FAQs in this window yet._", ""]
             continue
-        out += ["| # | Question | Score | Page |", "|---|---|---:|---|"]
+        # U16 (codex review): the question itself is the link — a raw slug
+        # column wrapped badly in the reader and added no information.
+        out += ["| # | Question | Score |", "|---|---|---:|"]
         for i, r in enumerate(ranked, 1):
             q = r["canonical"].replace("|", "\\|")
-            out.append(f"| {i} | {q} | {round(r[col], 1)} | "
-                       f"[{r['slug']}](./{r['slug']}.md) |")
+            out.append(f"| {i} | [{q}](./{r['slug']}.md) | {round(r[col], 1)} |")
         out.append("")
     hot_latent = sorted((r for r in latent if (r["score_7d"] or 0) > 0
                          or (r["score_30d"] or 0) > 0),
