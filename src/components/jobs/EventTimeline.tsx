@@ -7,11 +7,11 @@ import { RelativeTime } from './RelativeTime';
 
 
 const KIND_CLASSES: Record<JobEvent['kind'], string> = {
-  transition: 'bg-blue-50 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300 border-blue-200 dark:border-blue-800',
-  progress:   'bg-gray-50 text-gray-700 dark:bg-gray-800/50 dark:text-gray-300 border-gray-200 dark:border-gray-700',
-  rollback:   'bg-amber-50 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300 border-amber-200 dark:border-amber-800',
-  error:      'bg-red-50 text-red-800 dark:bg-red-900/30 dark:text-red-300 border-red-200 dark:border-red-800',
-  step:       'bg-gray-50 text-gray-700 dark:bg-gray-800/50 dark:text-gray-300 border-gray-200 dark:border-gray-700',
+  transition: 'bg-[color:var(--info-soft)] text-[color:var(--info-fg)] border-[color:var(--info)]',
+  progress:   'bg-[color:var(--surface-2)] text-[color:var(--text-default)] border-[color:var(--border-subtle)]',
+  rollback:   'bg-[color:var(--warning-soft)] text-[color:var(--warning-fg)] border-[color:var(--warning)]',
+  error:      'bg-[color:var(--danger-soft)] text-[color:var(--danger-fg)] border-[color:var(--danger)]',
+  step:       'bg-[color:var(--surface-2)] text-[color:var(--text-default)] border-[color:var(--border-subtle)]',
 };
 
 
@@ -45,14 +45,14 @@ export function EventTimeline({ jobId }: EventTimelineProps) {
   if (!jobId) return null;
   if (isLoading && !data) {
     return (
-      <div data-testid="events-loading" className="text-sm text-gray-500">
+      <div data-testid="events-loading" className="text-sm text-[color:var(--text-muted)]">
         Loading events…
       </div>
     );
   }
   if (error) {
     return (
-      <div data-testid="events-error" className="text-sm text-red-600 dark:text-red-400">
+      <div data-testid="events-error" className="text-sm text-[color:var(--danger-fg)]">
         Couldn&apos;t load events: {error}
       </div>
     );
@@ -60,7 +60,7 @@ export function EventTimeline({ jobId }: EventTimelineProps) {
   const events = data ?? [];
   if (events.length === 0) {
     return (
-      <div data-testid="events-empty" className="text-sm text-gray-500">
+      <div data-testid="events-empty" className="text-sm text-[color:var(--text-muted)]">
         No events recorded yet.
       </div>
     );
@@ -85,7 +85,7 @@ export function EventTimeline({ jobId }: EventTimelineProps) {
             {ev.kind}
           </span>
           <span className="flex-1">{summarizeEvent(ev)}</span>
-          <span className="text-gray-500 shrink-0">
+          <span className="text-[color:var(--text-muted)] shrink-0">
             <RelativeTime iso={ev.ts} />
           </span>
         </li>

@@ -30,9 +30,9 @@ function computeStatus(text: string, fileText: string, used: string | null): Sta
 }
 
 const toneClass: Record<Status['tone'], string> = {
-  ok: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
-  warn: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
-  muted: 'bg-[var(--background)] text-[var(--muted)] border-[var(--border-color)]',
+  ok: 'bg-[color:var(--success-soft)] text-[color:var(--success-fg)] border-[color:var(--success)]/30',
+  warn: 'bg-[color:var(--warning-soft)] text-[color:var(--warning-fg)] border-[color:var(--warning)]/30',
+  muted: 'bg-[color:var(--surface-2)] text-[color:var(--text-muted)] border-[color:var(--border-subtle)]',
 };
 
 type DiffMark = 'same' | 'add' | 'del';
@@ -77,8 +77,8 @@ function diffLines(a: string, b: string): { left: DiffLine[]; right: DiffLine[] 
 
 const markBg: Record<DiffMark, string> = {
   same: '',
-  add: 'bg-emerald-500/15',
-  del: 'bg-rose-500/15',
+  add: 'bg-[color:var(--success-soft)]',
+  del: 'bg-[color:var(--danger-soft)]',
 };
 
 const GuidanceModal: React.FC<GuidanceModalProps> = ({
@@ -136,8 +136,8 @@ const GuidanceModal: React.FC<GuidanceModalProps> = ({
       onClick={() => setTab(id)}
       className={`px-3 py-1.5 text-xs rounded-md border transition-colors ${
         tab === id
-          ? 'bg-[var(--accent-primary)]/15 text-[var(--accent-primary)] border-[var(--accent-primary)]/30'
-          : 'bg-[var(--background)] text-[var(--foreground)] border-[var(--border-color)] hover:bg-[var(--background)]/80'
+          ? 'bg-[color:var(--accent)]/15 text-[color:var(--accent-fg)] border-[color:var(--accent)]/30'
+          : 'bg-[color:var(--surface-2)] text-[color:var(--text-default)] border-[color:var(--border-subtle)] hover:bg-[color:var(--surface-2)]/80'
       }`}
     >
       {label}
@@ -149,11 +149,11 @@ const GuidanceModal: React.FC<GuidanceModalProps> = ({
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm"
       onClick={(e) => { if (e.target === e.currentTarget && !busy) onClose(); }}
     >
-      <div className="bg-[var(--card-bg)] border border-[var(--border-color)] rounded-lg shadow-xl w-full max-w-[1100px] max-h-[90vh] flex flex-col">
-        <div className="flex items-center justify-between px-5 py-3 border-b border-[var(--border-color)]">
+      <div className="bg-[color:var(--surface-1)] border border-[color:var(--border-subtle)] rounded-lg shadow-xl w-full max-w-[1100px] max-h-[90vh] flex flex-col">
+        <div className="flex items-center justify-between px-5 py-3 border-b border-[color:var(--border-subtle)]">
           <div>
-            <h3 className="text-lg font-bold text-[var(--foreground)] font-serif">User Guidance</h3>
-            <p className="text-xs text-[var(--muted)] mt-0.5">
+            <h3 className="text-lg font-bold text-[color:var(--text-strong)]">User Guidance</h3>
+            <p className="text-xs text-[color:var(--text-muted)] mt-0.5">
               Repository-specific instructions appended to every LLM prompt during context generation.
             </p>
           </div>
@@ -161,19 +161,19 @@ const GuidanceModal: React.FC<GuidanceModalProps> = ({
             type="button"
             onClick={onClose}
             disabled={busy}
-            className="text-[var(--muted)] hover:text-[var(--foreground)] disabled:opacity-40 p-1"
+            className="text-[color:var(--text-muted)] hover:text-[color:var(--text-default)] disabled:opacity-40 p-1"
             title="Close"
           >
             <FaTimes />
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 px-5 py-2 border-b border-[var(--border-color)] text-xs">
+        <div className="flex flex-wrap items-center gap-3 px-5 py-2 border-b border-[color:var(--border-subtle)] text-xs">
           <span className={`px-2 py-1 rounded-full border ${toneClass[status.tone]}`}>
             {status.label}
           </span>
           {guidancePath && (
-            <span className="text-[var(--muted)] font-mono truncate" title={guidancePath}>
+            <span className="text-[color:var(--text-muted)] font-mono truncate" title={guidancePath}>
               {guidancePath}
             </span>
           )}
@@ -192,25 +192,25 @@ const GuidanceModal: React.FC<GuidanceModalProps> = ({
               spellCheck={false}
               disabled={busy}
               placeholder="Describe this repo for the LLM: architecture, domain terms, what to emphasize, what to ignore. Markdown supported."
-              className="w-full min-h-[55vh] p-4 font-mono text-sm leading-relaxed border border-[var(--border-color)] rounded-md bg-[var(--background)] text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] focus:ring-1 focus:ring-[var(--accent-primary)] resize-y disabled:opacity-60"
+              className="w-full min-h-[55vh] p-4 font-mono text-sm leading-relaxed border border-[color:var(--border-subtle)] rounded-md bg-[color:var(--surface-2)] text-[color:var(--text-default)] focus:outline-none focus:border-[color:var(--accent)] focus:ring-1 focus:ring-[color:var(--focus-ring)] resize-y disabled:opacity-60"
             />
           )}
 
           {tab === 'preview' && (
-            <div className="min-h-[55vh] p-4 border border-[var(--border-color)] rounded-md bg-[var(--background)]">
+            <div className="min-h-[55vh] p-4 border border-[color:var(--border-subtle)] rounded-md bg-[color:var(--surface-2)]">
               {guidanceText.trim() ? (
                 <div className="prose prose-sm md:prose-base max-w-none">
                   <Markdown content={guidanceText} />
                 </div>
               ) : (
-                <p className="text-[var(--muted)] text-sm italic">Nothing to preview — guidance is empty.</p>
+                <p className="text-[color:var(--text-muted)] text-sm italic">Nothing to preview — guidance is empty.</p>
               )}
             </div>
           )}
 
           {tab === 'compare' && diff && (
             <div>
-              <div className="grid grid-cols-2 gap-3 text-xs text-[var(--muted)] mb-2">
+              <div className="grid grid-cols-2 gap-3 text-xs text-[color:var(--text-muted)] mb-2">
                 <div className="flex items-center justify-between">
                   <span>In effect (frozen in current context)</span>
                   <span className="font-mono">{(guidanceUsed ?? '').length} chars</span>
@@ -221,20 +221,20 @@ const GuidanceModal: React.FC<GuidanceModalProps> = ({
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-3">
-                <pre className="min-h-[55vh] max-h-[70vh] overflow-auto p-3 border border-[var(--border-color)] rounded-md bg-[var(--background)] font-mono text-xs leading-relaxed">
+                <pre className="min-h-[55vh] max-h-[70vh] overflow-auto p-3 border border-[color:var(--border-subtle)] rounded-md bg-[color:var(--surface-2)] font-mono text-xs leading-relaxed">
                   {diff.left.map((l, idx) => (
                     <div key={idx} className={`${markBg[l.mark]} whitespace-pre-wrap`}>
-                      <span className="inline-block w-4 text-[var(--muted)] select-none">
+                      <span className="inline-block w-4 text-[color:var(--text-muted)] select-none">
                         {l.mark === 'del' ? '−' : ' '}
                       </span>
                       {l.text || '\u00A0'}
                     </div>
                   ))}
                 </pre>
-                <pre className="min-h-[55vh] max-h-[70vh] overflow-auto p-3 border border-[var(--border-color)] rounded-md bg-[var(--background)] font-mono text-xs leading-relaxed">
+                <pre className="min-h-[55vh] max-h-[70vh] overflow-auto p-3 border border-[color:var(--border-subtle)] rounded-md bg-[color:var(--surface-2)] font-mono text-xs leading-relaxed">
                   {diff.right.map((l, idx) => (
                     <div key={idx} className={`${markBg[l.mark]} whitespace-pre-wrap`}>
-                      <span className="inline-block w-4 text-[var(--muted)] select-none">
+                      <span className="inline-block w-4 text-[color:var(--text-muted)] select-none">
                         {l.mark === 'add' ? '+' : ' '}
                       </span>
                       {l.text || '\u00A0'}
@@ -243,7 +243,7 @@ const GuidanceModal: React.FC<GuidanceModalProps> = ({
                 </pre>
               </div>
               {guidanceUsed === null && (
-                <p className="mt-2 text-xs text-[var(--muted)] italic">
+                <p className="mt-2 text-xs text-[color:var(--text-muted)] italic">
                   No frozen guidance in the current context yet — everything you see on the right will be new.
                 </p>
               )}
@@ -251,12 +251,12 @@ const GuidanceModal: React.FC<GuidanceModalProps> = ({
           )}
         </div>
 
-        <div className="flex flex-wrap gap-2 justify-end px-5 py-3 border-t border-[var(--border-color)]">
+        <div className="flex flex-wrap gap-2 justify-end px-5 py-3 border-t border-[color:var(--border-subtle)]">
           <button
             type="button"
             onClick={handleRevert}
             disabled={!dirty || busy}
-            className="flex items-center gap-2 text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 disabled:opacity-40 disabled:cursor-not-allowed border border-[var(--border-color)] transition-colors"
+            className="flex items-center gap-2 text-xs px-3 py-2 bg-[color:var(--surface-2)] text-[color:var(--text-default)] rounded-md hover:bg-[color:var(--surface-2)]/80 disabled:opacity-40 disabled:cursor-not-allowed border border-[color:var(--border-subtle)] transition-colors"
           >
             <FaUndo /> Revert
           </button>
@@ -264,7 +264,7 @@ const GuidanceModal: React.FC<GuidanceModalProps> = ({
             type="button"
             onClick={onSave}
             disabled={!dirty || busy}
-            className="flex items-center gap-2 text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 disabled:opacity-40 disabled:cursor-not-allowed border border-[var(--border-color)] transition-colors"
+            className="flex items-center gap-2 text-xs px-3 py-2 bg-[color:var(--surface-2)] text-[color:var(--text-default)] rounded-md hover:bg-[color:var(--surface-2)]/80 disabled:opacity-40 disabled:cursor-not-allowed border border-[color:var(--border-subtle)] transition-colors"
           >
             <FaSave /> Save to file
           </button>
@@ -272,7 +272,7 @@ const GuidanceModal: React.FC<GuidanceModalProps> = ({
             type="button"
             onClick={handleRegenerate}
             disabled={busy}
-            className="btn-japanese flex items-center gap-2 text-xs px-3 py-2 rounded-md disabled:opacity-40 disabled:cursor-not-allowed"
+            className="flex items-center gap-2 text-xs px-3 py-2 rounded-md bg-[color:var(--accent)] text-[color:var(--on-accent)] hover:bg-[color:var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
           >
             <FaSync className={regenerating ? 'animate-spin' : ''} />
             {regenerating ? 'Regenerating…' : 'Save & Regenerate'}

@@ -105,13 +105,13 @@ export function CronInput({
         className={
           'w-full font-mono text-sm px-2 py-1 rounded border bg-transparent ' +
           (isInvalid
-            ? 'border-red-400 dark:border-red-600 focus:outline-red-500'
-            : 'border-gray-300 dark:border-gray-600 focus:outline-blue-500')
+            ? 'border-[color:var(--danger)] focus:outline-[color:var(--danger)]'
+            : 'border-[color:var(--border-default)] focus:outline-[color:var(--focus-ring)]')
         }
       />
       <div
         data-testid="cron-preview"
-        className="text-xs text-gray-600 dark:text-gray-400 min-h-[1.25em]"
+        className="text-xs text-[color:var(--text-muted)] min-h-[1.25em]"
       >
         {pending && '…'}
         {!pending && preview && preview.valid && (
@@ -128,7 +128,7 @@ export function CronInput({
           </>
         )}
         {!pending && preview && !preview.valid && (
-          <span data-testid="cron-error" className="text-red-600 dark:text-red-400">
+          <span data-testid="cron-error" className="text-[color:var(--danger-fg)]">
             {preview.error || 'invalid cron expression'}
           </span>
         )}

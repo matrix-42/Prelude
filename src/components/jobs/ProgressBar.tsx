@@ -16,10 +16,10 @@ export function ProgressBar({
       aria-valuemin={0}
       aria-valuemax={100}
       aria-label={label ?? 'progress'}
-      className="w-full h-1.5 bg-gray-200 dark:bg-gray-700 rounded overflow-hidden"
+      className="w-full h-1.5 bg-[color:var(--surface-3)] rounded overflow-hidden"
     >
       <div
-        className="h-full bg-blue-500 transition-all duration-300"
+        className="h-full bg-[color:var(--accent)] transition-all duration-300"
         style={{ width: `${valueNow}%` }}
       />
     </div>

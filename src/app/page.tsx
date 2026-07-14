@@ -1,842 +1,375 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
-import { useRouter } from 'next/navigation';
-import { FaBookOpen, FaDownload, FaTimes } from 'react-icons/fa';
-import Mermaid from '../components/Mermaid';
-import ProcessedProjects from '@/components/ProcessedProjects';
-import { extractUrlPath, extractUrlDomain } from '@/utils/urlDecoder';
-import { useProcessedProjects } from '@/hooks/useProcessedProjects';
+/**
+ * / — Home (U16/U17/U21, 2026-07-13). SMALL and POSITIVE-ONLY by explicit
+ * user decision. The ALWAYS-OPEN onboarding form is the centered focal
+ * point; directly below it a two-column row pairs "Recent contexts" (left)
+ * with a "Latest" list of good-news facts (right, non-clickable), and a
+ * full-width "Recently-asked questions" block sits underneath. /new is
+ * DELETED outright; every entry point goes to /, ?repo=<input> prefills.
+ *
+ * NO failures, warnings, or attention lists here — ever (user: "首页应该
+ * 放正向的、positive 的、好看的东西"). Operational detail lives in
+ * /activity, /schedules, /stats; management in /contexts.
+ *
+ * Data: /api/home/feed (ungated positive projection; fails open to empty)
+ * + the shared contexts listing. Facts are never fabricated: unmappable or
+ * unphrasable events are dropped, and the inventory truth ("N contexts · M
+ * pages ready") always anchors the Latest list as its last row.
+ */
+import { Suspense, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
+import {
+  FaBitbucket,
+  FaBookOpen,
+  FaFolder,
+  FaGitAlt,
+  FaGithub,
+  FaGitlab,
+} from 'react-icons/fa';
 
-import { useLanguage } from '@/contexts/LanguageContext';
+import AddContextForm from '@/components/onboarding/AddContextForm';
+import { useContexts } from '@/components/ContextsProvider';
+import { contextHref, type ProjectContext } from '@/lib/contexts';
+import { platformOf } from '@/lib/platform';
+import { RelativeTime } from '@/components/jobs/RelativeTime';
 
-// Define the demo mermaid charts outside the component
-const DEMO_FLOW_CHART = `graph TD
-  A[Code Repository] --> B[Prelude]
-  B --> C[Architecture Diagrams]
-  B --> D[Component Relationships]
-  B --> E[Data Flow]
-  B --> F[Process Workflows]
+interface FeedItem {
+  kind: string;
+  repo_key: string | null;
+  at: string | null;
+  count: number | null;
+}
+interface FeedQuestion {
+  repo_key: string;
+  question: string;
+  last_asked_at: string;
+  page_id: string;
+}
+interface HomeFeed {
+  news: FeedItem[];
+  recent_questions: FeedQuestion[];
+}
 
-  style A fill:#f9d3a9,stroke:#d86c1f
-  style B fill:#d4a9f9,stroke:#6c1fd8
-  style C fill:#a9f9d3,stroke:#1fd86c
-  style D fill:#a9d3f9,stroke:#1f6cd8
-  style E fill:#f9a9d3,stroke:#d81f6c
-  style F fill:#d3f9a9,stroke:#6cd81f`;
+function PlatformIcon({ k }: { k: string }) {
+  if (k === 'github') return <FaGithub className="size-3.5 shrink-0" aria-hidden />;
+  if (k === 'gitlab') return <FaGitlab className="size-3.5 shrink-0" aria-hidden />;
+  if (k === 'bitbucket') return <FaBitbucket className="size-3.5 shrink-0" aria-hidden />;
+  if (k === 'local') return <FaFolder className="size-3.5 shrink-0" aria-hidden />;
+  return <FaGitAlt className="size-3.5 shrink-0" aria-hidden />;
+}
 
-const DEMO_SEQUENCE_CHART = `sequenceDiagram
-  participant User
-  participant Prelude
-  participant GitHub
+/** One Latest-list line of copy for a positive feed item. Returns null for
+ *  items that cannot be phrased truthfully (e.g. an unknown context). */
+function newsCopy(n: FeedItem, byKey: Map<string, ProjectContext>): string | null {
+  const repo = n.repo_key ? byKey.get(n.repo_key)?.repo : undefined;
+  switch (n.kind) {
+    case 'context_refreshed':
+      if (!repo) return null;
+      // count === 0 is the no_change outcome — a check, not an update.
+      if (n.count === 0) return `Prelude checked ${repo} · already current`;
+      return `Prelude refreshed ${repo}${n.count ? ` · ${n.count} pages updated` : ''}`;
+    case 'context_generated':
+      if (!repo) return null;
+      return `Prelude generated the ${repo} wiki${n.count ? ` · ${n.count} pages` : ''}`;
+    case 'commits_incorporated':
+      if (!repo) return null;
+      return `${repo} incorporated ${n.count ?? 'new'} commit${n.count === 1 ? '' : 's'}`;
+    case 'conflict_resolved':
+      return repo ? `Prelude fixed a reported issue in ${repo}` : 'Prelude fixed a reported issue';
+    case 'skill_downloaded':
+      return repo ? `Prelude skill downloaded for ${repo}` : 'Prelude skill downloaded';
+    default:
+      return null;
+  }
+}
 
-  User->>Prelude: Enter repository URL
-  Prelude->>GitHub: Request repository data
-  GitHub-->>Prelude: Return repository data
-  Prelude->>Prelude: Process and analyze code
-  Prelude-->>User: Display context with diagrams
+interface LatestItem { text: string; at: string | null }
 
-  %% Add a note to make text more visible
-  Note over User,GitHub: Prelude supports sequence diagrams for visualizing interactions`;
+/** Importance ranking for the Latest list: the newest event of each kind is
+ *  taken first in this order, so every distinct good-news kind is represented
+ *  before we backfill remaining slots with additional recent events. */
+const LATEST_IMPORTANCE = [
+  'conflict_resolved',
+  'context_refreshed',
+  'context_generated',
+  'commits_incorporated',
+  'skill_downloaded',
+] as const;
 
-export default function Home() {
+/** Build the Latest list (codex spec, U21; U55/U56: no inventory row, cap 4):
+ *  rank truthful candidate events by importance class, take the newest of EACH
+ *  kind first, backfill remaining slots with the next most-recent events
+ *  (deduping identical kind+repo pairs), render newest-first. Returns ≤4. */
+function buildLatest(
+  news: FeedItem[], byKey: Map<string, ProjectContext>,
+): LatestItem[] {
+  type Cand = { n: FeedItem; text: string };
+  const candidates: Cand[] = news
+    .map((n) => ({ n, text: newsCopy(n, byKey) }))
+    .filter((c): c is Cand => !!c.text);
+
+  const pairKey = (n: FeedItem) => `${n.kind}::${n.repo_key ?? ''}`;
+  const newer = (a: FeedItem, b: FeedItem) => (a.at ?? '') > (b.at ?? '');
+
+  // U55: no inventory anchor row — events only. U56: cap 4.
+  const eventCap = 4;
+
+  const picked: Cand[] = [];
+  const used = new Set<string>();
+
+  // Phase A — newest event of EACH kind, in importance order.
+  for (const kind of LATEST_IMPORTANCE) {
+    if (picked.length >= eventCap) break;
+    const ofKind = candidates.filter((c) => c.n.kind === kind);
+    if (ofKind.length === 0) continue;
+    const newest = ofKind.reduce((best, c) => (newer(c.n, best.n) ? c : best));
+    picked.push(newest);
+    used.add(pairKey(newest.n));
+  }
+
+  // Phase B — backfill with the next most-recent events, deduped by kind+repo.
+  const rest = candidates
+    .filter((c) => !used.has(pairKey(c.n)))
+    .sort((a, b) => (newer(a.n, b.n) ? -1 : 1));
+  for (const c of rest) {
+    if (picked.length >= eventCap) break;
+    if (used.has(pairKey(c.n))) continue;
+    picked.push(c);
+    used.add(pairKey(c.n));
+  }
+
+  const items: LatestItem[] = picked
+    .sort((a, b) => (newer(a.n, b.n) ? -1 : 1))
+    .map((c) => ({ text: c.text, at: c.n.at }));
+
+  return items;
+}
+
+/** U20-7: a ROW, not a card — the sidebar already renders cards, so the
+ *  home's recent list stays light: identity + one positive activity note. */
+function RecentRow({ c, activity }: { c: ProjectContext; activity?: FeedItem }) {
+  const sub = (c.subfolder ?? '').trim();
+  return (
+    <Link
+      href={contextHref(c)}
+      className="flex min-w-0 items-baseline gap-2 rounded-md px-2 py-1.5 transition-colors hover:bg-[color:var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--focus-ring)]/50"
+      data-testid="home-recent-context"
+    >
+      <span className="flex min-w-0 items-center gap-1.5 text-[color:var(--accent-fg)]">
+        <PlatformIcon k={platformOf(c.repo_type, c.repo_url).key} />
+        <span className="truncate text-sm font-semibold">{c.repo}</span>
+      </span>
+      <span className="truncate text-[12px] text-[color:var(--text-default)]">
+        {c.branch ?? ''}{sub ? ` · /${sub}` : ''}
+      </span>
+      <span className="ml-auto shrink-0 truncate text-[12px] text-[color:var(--success-fg)]">
+        {activity && activity.at ? (
+          <>
+            {activity.kind === 'context_refreshed' && <>Updated <RelativeTime iso={activity.at} /></>}
+            {activity.kind === 'context_generated' && <>Generated <RelativeTime iso={activity.at} /></>}
+            {activity.kind === 'commits_incorporated' && <>Commits in <RelativeTime iso={activity.at} /></>}
+            {activity.kind === 'conflict_resolved' && <>Issue fixed <RelativeTime iso={activity.at} /></>}
+            {activity.kind === 'skill_downloaded' && <>Skill synced <RelativeTime iso={activity.at} /></>}
+          </>
+        ) : c.git?.commit_date ? (
+          <span className="text-muted-foreground">committed <RelativeTime iso={c.git.commit_date} /></span>
+        ) : (
+          <span className="text-muted-foreground">ready</span>
+        )}
+      </span>
+    </Link>
+  );
+}
+
+function HomeInner() {
   const router = useRouter();
-  const { language, messages } = useLanguage();
-  const { projects, isLoading: projectsLoading } = useProcessedProjects();
+  const searchParams = useSearchParams();
+  const { contexts } = useContexts();
+  const [feed, setFeed] = useState<HomeFeed | null>(null);
 
-  // Create a simple translation function
-  const t = (key: string, params: Record<string, string | number> = {}): string => {
-    // Split the key by dots to access nested properties
-    const keys = key.split('.');
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let value: any = messages;
+  // U17: ONE home state — the onboarding form is ALWAYS open as the focal
+  // point (no collapsed row, no ?add= toggle; returning from a context and
+  // clicking "Add new context" land on the IDENTICAL page). ?repo= prefills.
+  const initialRepo = searchParams.get('repo') ?? '';
 
-    // Navigate through the nested properties
-    for (const k of keys) {
-      if (value && typeof value === 'object' && k in value) {
-        value = value[k];
-      } else {
-        // Return the key if the translation is not found
-        return key;
-      }
-    }
-
-    // If the value is a string, replace parameters
-    if (typeof value === 'string') {
-      return Object.entries(params).reduce((acc: string, [paramKey, paramValue]) => {
-        return acc.replace(`{${paramKey}}`, String(paramValue));
-      }, value);
-    }
-
-    // Return the key if the value is not a string
-    return key;
-  };
-
-  const [repositoryInput, setRepositoryInput] = useState('');
-
-  // Existing-wiki filter prefill is handled branch-aware by the collision
-  // probe effect below (it already fetches /api/wiki_cache?branch=). The old
-  // branchless loadFiltersFromBackend path was dead (400) and was removed.
-  const handleRepositoryInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    setRepositoryInput(e.target.value);
-  };
-
-  const [excludedDirs, setExcludedDirs] = useState('');
-  const [excludedFiles, setExcludedFiles] = useState('');
-  const [includedDirs, setIncludedDirs] = useState('');
-  const [includedFiles, setIncludedFiles] = useState('');
-  // ConfigurationModal (the old landing-page settings dialog) was removed
-  // as dead code (2026-07-09): its open-trigger disappeared in 2cc87c7
-  // ("Navigate directly — GenerationModal on the repo page handles all
-  // settings"), leaving the modal and the states only it could set —
-  // guidance, selectedPlatform, branch, accessToken, selectedLanguage —
-  // permanently at their defaults. The platform now comes from the parsed
-  // repo URL (see apiType below); everything else lives in the repo page's
-  // Generate Context modal.
-  // Subfolder (subfolder-scoped wikis) is an ONBOARD-ONLY identity dimension,
-  // but it is chosen on the REPO PAGE's Generate Context modal — NOT here. The
-  // landing form always onboards the WHOLE repo, so no `subfolder` param ever
-  // appears in a landing URL or request body (byte-identical to the
-  // pre-feature flow). The user scopes to a subfolder after navigating to the
-  // repo page.
-  const [error, setError] = useState<string | null>(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  // Generic (repo-unbound) skill download — moved out of the hidden Settings
-  // gear to a prominent home button (user decision 2026-07-10). Server URL
-  // defaults to the origin the browser reached (single-ingress: correct by
-  // construction) and is editable in the modal.
-  const [skillModalOpen, setSkillModalOpen] = useState(false);
-  const [skillServerUrl, setSkillServerUrl] = useState('');
-  // Mirrors api.py _validate_skill_server_url (baked into a bash config.env).
-  const skillUrlValid =
-    skillServerUrl.trim().length <= 500 &&
-    /^https?:\/\/[A-Za-z0-9._~%\-:/\[\]]+$/.test(skillServerUrl.trim());
-  // Existing-wiki detection: when the user-typed URL resolves to an
-  // already-onboarded (repo, default-branch) pair, surface a "fork"
-  // affordance with TWO actions: open the existing wiki, OR onboard
-  // another branch (navigates with `?intent=generate` so the regen
-  // modal opens with focus in the Branch field). Per codex review:
-  // collision is a FORK, not a rejection — we don't disable the
-  // main Generate button; we just stop auto-navigation and surface
-  // the two paths.
-  const [existingWiki, setExistingWiki] = useState<{
-    owner: string;
-    repo: string;
-    repoType: string;
-    branch: string;
-    repoUrl: string | null;
-    localPath: string | null;
-  } | null>(null);
-  const existingProbeRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    // Debounce so we don't probe on every keystroke.
-    if (existingProbeRef.current) clearTimeout(existingProbeRef.current);
-    setExistingWiki(null);
-    // Cancellation guard: an in-flight probe for an OLD scope (or repo URL,
-    // branch, language…) can resolve AFTER a newer probe has started and
-    // clobber the newer result with stale data. The cleanup below flips
-    // `cancelled` so a superseded probe writes NOTHING.
     let cancelled = false;
-    const input = repositoryInput.trim();
-    if (!input) return;
-    const parsed = parseRepositoryInput(input);
-    if (!parsed) return;
-    // The landing always onboards the WHOLE repo, so the collision probe
-    // checks the whole-repo identity (repo, default branch) only. Subfolder
-    // scoping is chosen on the repo page's Generate Context modal.
-    existingProbeRef.current = setTimeout(async () => {
+    (async () => {
       try {
-        // Step 1: resolve canonical branch + 5-part repo_key. Platform is
-        // detected from the URL's domain by parseRepositoryInput; unknown
-        // self-hosted domains ('web') fall back to github — matching every
-        // identity onboarded while the dead settings modal pinned the
-        // platform to its 'github' default.
-        const apiType = parsed.type === 'web' ? 'github' : parsed.type;
-        const probe = await fetch('/api/branch/canonical', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            repo_type: apiType,
-            owner: parsed.owner,
-            repo: parsed.repo,
-            language,
-            branch: null,  // probe the DEFAULT only
-            repo_url: parsed.localPath ? null : input,
-            local_path: parsed.localPath || null,
-            // No token on the landing page (modal-first onboarding): the
-            // token is entered in the repo page's Generate Context modal.
-            token: null,
-          }),
-        });
-        if (!probe.ok) return; // private repo / unreachable — no notice
-        const { branch: defBranch } = await probe.json();
-        if (!defBranch) return;
-        // Step 2: does a wiki exist for that (repo, default branch) identity?
-        const sp = new URLSearchParams({
-          owner: parsed.owner, repo: parsed.repo,
-          repo_type: apiType, language,
-          branch: defBranch,
-        });
-        const cache = await fetch(`/api/wiki_cache?${sp.toString()}`);
-        if (!cache.ok) return;
-        const body = await cache.json();
-        if (body && body.wiki_structure) {
-          // Superseded by a newer probe while we awaited → write nothing.
-          if (cancelled) return;
-          setExistingWiki({
-            owner: parsed.owner, repo: parsed.repo, repoType: apiType,
-            branch: defBranch,
-            repoUrl: parsed.localPath ? null : input,
-            localPath: parsed.localPath || null,
-          });
-          // Prefill the Exclude/Include fields from the existing wiki's saved
-          // filters (branch-aware — reuses this probe's cache fetch; the old
-          // loadFiltersFromBackend path was dead because /api/wiki_cache now
-          // requires a branch).
-          const ff = body.file_filters;
-          if (ff && !cancelled) {
-            setExcludedDirs(ff.excluded_dirs ?? '');
-            setExcludedFiles(ff.excluded_files ?? '');
-            setIncludedDirs(ff.included_dirs ?? '');
-            setIncludedFiles(ff.included_files ?? '');
-          }
-        }
-      } catch { /* network — no notice */ }
-    }, 400);
-    return () => {
-      // Flip the guard FIRST so any in-flight async probe from this effect
-      // run aborts before its state writes, then clear the debounce timer.
-      cancelled = true;
-      if (existingProbeRef.current) clearTimeout(existingProbeRef.current);
-    };
-    // Inputs that change the (repo, default-branch) identity probe.
-  }, [repositoryInput, language]);
-
-  /** Build the URL to view the existing wiki (no modal, just open it). */
-  const collisionForkHref = (): string => {
-    if (!existingWiki) return '/';
-    const p = new URLSearchParams({
-      type: existingWiki.repoType,
-      language,
-      branch: existingWiki.branch,
-    });
-    if (existingWiki.repoUrl) p.set('repo_url', encodeURIComponent(existingWiki.repoUrl));
-    if (existingWiki.localPath) p.set('local_path', encodeURIComponent(existingWiki.localPath));
-    return `/${existingWiki.owner}/${existingWiki.repo}?${p.toString()}`;
-  };
-  // When the user clicks "Onboard another branch", reveal an inline
-  // branch input rather than navigating to the existing wiki's page.
-  // The new branch is a brand-new wiki, so it should look like fresh
-  // onboarding — never surface the existing-branch wiki content.
-  const [pivotBranch, setPivotBranch] = useState<string>('');
-  const [pivotMode, setPivotMode] = useState<boolean>(false);
-
-  // Authentication state. NOTE: since modal-first onboarding (2cc87c7)
-  // there is no auth-code INPUT on the landing page — an auth-gated
-  // deployment enters the code in the repo page's Generate Context modal
-  // (the landing submit is blocked by validateAuthCode until then).
-  const [authRequired, setAuthRequired] = useState<boolean>(false);
-  const [authCode] = useState<string>('');
-  // Loading flag kept only for the fetch below (previously gated the
-  // dead modal's auth section).
-  const [, setIsAuthLoading] = useState<boolean>(true);
-
-  // Fetch authentication status on component mount
-  useEffect(() => {
-    const fetchAuthStatus = async () => {
-      try {
-        setIsAuthLoading(true);
-        const response = await fetch('/api/auth/status');
-        if (!response.ok) {
-          throw new Error(`HTTP error! status: ${response.status}`);
-        }
-        const data = await response.json();
-        setAuthRequired(data.auth_required);
-      } catch (err) {
-        console.error("Failed to fetch auth status:", err);
-        // Assuming auth is required if fetch fails to avoid blocking UI for safety
-        setAuthRequired(true);
-      } finally {
-        setIsAuthLoading(false);
-      }
-    };
-
-    fetchAuthStatus();
+        const r = await fetch('/api/home/feed');
+        if (r.ok && !cancelled) setFeed(await r.json());
+      } catch { /* positive-only page: silence is the failure mode */ }
+    })();
+    return () => { cancelled = true; };
   }, []);
 
-  // Parse repository URL/input and extract owner and repo
-  const parseRepositoryInput = (input: string): {
-    owner: string,
-    repo: string,
-    type: string,
-    fullPath?: string,
-    localPath?: string
-  } | null => {
-    input = input.trim();
+  const byKey = useMemo(() => {
+    const m = new Map<string, ProjectContext>();
+    for (const c of contexts) if (c.id) m.set(c.id, c);
+    return m;
+  }, [contexts]);
 
-    let owner = '', repo = '', type = 'github', fullPath;
-    let localPath: string | undefined;
+  const latest = useMemo(
+    () => buildLatest(feed?.news ?? [], byKey),
+    [feed, byKey]);
 
-    // Handle Windows absolute paths (e.g., C:\path\to\folder)
-    const windowsPathRegex = /^[a-zA-Z]:\\(?:[^\\/:*?"<>|\r\n]+\\)*[^\\/:*?"<>|\r\n]*$/;
-    const customGitRegex = /^(?:https?:\/\/)?([^\/]+)\/(.+?)\/([^\/]+)(?:\.git)?\/?$/;
-
-    if (windowsPathRegex.test(input)) {
-      type = 'local';
-      localPath = input;
-      repo = input.split('\\').pop() || 'local-repo';
-      owner = 'local';
+  // Latest positive event per context (feed is newest-first).
+  const activityByKey = useMemo(() => {
+    const m = new Map<string, FeedItem>();
+    for (const n of feed?.news ?? []) {
+      if (n.repo_key && !m.has(n.repo_key)) m.set(n.repo_key, n);
     }
-    // Handle Unix/Linux absolute paths (e.g., /path/to/folder)
-    else if (input.startsWith('/')) {
-      type = 'local';
-      localPath = input;
-      repo = input.split('/').filter(Boolean).pop() || 'local-repo';
-      owner = 'local';
-    }
-    else if (customGitRegex.test(input)) {
-      // Detect repository type based on domain
-      const domain = extractUrlDomain(input);
-      if (domain?.includes('github.com')) {
-        type = 'github';
-      } else if (domain?.includes('gitlab.com') || domain?.includes('gitlab.')) {
-        type = 'gitlab';
-      } else if (domain?.includes('bitbucket.org') || domain?.includes('bitbucket.')) {
-        type = 'bitbucket';
-      } else {
-        type = 'web'; // fallback for other git hosting services
-      }
+    return m;
+  }, [feed]);
 
-      fullPath = extractUrlPath(input)?.replace(/\.git$/, '');
-      const parts = fullPath?.split('/') ?? [];
-      if (parts.length >= 2) {
-        repo = parts[parts.length - 1] || '';
-        owner = parts[parts.length - 2] || '';
-      }
-    }
-    // Unsupported URL formats
-    else {
-      console.error('Unsupported URL format:', input);
-      return null;
-    }
+  const recent = useMemo(() => {
+    const ts = (c: ProjectContext) => {
+      const ev = c.id ? activityByKey.get(c.id) : undefined;
+      return ev?.at ?? (c.submittedAt ? new Date(c.submittedAt).toISOString() : '');
+    };
+    // U19: TWO cards only — the sidebar already lists every context; more
+    // here steals the show ("喧宾夺主").
+    return [...contexts].sort((a, b) => (ts(a) < ts(b) ? 1 : -1)).slice(0, 3);
+  }, [contexts, activityByKey]);
 
-    if (!owner || !repo) {
-      return null;
-    }
+  // Only questions whose context still exists — a deleted context's (or a
+  // stale store row's) question would render unlinked and unattributable.
+  const questions = (feed?.recent_questions ?? [])
+    .filter((q) => byKey.has(q.repo_key))
+    .slice(0, 8);
 
-    // Clean values
-    owner = owner.trim();
-    repo = repo.trim();
-
-    // Remove .git suffix if present
-    if (repo.endsWith('.git')) {
-      repo = repo.slice(0, -4);
-    }
-
-    return { owner, repo, type, fullPath, localPath };
-  };
-
-  const handleFormSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-
-    // The collision fork affordance is rendered inline; we don't need
-    // to block submit here. The Generate button stays enabled — if
-    // the user wants to bypass the fork buttons and submit, that's
-    // valid (e.g., they cleared the URL and re-typed). The
-    // handleGenerateWiki body re-checks existence and surfaces the
-    // fork again if the new submit hits an existing wiki.
-
-    // Parse repository input to validate
-    const parsedRepo = parseRepositoryInput(repositoryInput);
-
-    if (!parsedRepo) {
-      setError('Invalid repository format. Use "owner/repo", GitHub/GitLab/BitBucket URL, or a local folder path like "/path/to/folder" or "C:\\path\\to\\folder".');
-      return;
-    }
-
-    // Navigate directly — GenerationModal on the repo page handles all settings.
-    setError(null);
-    handleGenerateWiki();
-  };
-
-  const validateAuthCode = async () => {
-    try {
-      if(authRequired) {
-        if(!authCode) {
-          return false;
-        }
-        const response = await fetch('/api/auth/validate', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({'code': authCode})
-        });
-        if (!response.ok) {
-          return false;
-        }
-        const data = await response.json();
-        return data.success || false;
-      }
-    } catch {
-      return false;
-    }
-    return true;
-  };
-
-  const handleGenerateWiki = async (branchOverrideArg?: string) => {
-    // `branchOverrideArg` lets callers (e.g. the collision-fork's
-    // pivot-branch Continue button) pass a freshly-typed branch; a plain
-    // fresh onboard carries none and the repo-page modal resolves the
-    // default branch.
-    const explicitBranch = (branchOverrideArg ?? '').trim();
-
-    // Check authorization code
-    const validation = await validateAuthCode();
-    if(!validation) {
-      setError(`Failed to validate the authorization code`);
-      console.error(`Failed to validate the authorization code`);
-      return;
-    }
-
-    // Prevent multiple submissions
-    if (isSubmitting) {
-      console.log('Form submission already in progress, ignoring duplicate click');
-      return;
-    }
-
-    setIsSubmitting(true);
-
-    // Parse repository input
-    const parsedRepo = parseRepositoryInput(repositoryInput);
-
-    if (!parsedRepo) {
-      setError('Invalid repository format. Use "owner/repo", GitHub/GitLab/BitBucket URL, or a local folder path like "/path/to/folder" or "C:\\path\\to\\folder".');
-      setIsSubmitting(false);
-      return;
-    }
-
-    const { owner, repo, type, localPath } = parsedRepo;
-
-    // T1/T3: the access token MUST NOT travel in the URL (URL params leak
-    // via history / Referer / server logs) AND MUST NOT be persisted in
-    // browser storage (sessionStorage is plaintext-at-rest). Instead, POST
-    // it directly to the server-side encrypted secret store BEFORE
-    // navigating; the repo page reads /api/secrets/token to learn it's
-    // stored and renders a masked sentinel. The browser never holds the
-    // raw value beyond this submit.
-    //
-    // Modal-first onboarding: do NOT resolve the branch or store a token on
-    // the landing page. Branch resolution here runs unauthenticated, so a
-    // private repo would dead-end ("could not resolve default branch") before
-    // the user can ever supply a token — and the token field lives in the repo
-    // page's Generate Context modal. Navigate straight there with `onboard=1`;
-    // that page opens the modal (Branch/Subfolder/Token), and the modal's
-    // Generate (confirmRefresh) resolves the canonical branch WITH the entered
-    // token and starts generation. Collision with an existing wiki is surfaced
-    // by the debounced typing-time probe above and re-checked on the repo page.
-    const params = new URLSearchParams();
-    // Platform from the parsed URL domain; unknown self-hosted domains
-    // ('web') fall back to github — matching every identity onboarded
-    // while the dead settings modal pinned the platform to 'github'.
-    const apiType = type === 'web' ? 'github' : type;
-    params.append('onboard', '1');
-    // Pivot-branch onboards (collision fork → "Onboard another branch") pass
-    // the typed branch so the modal pre-fills it; a plain fresh onboard carries
-    // no branch and the modal resolves the default (with the token).
-    if (explicitBranch) params.append('branch', explicitBranch);
-
-    // Always include the type parameter
-    params.append('type', apiType);
-    // Add local path if it exists
-    if (localPath) {
-      params.append('local_path', encodeURIComponent(localPath));
-    } else {
-      params.append('repo_url', encodeURIComponent(repositoryInput));
-    }
-    // Add model parameters (hardcoded to claude-code-subscription / sonnet)
-    params.append('provider', 'claude-code-subscription');
-    params.append('model', 'sonnet');
-    // Add file filters configuration
-    if (excludedDirs) {
-      params.append('excluded_dirs', excludedDirs);
-    }
-    if (excludedFiles) {
-      params.append('excluded_files', excludedFiles);
-    }
-    if (includedDirs) {
-      params.append('included_dirs', includedDirs);
-    }
-    if (includedFiles) {
-      params.append('included_files', includedFiles);
-    }
-
-    // Add language parameter
-    params.append('language', language);
-    // No `subfolder` here: the landing always onboards the whole repo. The
-    // user scopes to a subfolder via the repo page's Generate Context modal,
-    // which sets `?subfolder=` after generating. (Byte-identical whole-repo
-    // URL — no subfolder param ever leaves the landing.)
-    // No intent=generate flag — the home page's Generate flow always
-    // lands on either (a) a fresh-onboard page if no wiki exists for
-    // this (repo, branch), or (b) the collision-fork affordance
-    // surfaces upstream (typing-time detection / submit-time guard)
-    // so the user never auto-navigates onto an existing wiki's view.
-
-    const queryString = params.toString() ? `?${params.toString()}` : '';
-
-    // Navigate to the dynamic route
-    router.push(`/${owner}/${repo}${queryString}`);
-
-    // The isSubmitting state will be reset when the component unmounts during navigation
-  };
+  const closeAdd = () => router.replace('/');
 
   return (
-    <div className="h-screen paper-texture p-4 md:p-8 flex flex-col">
-      {/* Generic-skill download — a prominent, always-reachable action for
-          every viewer (moved out of the hidden Settings gear, user decision
-          2026-07-10). Fixed bottom-right so it's one click from any scroll
-          position; the theme toggle now lives in Settings, so nothing else
-          claims this corner. */}
-      <button
-        type="button"
-        data-testid="home-download-skill"
-        onClick={() => {
-          setSkillServerUrl(window.location.origin);
-          setSkillModalOpen(true);
-        }}
-        aria-label="Download Skill"
-        title="Download the Prelude skill for your AI agents"
-        // NOT btn-japanese here: that class sets position:relative, which
-        // beats Tailwind's `fixed` on a specificity tie and dropped the FAB
-        // in-flow at the top-left. Apply the accent styling directly instead.
-        className="group fixed bottom-5 right-5 md:bottom-7 md:right-7 z-40 flex items-center justify-center h-14 w-14 rounded-full shadow-lg bg-[var(--accent-primary)] text-white text-xl hover:bg-[var(--highlight)] hover:scale-110 hover:shadow-xl transition-all duration-200 hover:cursor-pointer"
-      >
-        <FaDownload />
-      </button>
+    /* The inset pane is overflow-hidden — this route owns its scroll.
+       U17: the column is vertically CENTERED when it fits (justify-center +
+       min-h-full — "太靠上" fix); it scrolls naturally once content grows. */
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="mx-auto flex min-h-full w-full max-w-[940px] flex-col justify-center px-6 py-10">
 
-      {skillModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50"
-          onClick={() => setSkillModalOpen(false)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Download Skill"
-            className="bg-[var(--card-bg)] border border-[var(--border-color)] rounded-lg shadow-xl w-full max-w-md mx-4 p-6"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-base font-semibold text-[var(--foreground)] font-serif">Download Skill</h3>
-              <button
-                type="button"
-                aria-label="Close"
-                onClick={() => setSkillModalOpen(false)}
-                className="text-[var(--muted)] hover:text-[var(--foreground)]"
-              >
-                <FaTimes />
-              </button>
-            </div>
-            <p className="text-xs text-[var(--muted)] mb-4">
-              One skill package for every context on this server — your agents
-              pick the matching one from the repo, branch, and folder at runtime.
-            </p>
-            <label
-              htmlFor="home-skill-server-url"
-              className="block text-[10px] font-semibold uppercase tracking-wide text-[var(--muted)] mb-1"
-            >
-              Prelude server URL
-            </label>
-            <input
-              id="home-skill-server-url"
-              type="text"
-              value={skillServerUrl}
-              onChange={(e) => setSkillServerUrl(e.target.value)}
-              data-testid="generic-skill-server-url"
-              className="input-japanese w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] font-mono mb-2"
-            />
-            <p className="text-xs text-[var(--muted)] mb-4">
-              Edit if agents connect from a different network (VPN, SSH tunnel, etc.)
-            </p>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setSkillModalOpen(false)}
-                className="px-4 py-2 text-sm rounded-md border border-[var(--border-color)] text-[var(--muted)] hover:text-[var(--foreground)] hover:bg-[var(--background)] transition-colors"
-              >
-                Cancel
-              </button>
-              <a
-                href={`/api/wiki/skill-package-generic?server_url=${encodeURIComponent(skillServerUrl)}`}
-                download="prelude-skill.zip"
-                data-testid="generic-skill-download"
-                aria-disabled={!skillUrlValid}
-                onClick={(e) => {
-                  if (!skillUrlValid) { e.preventDefault(); return; }
-                  setSkillModalOpen(false);
-                }}
-                className={
-                  'btn-japanese px-4 py-2 text-sm rounded-md flex items-center gap-2 ' +
-                  (skillUrlValid ? '' : 'opacity-50 cursor-not-allowed')
-                }
-              >
-                <FaDownload />
-                Download
-              </a>
-            </div>
-          </div>
-        </div>
-      )}
+        {/* The focal point: the FULL onboarding form, always open (U17 —
+            one identical home whether you land, return, or click Add).
+            U18: no card frame around it — the form sits directly on the
+            panel; the input pill is its own affordance. */}
+        <section className="mb-10">
+          <AddContextForm embedded initialRepo={initialRepo} onCancel={closeAdd} />
+        </section>
 
-      <header className="max-w-6xl mx-auto mb-6 h-fit w-full">
-        <div
-          className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 bg-[var(--card-bg)] rounded-lg shadow-custom border border-[var(--border-color)] p-4">
-          <div className="flex items-center">
-            <div className="bg-[var(--accent-primary)] p-2 rounded-lg mr-3">
-              <FaBookOpen className="text-2xl text-white" />
-            </div>
-            <div className="mr-6">
-              <h1 className="text-xl md:text-2xl font-bold text-[var(--accent-primary)]">{t('common.appName')}</h1>
-              {t('common.tagline') && (
-                <p className="text-xs text-[var(--muted)] whitespace-nowrap mt-0.5">{t('common.tagline')}</p>
-              )}
-            </div>
-          </div>
-
-          <form onSubmit={handleFormSubmit} className="flex flex-col gap-3 w-full max-w-3xl">
-            {/* Repository URL input and submit button */}
-            <div className="flex flex-col sm:flex-row gap-2">
-              <div className="relative flex-1">
-                <input
-                  type="text"
-                  value={repositoryInput}
-                  onChange={handleRepositoryInputChange}
-                  placeholder={t('form.repoPlaceholder') || "owner/repo, GitHub/GitLab/BitBucket URL, or local folder path"}
-                  className="input-japanese block w-full pl-10 pr-3 py-2.5 border-[var(--border-color)] rounded-lg bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)]"
-                />
-                {error && (
-                  <div className="text-[var(--highlight)] text-xs mt-1">
-                    {error}
-                  </div>
-                )}
-              </div>
-              <button
-                type="submit"
-                className="btn-japanese px-6 py-2.5 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed"
-                disabled={isSubmitting}
-              >
-                {isSubmitting ? t('common.processing') : t('common.generateWiki')}
-              </button>
-            </div>
-            {/* Collision fork — when the typed URL resolves to a
-                (repo, canonical-branch) pair that's already onboarded,
-                surface BOTH paths the user might want: view the
-                existing wiki, OR onboard a different branch (which
-                opens the regen modal with the Branch field focused).
-                Branches are independent wikis, so this is a fork in
-                the flow, not a rejection (per codex review). */}
-            {existingWiki && !error && (
-              <div className="rounded-lg border border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/5 px-4 py-3 mt-1">
-                <div className="text-sm text-[var(--foreground)] mb-2">
-                  <span className="font-semibold">{existingWiki.owner}/{existingWiki.repo}</span>
-                  {' '}on branch <span className="font-mono">&ldquo;{existingWiki.branch}&rdquo;</span>
-                  {' '}(whole repo) is already onboarded.
-                  <span className="text-[var(--muted)]">
-                    {' '}Branches and subfolders are separate wikis.
-                  </span>
+        {/* ROW 1 — Recent contexts (left) paired with the Latest list
+            (right): equal-width columns whose labels share one baseline. */}
+        {(recent.length > 0 || latest.length > 0) && (
+          <div className="mb-8 grid grid-cols-1 gap-11 lg:grid-cols-2">
+            {/* Recent contexts. */}
+            {recent.length > 0 && (
+              <section>
+                <div className="mb-3 flex items-baseline justify-between">
+                  <h2 className="text-[11px] font-semibold uppercase tracking-wide text-[color:var(--text-muted)]">
+                    Recent contexts
+                  </h2>
+                  <Link
+                    href="/contexts"
+                    className="text-sm text-[color:var(--accent-fg)] underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--focus-ring)]/50"
+                  >
+                    View all
+                  </Link>
                 </div>
-                {!pivotMode ? (
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <button
-                      type="button"
-                      onClick={() => router.push(collisionForkHref())}
-                      className="btn-japanese-secondary px-3 py-1.5 text-sm rounded-md"
-                    >
-                      Open existing wiki
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPivotMode(true)}
-                      className="btn-japanese px-3 py-1.5 text-sm rounded-md"
-                    >
-                      Onboard another branch
-                    </button>
-                  </div>
-                ) : (
-                  /* Pivot mode: inline branch input. On submit we
-                     navigate to /owner/repo?branch=<new> WITHOUT
-                     intent=generate so the repo page treats it as a
-                     fresh onboarding for a brand-new (repo, branch).
-                     The existing branch's wiki is never surfaced. */
-                  <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
-                    <label htmlFor="home-pivot-branch" className="text-xs text-[var(--muted)] whitespace-nowrap">
-                      New branch name:
-                    </label>
-                    <input
-                      id="home-pivot-branch"
-                      type="text"
-                      autoFocus
-                      value={pivotBranch}
-                      onChange={(e) => setPivotBranch(e.target.value)}
-                      placeholder="e.g. develop, release/7.6"
-                      className="input-japanese flex-1 px-3 py-1.5 text-sm border-[var(--border-color)] rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] font-mono"
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && pivotBranch.trim()) {
-                          e.preventDefault();
-                          // Pass the typed branch explicitly so the
-                          // canonical resolve hits THIS branch, not
-                          // the stale `branch` state. The existing-
-                          // wiki re-check inside handleGenerateWiki
-                          // will not match (different branch_id →
-                          // no wiki), so navigation proceeds with
-                          // the new branch and the repo page handles
-                          // it as a fresh onboard.
-                          handleGenerateWiki(pivotBranch.trim());
-                        }
-                      }}
+                <div className="flex flex-col">
+                  {recent.map((c) => (
+                    <RecentRow
+                      key={c.id || `${c.owner}/${c.repo}/${c.branch}/${c.subfolder}`}
+                      c={c}
+                      activity={c.id ? activityByKey.get(c.id) : undefined}
                     />
-                    <button
-                      type="button"
-                      disabled={!pivotBranch.trim() || isSubmitting}
-                      onClick={() => handleGenerateWiki(pivotBranch.trim())}
-                      className="btn-japanese px-3 py-1.5 text-sm rounded-md disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      {isSubmitting ? t('common.processing') : 'Generate'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { setPivotMode(false); setPivotBranch(''); }}
-                      className="text-xs text-[var(--muted)] hover:text-[var(--foreground)] px-2"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                )}
-              </div>
+                  ))}
+                </div>
+              </section>
             )}
-          </form>
 
-
-        </div>
-      </header>
-
-      <main className="flex-1 max-w-6xl mx-auto w-full overflow-y-auto">
-        <div
-          className="min-h-full flex flex-col items-center p-8 pt-10 bg-[var(--card-bg)] rounded-lg shadow-custom card-japanese">
-
-          {/* Conditionally show processed projects or welcome content */}
-          {!projectsLoading && projects.length > 0 ? (
-            <div className="w-full">
-              {/* Header section for existing projects */}
-              <div className="flex flex-col items-center w-full max-w-2xl mb-8 mx-auto">
-                <div className="flex flex-col sm:flex-row items-center mb-6 gap-4">
-                  <div className="relative">
-                    <div className="absolute -inset-1 bg-[var(--accent-primary)]/20 rounded-full blur-md"></div>
-                    <FaBookOpen className="text-5xl text-[var(--accent-primary)] relative z-10" />
-                  </div>
-                  <div className="text-center sm:text-left">
-                    <h2 className="text-2xl font-bold text-[var(--foreground)] font-serif mb-1">{t('projects.existingProjects')}</h2>
-                    <p className="text-[var(--accent-primary)] text-sm max-w-md">{t('projects.browseExisting')}</p>
-                  </div>
+            {/* Latest — quiet, non-clickable good news, one fact per line
+                (copy left, relative time right-aligned). */}
+            {latest.length > 0 && (
+              <section data-testid="home-latest">
+                <h2 className="mb-3 text-[11px] font-semibold uppercase tracking-wide text-[color:var(--text-muted)]">
+                  Latest
+                </h2>
+                <div className="flex flex-col">
+                  {latest.map((l, i) => (
+                    <div key={i} className="flex items-baseline gap-3 px-2 py-1.5">
+                      <span className="min-w-0 truncate text-[13px] text-[color:var(--text-default)]">
+                        {l.text}
+                      </span>
+                      {l.at && (
+                        <span className="ml-auto shrink-0 font-mono text-[11.5px] text-[color:var(--text-muted)]">
+                          <RelativeTime iso={l.at} />
+                        </span>
+                      )}
+                    </div>
+                  ))}
                 </div>
-              </div>
-
-              {/* Show processed projects */}
-              <ProcessedProjects
-                showHeader={false}
-                maxItems={6}
-                messages={messages}
-                className="w-full"
-              />
-            </div>
-          ) : (
-            <>
-              {/* Header section */}
-              <div className="flex flex-col items-center w-full max-w-2xl mb-8">
-                <div className="flex flex-col sm:flex-row items-center mb-6 gap-4">
-                  <div className="relative">
-                    <div className="absolute -inset-1 bg-[var(--accent-primary)]/20 rounded-full blur-md"></div>
-                    <FaBookOpen className="text-5xl text-[var(--accent-primary)] relative z-10" />
-                  </div>
-                  <div className="text-center sm:text-left">
-                    <h2 className="text-2xl font-bold text-[var(--foreground)] font-serif mb-1">{t('home.welcome')}</h2>
-                    {t('home.welcomeTagline') && (
-                      <p className="text-[var(--accent-primary)] text-sm max-w-md">{t('home.welcomeTagline')}</p>
-                    )}
-                  </div>
-                </div>
-
-                <p className="text-[var(--foreground)] text-center mb-8 text-lg leading-relaxed">
-                  {t('home.description')}
-                </p>
-              </div>
-
-          {/* Quick Start section - redesigned for better spacing */}
-          <div
-            className="w-full max-w-2xl mb-10 bg-[var(--accent-primary)]/5 border border-[var(--accent-primary)]/20 rounded-lg p-5">
-            <h3 className="text-sm font-semibold text-[var(--accent-primary)] mb-3 flex items-center">
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4 mr-2" fill="none" viewBox="0 0 24 24"
-                stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
-                  d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-              </svg>
-              {t('home.quickStart')}
-            </h3>
-            <p className="text-sm text-[var(--foreground)] mb-3">{t('home.enterRepoUrl')}</p>
-            <div className="grid grid-cols-1 gap-3 text-xs text-[var(--muted)]">
-              <div
-                className="bg-[var(--background)]/70 p-3 rounded border border-[var(--border-color)] font-mono overflow-x-hidden whitespace-nowrap"
-              >/path/to/local/repo
-              </div>
-              <div
-                className="bg-[var(--background)]/70 p-3 rounded border border-[var(--border-color)] font-mono overflow-x-hidden whitespace-nowrap"
-              >https://gitlab.your-company.com/group/project
-              </div>
-              <div
-                className="bg-[var(--background)]/70 p-3 rounded border border-[var(--border-color)] font-mono overflow-x-hidden whitespace-nowrap"
-              >owner/repo
-              </div>
-              <div
-                className="bg-[var(--background)]/70 p-3 rounded border border-[var(--border-color)] font-mono overflow-x-hidden whitespace-nowrap"
-              >https://github.com/owner/repo
-              </div>
-            </div>
+              </section>
+            )}
           </div>
+        )}
 
-          {/* Visualization section - improved for better visibility */}
-          <div
-            className="w-full max-w-2xl mb-8 bg-[var(--background)]/70 rounded-lg p-6 border border-[var(--border-color)]">
-            <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2 mb-4">
-              <svg xmlns="http://www.w3.org/2000/svg"
-                className="h-5 w-5 text-[var(--accent-primary)] flex-shrink-0 mt-0.5 sm:mt-0" fill="none"
-                viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
-                  d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
-              </svg>
-              <h3 className="text-base font-semibold text-[var(--foreground)] font-serif">{t('home.advancedVisualization')}</h3>
-            </div>
-            <p className="text-sm text-[var(--foreground)] mb-5 leading-relaxed">
-              {t('home.diagramDescription')}
-            </p>
+        {/* ROW 2 — Recent questions, full-width: served (published) canonical
+            questions across all contexts, genuinely recency-ordered. */}
+        {contexts.length > 0 && (
+          <section data-testid="home-recent-questions">
+            <h2 className="mb-3 text-[11px] font-semibold uppercase tracking-wide text-[color:var(--text-muted)]">
+              Recent questions
+            </h2>
+            {questions.length === 0 ? (
+              <p className="text-[13px] text-muted-foreground">
+                Published answers will appear here as agents ask questions.
+              </p>
+            ) : (
+              <ul className="flex flex-col">
+                {questions.map((q) => {
+                  const c = byKey.get(q.repo_key)!; // filtered above
+                  const href =
+                    `${contextHref(c)}&page=${encodeURIComponent(`prelude-faq__${q.page_id}`)}`;
+                  return (
+                    <li key={`${q.repo_key}-${q.page_id}`}>
+                      <Link
+                        href={href}
+                        className="block rounded-md px-2 py-1.5 transition-colors hover:bg-[color:var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--focus-ring)]/50"
+                      >
+                        <span className="flex min-w-0 items-baseline justify-between gap-4">
+                          <span className="truncate text-sm text-[color:var(--text-default)]">
+                            {q.question}
+                          </span>
+                          <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                            {c.repo} · <RelativeTime iso={q.last_asked_at} />
+                          </span>
+                        </span>
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        )}
 
-            {/* Diagrams with improved layout */}
-            <div className="grid grid-cols-1 gap-6">
-              <div className="bg-[var(--card-bg)] p-4 rounded-lg border border-[var(--border-color)] shadow-custom">
-                <h4 className="text-sm font-medium text-[var(--foreground)] mb-3 font-serif">{t('home.flowDiagram')}</h4>
-                <Mermaid chart={DEMO_FLOW_CHART} />
-              </div>
-
-              <div className="bg-[var(--card-bg)] p-4 rounded-lg border border-[var(--border-color)] shadow-custom">
-                <h4 className="text-sm font-medium text-[var(--foreground)] mb-3 font-serif">{t('home.sequenceDiagram')}</h4>
-                <Mermaid chart={DEMO_SEQUENCE_CHART} />
-              </div>
-            </div>
-          </div>
-            </>
-          )}
-        </div>
-      </main>
+        {/* First-run empty state: the form above is already open; give it a
+            welcoming context instead of empty sections. */}
+        {contexts.length === 0 && (
+          <p className="mt-2 flex items-center gap-2 text-sm text-muted-foreground">
+            <FaBookOpen className="text-[color:var(--accent-fg)]" aria-hidden />
+            Point Prelude at your first repository — it becomes a wiki your AI can trust.
+          </p>
+        )}
+      </div>
     </div>
+  );
+}
+
+export default function Home() {
+  return (
+    <Suspense>
+      <HomeInner />
+    </Suspense>
   );
 }

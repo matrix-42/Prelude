@@ -33,7 +33,198 @@ html[data-theme='dark'] {
 
 /* Fix for unreadable <select> options in Chrome's dark mode */
 [data-theme="dark"] select option {
-  background: var(--background);
+  background: var(--surface-2);
+}
+
+/* ============================================================
+   NEW DESIGN SYSTEM — Phase A (feat/sidebar-shell)
+   Lane A "cold" palette. Semantic roles only: components consume
+   these tokens, never raw colors and never scattered dark:*
+   overrides. Lane B ("warm", Claude-like) can later swap the
+   VALUES under the same role names with zero component changes.
+   The legacy washi tokens above are scheduled for deletion as
+   pages migrate (see docs/FRONTEND_REDESIGN_RESEARCH.md).
+   ============================================================ */
+
+:root {
+  /* typography */
+  --font-ui: 'Inter', ui-sans-serif, system-ui, -apple-system,
+    'Segoe UI', 'Noto Sans JP', sans-serif;
+  --font-code: 'Geist Mono', ui-monospace, 'SFMono-Regular', Menlo,
+    Consolas, monospace;
+
+  /* surfaces — LANE B "warm" (user, 2026-07-13), LIGHTENED per U15-1
+     (2026-07-13: "整体偏黄…按 claude.ai 的色度…整体浅一些"): near-neutral
+     warm whites matching claude.ai's chroma; the sidebar stays one step
+     deeper than the canvas (user-allowed). Previous beige kept for
+     reference: canvas #f6f2e7 · sidebar #eee9da · s1 #fdfbf4 · s2 #f1ecdd ·
+     s3 #e8e1cd · hover #e9e3d1 · borders #e5dfcd/#d6ceb7/#b3a98d.
+     Lane A "cold" kept for swap-back:
+       canvas #f6f7f9 · sidebar #eff1f4 · s1 #ffffff · s2 #f3f5f8 ·
+       s3 #e9ecf1 · hover #e7eaef · active #e5e3f2 ·
+       borders #e4e7ec/#d4d9e0/#b4bcc7 · text #16181d/#313641/#667080/#99a1ad */
+  --canvas: #faf9f5;
+  --sidebar-bg: #f0eee6;
+  --surface-1: #ffffff;
+  --surface-2: #f4f2ec;
+  --surface-3: #eae7de;
+  --surface-hover: #edeae1;
+  --surface-active: #eae5f1;
+  /* U42 (codex): sidebar context cards get their OWN pair — rest softened
+     into the sidebar, hover LIFTS toward white (never the shared darkening
+     --surface-hover, which made cards read like flat rows). */
+  --surface-card: #faf9f5;
+  --surface-card-hover: #f4effa;  /* E: faint accent-tinted lift */
+
+  /* borders — U16 lightened (codex spec): separation comes from surface
+     contrast + spacing; borders are a whisper, not an outline stack. */
+  --border-subtle: #efede6;
+  --border-default: #e2ded4;
+  --border-strong: #c5bead;
+
+  /* text — warm ink (hue nudged toward neutral with the U15-1 pass) */
+  --text-strong: #1b1916;
+  --text-default: #363329;
+  --text-muted: #6b675c;
+  --text-disabled: #a09a8c;
+
+  /* brand accent — PURPLE, the Prelude identity.
+     User decision 2026-07-12: EXACTLY the purple already in use
+     (legacy --accent-primary), not a recalibrated variant. */
+  --accent: #9b7cb9;
+  --accent-hover: #8a68ac;
+  --accent-soft: #f0eaf6;
+  --accent-rail: #9b7cb9;
+  /* WHITE on purple — the original button design, restored by explicit user
+     decision (2026-07-13, U12: "紫色配黑字很难看"). The ~3.5:1 ratio on
+     12-14px labels is a KNOWN, accepted trade-off (codex UIB-004 raised it;
+     the user prefers the shipped look). Do not re-flag. */
+  --on-accent: #ffffff;
+  --focus-ring: #9b7cb9;
+
+  /* status — base for fills/rails/dots */
+  --success: #1f8a5d;
+  --success-soft: #e6f6ee;
+  --warning: #9a6700;
+  --warning-soft: #fdf3d9;
+  --danger: #c13b45;
+  --danger-soft: #fdecee;
+  --info: #4c63c8;
+  --info-soft: #eaeefb;
+  /* status/accent TEXT foregrounds — darker, >=4.5:1 on canvas AND on the
+     soft backgrounds (validated). Use these for small text; keep the base
+     tokens for fills, rails, dots, and borders. */
+  --success-fg: #137a51;
+  --warning-fg: #8a5a00;
+  --danger-fg: #b62a34;
+  --info-fg: #3f52ad;
+  --accent-fg: #6b4e97;
+  /* Inline-code ink (U10b, user): the legacy wiki used PINK for file/symbol
+     names vs purple for links — a deliberate two-color system lost in the D4
+     token sweep. Deepened from the old pink-500 to hold >=4.5:1 on the beige
+     code-chip surface. */
+  --code-fg: #b62a68;
+
+  /* elevation — warm-ink based (codex UIB-005) so a values-only palette swap
+     also swaps overlays/shadows; modal backdrops consume var(--overlay). */
+  --overlay: rgb(30 25 15 / 55%);
+  --shadow-raised: 0 1px 2px rgb(41 35 24 / 7%);
+  --shadow-overlay: 0 16px 48px rgb(41 35 24 / 16%);
+  --shadow-card-hover: 0 4px 14px rgb(41 35 24 / 10%);
+  --shadow-panel: 0 1px 2px rgb(41 35 24 / 6%), 0 8px 24px rgb(41 35 24 / 5%);
+
+  /* motion scale (U14b, codex spec) — consumed via arbitrary values. */
+  --motion-fast: 120ms;
+  --motion-base: 180ms;
+  --motion-slow: 240ms;
+  --ease-standard: cubic-bezier(.2, 0, 0, 1);
+  --ease-emphasized: cubic-bezier(.2, .8, .2, 1);
+
+
+  /* categorical chart series (dataviz-validated, light: CVD ΔE 50.9,
+     lightness/chroma pass; amber's sub-3:1 contrast is covered by the
+     always-present chart legend). Fixed order, never cycled by rank. */
+  --cat-1: #7c5fd1;
+  --cat-2: #1f9b8e;
+  --cat-3: #d98a2b;
+  --cat-4: #c65b8a;
+}
+
+html[data-theme='dark'] {
+  /* LANE B dark: warm charcoal (Claude-like), hue nudged toward neutral in
+     the U15-1 de-yellow pass (previous: canvas #14110d · sidebar #1a1712 ·
+     s1 #201c16 · s2 #26211a · s3 #2e2820 · borders #2a251d/#363023/#544c39).
+     Lane A cold kept for swap-back:
+       canvas #0e1013 · sidebar #14161b · s1 #191c22 · s2 #1e222a · s3 #252a34 ·
+       hover #232833 · active #2b2741 · borders #23272f/#2c323c/#48505e ·
+       text #f2f3f5/#d2d6dd/#8b94a3/#5e6774 */
+  --canvas: #131211;
+  --sidebar-bg: #181716;
+  --surface-1: #1e1d1a;
+  --surface-2: #24221f;
+  --surface-3: #2c2a25;
+  --surface-hover: #2a2824;
+  --surface-active: #2e283a;
+  /* U42 dark: rest a step above the sidebar; hover lifts brighter. */
+  --surface-card: #1c1b18;
+  --surface-card-hover: #2a2338;  /* E dark: purple-washed charcoal lift */
+
+  /* U16: "lighter" in dark = LOWER contrast against the surface. */
+  --border-subtle: #25231f;
+  --border-default: #302d27;
+  --border-strong: #49443a;
+
+  --text-strong: #f3f1ec;
+  --text-default: #d7d3c9;
+  --text-muted: #969082;
+  --text-disabled: #666055;
+
+  /* Same rule in dark: exactly the legacy dark purple. */
+  --accent: #9370db;
+  --accent-hover: #a284e2;
+  --accent-soft: #2a2338;
+  --accent-rail: #9370db;
+  /* White on purple in dark too — see the light-theme U12 note. */
+  --on-accent: #ffffff;
+  --focus-ring: #9370db;
+
+  --success: #4ec08d;
+  --success-soft: #11291f;
+  --warning: #d9a03f;
+  --warning-soft: #2d2310;
+  --danger: #f07e86;
+  --danger-soft: #331a1e;
+  --info: #8ba3f0;
+  --info-soft: #1a2138;
+  /* dark: the bright base values already read as text on dark surfaces. */
+  --success-fg: #4ec08d;
+  --warning-fg: #d9a03f;
+  --danger-fg: #f07e86;
+  --info-fg: #8ba3f0;
+  --accent-fg: #a791ec;
+  /* Bright pink for inline code on dark (see the light-theme note). */
+  --code-fg: #f27ba4;
+
+  --overlay: rgb(0 0 0 / 70%);
+  --shadow-raised: 0 1px 2px rgb(0 0 0 / 35%);
+  --shadow-overlay: 0 18px 56px rgb(0 0 0 / 50%);
+  --shadow-card-hover: 0 6px 18px rgb(0 0 0 / 35%);
+  --shadow-panel: 0 1px 2px rgb(0 0 0 / 32%), 0 10px 28px rgb(0 0 0 / 20%);
+
+  /* categorical series, dark steps (dataviz-validated against the dark
+     surface: lightness band + chroma + CVD + >=3:1 contrast all pass). */
+  --cat-1: #8f74d8;
+  --cat-2: #26a293;
+  --cat-3: #b87f34;
+  --cat-4: #cf6b96;
+}
+
+/* Reduced motion: kill transitions globally when requested */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
 }
 
 @theme inline {
@@ -44,12 +235,66 @@ html[data-theme='dark'] {
   --font-geist-sans: 'Noto Sans JP', sans-serif;
   --font-geist-mono: 'Geist Mono', monospace;
   --font-serif-jp: 'Noto Serif JP', serif;
+
+  /* --- New design system mappings (Phase A) ---------------------
+     Tailwind color names consumed by the vendored shadcn primitives
+     (components/ui/*) and the new shell. All alias the semantic
+     tokens defined below in :root / html[data-theme='dark']. */
+  --color-canvas: var(--canvas);
+  --color-surface-1: var(--surface-1);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-fg-strong: var(--text-strong);
+  --color-fg-default: var(--text-default);
+  --color-fg-muted: var(--text-muted);
+  --color-primary: var(--accent);
+  --color-primary-foreground: var(--on-accent);
+  --color-secondary: var(--surface-3);
+  --color-secondary-foreground: var(--text-default);
+  --color-muted: var(--surface-hover);
+  --color-muted-foreground: var(--text-muted);
+  --color-destructive: var(--danger);
+  --color-border: var(--border-default);
+  --color-input: var(--border-default);
+  --color-ring: var(--focus-ring);
+  --color-sidebar: var(--sidebar-bg);
+  --color-sidebar-foreground: var(--text-default);
+  --color-sidebar-accent: var(--surface-hover);
+  --color-sidebar-accent-foreground: var(--text-strong);
+  --color-sidebar-border: var(--border-subtle);
+  --color-sidebar-ring: var(--focus-ring);
+  --radius-4xl: 2rem;
+}
+
+/* Scrollbar-hiding utility used by the vendored sidebar primitive */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+html {
+  /* U7b (user, 2026-07-13): reserve the scrollbar gutter so content never
+     shifts horizontally when a tab switch changes page height (the
+     "left-right jump" between Statistics tabs). */
+  scrollbar-gutter: stable;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
+  background: var(--canvas);
+  color: var(--text-default);
   font-family: var(--font-sans), sans-serif;
+}
+
+/* Native form controls (checkboxes, radios, progress) follow the brand accent
+   in both themes — otherwise they render browser-default blue (spotted on the
+   Schedules ENABLED checkbox in the D6 light sweep). */
+input[type='checkbox'],
+input[type='radio'],
+progress {
+  accent-color: var(--accent);
 }
 
 /* Custom shadow styles - more subtle for Japanese aesthetic */

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { FaChevronDown, FaClock, FaTimes } from 'react-icons/fa';
 import { Job, Schedule } from '@/types/jobs';
 import { useJobs } from '@/hooks/useJobs';
@@ -17,6 +18,21 @@ import { StatusBadge } from './StatusBadge';
 export interface AutoUpdateCardProps {
   /** Repo this card is scoped to (e.g. "local__alice__myrepo__en"). */
   repoKey: string;
+  /**
+   * When true (e.g. a full regeneration owns this scope), the actions that
+   * would START competing work are disabled, but the card stays mounted and
+   * expandable so the schedule stays visible. Step S: never remove the card.
+   */
+  disabled?: boolean;
+  /**
+   * Controlled/"drawer" mode. When provided (not undefined), the card no
+   * longer renders its own collapsed trigger button — the parent (the context
+   * sidebar's action row) owns the "Update" toggle — and the expanded body is
+   * shown as an inline drawer while `open` is true. Omit for the standalone
+   * self-contained behaviour (own `auto-update-toggle` trigger + internal
+   * expand state), which the unit tests exercise.
+   */
+  open?: boolean;
 }
 
 
@@ -51,6 +67,97 @@ function formatCadence(cron: string): string {
 }
 
 
+/**
+ * Client-side next-fire estimate for the two composable cadences (daily /
+ * weekly). Custom cron returns null — we don't ship a cron parser to the
+ * browser, and guessing would violate "source wins". Local time, matching
+ * the scheduler's own tz on a single-host deploy.
+ */
+function nextRunIso(cron: string): string | null {
+  const inf = inferCadence(cron);
+  const now = new Date();
+  const at = (h: number, m: number) => {
+    const d = new Date(now);
+    d.setHours(h, m, 0, 0);
+    return d;
+  };
+  if (inf.cadence === 'daily' && inf.daily) {
+    const [h, m] = inf.daily.split(':').map(Number);
+    const d = at(h, m);
+    if (d.getTime() <= now.getTime()) d.setDate(d.getDate() + 1);
+    return d.toISOString();
+  }
+  if (inf.cadence === 'weekly' && inf.weekly) {
+    const [h, m] = inf.weekly.time.split(':').map(Number);
+    const d = at(h, m);
+    d.setDate(d.getDate() + ((inf.weekly.dow - d.getDay() + 7) % 7));
+    if (d.getTime() <= now.getTime()) d.setDate(d.getDate() + 7);
+    return d.toISOString();
+  }
+  return null;
+}
+
+
+/** Most recent finished STALE_UPDATE (COMPLETED or FAILED), newest first. */
+function lastFinishedRun(jobs: Job[] | null): Job | undefined {
+  return (jobs ?? [])
+    .filter(j => j.job_type === 'STALE_UPDATE'
+      && (j.status === 'COMPLETED' || j.status === 'FAILED'))
+    .sort((a, b) =>
+      Date.parse(b.completed_at ?? b.created_at)
+      - Date.parse(a.completed_at ?? a.created_at))[0];
+}
+
+
+/**
+ * Compact one-phrase last-result for the drawer's single status line
+ * ("last run 5h ago — OK" / "— 3 pages" / "— failed").
+ */
+function compactLastRun(jobs: Job[] | null): React.ReactNode {
+  const j = lastFinishedRun(jobs);
+  if (!j) return null;
+  const ts = j.completed_at ?? j.started_at ?? j.created_at;
+  if (j.status === 'FAILED') {
+    return <>last run <RelativeTime iso={ts} /> — <span className="text-[color:var(--danger-fg)]">failed</span></>;
+  }
+  const pages = j.progress.pages_completed;
+  return <>last run <RelativeTime iso={ts} /> — {pages === 0 ? 'OK' : `${pages} page${pages === 1 ? '' : 's'}`}</>;
+}
+
+
+/**
+ * Status projection for the sidebar action row's "Update" icon tint:
+ * 'failed' when the most recent finished run failed, else 'on' when the
+ * schedule is enabled, else 'off' (no schedule, or paused).
+ */
+export type AutoUpdateStatus = 'on' | 'off' | 'failed';
+
+export function useAutoUpdateStatus(repoKey: string): AutoUpdateStatus {
+  const { data: schedules } = useSchedules();
+  const { data: recentJobs } = useJobs({
+    repo_key: repoKey, job_type: 'STALE_UPDATE', limit: 5,
+  });
+  const schedule = useMemo(
+    () => (schedules ?? []).find(
+      s => s.job_type === 'STALE_UPDATE' && s.repo_key === repoKey,
+    ),
+    [schedules, repoKey],
+  );
+  if (lastFinishedRun(recentJobs)?.status === 'FAILED') return 'failed';
+  return schedule?.enabled ? 'on' : 'off';
+}
+
+
+// Drawer/action button language — identical family to the sidebar's main
+// action row (surface-1 fill, subtle 1px border, 550 weight, centered), so
+// the expansion reads as part of the same system. Destructive actions keep
+// the shape and only tint the label. No dark outlines (design law).
+const drawerBtn =
+  'flex h-[28px] items-center justify-center rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-1)] px-2.5 text-[11.5px] [font-weight:550] text-[color:var(--text-default)] transition-colors hover:bg-[color:var(--surface-2)] disabled:opacity-50';
+const drawerBtnDanger =
+  'flex h-[28px] items-center justify-center rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-1)] px-2.5 text-[11.5px] [font-weight:550] text-[color:var(--danger-fg)] transition-colors hover:bg-[color:var(--surface-2)] disabled:opacity-50';
+
+
 function lastRunSummary(jobs: Job[] | null): React.ReactNode {
   if (!jobs || jobs.length === 0) return null;
   const completed = jobs
@@ -74,7 +181,7 @@ function lastRunSummary(jobs: Job[] | null): React.ReactNode {
 }
 
 
-export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
+export function AutoUpdateCard({ repoKey, disabled = false, open }: AutoUpdateCardProps) {
   const { data: schedules, refresh: refreshSchedules } = useSchedules();
   const { data: recentJobs, refresh: refreshJobs } = useJobs({
     repo_key: repoKey, job_type: 'STALE_UPDATE', limit: 5,
@@ -94,6 +201,11 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
   // full status/action panel below.
   const [expanded, setExpanded] = useState(false);
 
+  // Controlled ("drawer") mode: the parent owns the toggle + expansion state.
+  // Uncontrolled (open === undefined): the card owns its own trigger button.
+  const controlled = open !== undefined;
+  const isOpen = controlled ? open : expanded;
+
   const isActive = !!schedule && schedule.enabled;
 
   // A STALE_UPDATE in flight — surfaced in the collapsed trigger so a
@@ -107,70 +219,107 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
       ? 'Auto-update · paused'
       : 'Auto-update · off';
 
+  // Drawer header word — the collapsed trigger carried the on/off/cadence
+  // status in card mode; in drawer mode there is no trigger, so the state
+  // moves into the drawer's mono label + status line.
+  const stateWord = isActive ? 'on' : schedule ? 'paused' : 'off';
+
   const panelId = `auto-update-panel-${repoKey}`;
 
   return (
     <div>
-      <button
-        type="button"
-        data-testid="auto-update-toggle"
-        aria-expanded={expanded}
-        aria-controls={panelId}
-        onClick={() => setExpanded(v => !v)}
-        className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 border border-[var(--border-color)] transition-colors hover:cursor-pointer"
-      >
-        {/* Leading meaning-icon (scheduled). Status is carried by the
-            clock's COLOUR — green when enabled, muted when off/paused —
-            so there is no separate status dot cluttering the row. Red is
-            deliberately reserved for a real failed run, not for the normal
-            "not enabled" state. */}
-        <FaClock
-          aria-hidden
-          className={`shrink-0 ${isActive ? 'text-green-600' : 'text-[var(--muted)]'}`}
-        />
-        <span className="ml-2 flex-1 min-w-0 truncate text-left">{triggerLabel}</span>
-        {activeJob && (
-          <span className="ml-2 shrink-0">
-            <StatusBadge status={activeJob.status} />
-          </span>
-        )}
-        <FaChevronDown
-          className={`ml-2 shrink-0 transition-transform ${expanded ? 'rotate-180' : ''}`}
-        />
-      </button>
+      {!controlled && (
+        <button
+          type="button"
+          data-testid="auto-update-toggle"
+          aria-expanded={expanded}
+          aria-controls={panelId}
+          onClick={() => setExpanded(v => !v)}
+          className="flex items-center w-full text-xs px-3 py-2 bg-[color:var(--surface-2)] text-[color:var(--text-default)] rounded-md hover:bg-[color:var(--surface-hover)]/80 border border-[color:var(--border-subtle)] transition-colors hover:cursor-pointer"
+        >
+          {/* Leading meaning-icon (scheduled). Status is carried by the
+              clock's COLOUR — green when enabled, muted when off/paused —
+              so there is no separate status dot cluttering the row. Red is
+              deliberately reserved for a real failed run, not for the normal
+              "not enabled" state. */}
+          <FaClock
+            aria-hidden
+            className={`shrink-0 ${isActive ? 'text-[color:var(--success-fg)]' : 'text-[color:var(--text-muted)]'}`}
+          />
+          <span className="ml-2 flex-1 min-w-0 truncate text-left">{triggerLabel}</span>
+          {activeJob && (
+            <span className="ml-2 shrink-0">
+              <StatusBadge status={activeJob.status} />
+            </span>
+          )}
+          <FaChevronDown
+            className={`ml-2 shrink-0 transition-transform ${expanded ? 'rotate-180' : ''}`}
+          />
+        </button>
+      )}
 
-      {expanded && (
+      {isOpen && (
         <div
           id={panelId}
           data-testid="auto-update-card"
           data-state={isActive ? 'active' : schedule ? 'paused' : 'off'}
-          className="mt-2 rounded border border-gray-200 dark:border-gray-700 p-3 space-y-2"
+          className={
+            controlled
+              // Drawer under the action row: an accent left-rail, no boxed
+              // outline (design law: no dark outlines in the panel).
+              ? 'mt-2 border-l-2 border-[color:var(--accent)] pl-3 space-y-2'
+              : 'mt-2 rounded border border-[color:var(--border-subtle)] p-3 space-y-2'
+          }
         >
+          {controlled && (
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-[color:var(--text-muted)]">
+                Auto-update · {stateWord}
+              </span>
+              {activeJob && <StatusBadge status={activeJob.status} />}
+            </div>
+          )}
+          {/* One clean status line: cadence · next run · last result. */}
+          {controlled && schedule && (
+            <div className="text-[11px] text-[color:var(--text-muted)]">
+              {formatCadence(schedule.cron)}
+              {isActive && nextRunIso(schedule.cron) ? (
+                <> · next run <RelativeTime iso={nextRunIso(schedule.cron)} /></>
+              ) : null}
+              {compactLastRun(recentJobs) ? (
+                <> · <span data-testid="last-run-summary">{compactLastRun(recentJobs)}</span></>
+              ) : null}
+            </div>
+          )}
           {isActive ? (
             <>
-              {/* No status line here — the collapsed trigger already shows
-                  the cadence + running badge; repeating it in the panel was
-                  redundant (user UX feedback 2026-07-10). */}
-              <div data-testid="last-run-summary" className="text-xs text-gray-600 dark:text-gray-400">
-                {lastRunSummary(recentJobs)}
-              </div>
+              {/* No status line here — in card mode the collapsed trigger
+                  shows the cadence + running badge; in drawer mode the single
+                  status line above carries cadence · next run · last result
+                  (so the verbose summary only renders uncontrolled). */}
+              {!controlled && (
+                <div data-testid="last-run-summary" className="text-xs text-[color:var(--text-muted)]">
+                  {lastRunSummary(recentJobs)}
+                </div>
+              )}
 
               {/* 2x2 grid so the four actions align in clean columns. "Edit
                   schedule" opens the editor in a MODAL — the narrow sidebar
                   cramped the inline form (user UX feedback 2026-07-10). */}
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
                   data-testid="edit-schedule"
+                  disabled={disabled}
                   onClick={() => setEditing(true)}
-                  className="px-3 py-1 text-xs rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800"
+                  className={drawerBtn}
                 >
                   Edit schedule
                 </button>
                 <button
                   type="button"
                   data-testid="run-now"
-                  disabled={!!activeJob}
+                  disabled={!!activeJob || disabled}
                   onClick={async () => {
                     setActionError(null);
                     const resp = await fetch('/api/jobs/trigger/STALE_UPDATE', {
@@ -185,7 +334,7 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
                     }
                     refreshJobs();
                   }}
-                  className="px-3 py-1 text-xs rounded border border-blue-500 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950 disabled:opacity-50"
+                  className={drawerBtn}
                 >
                   {activeJob ? 'Already running' : 'Run now'}
                 </button>
@@ -201,7 +350,7 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
                     }
                     refreshSchedules();
                   }}
-                  className="px-3 py-1 text-xs rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800"
+                  className={drawerBtn}
                 >
                   Pause
                 </button>
@@ -221,13 +370,13 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
                   // "Disable + delete" read as if something bigger got deleted
                   // (user UX feedback 2026-07-10); name the object instead.
                   title="Remove this update schedule. The context itself is not affected."
-                  className="px-3 py-1 text-xs rounded border border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950"
+                  className={drawerBtnDanger}
                 >
                   Delete schedule
                 </button>
               </div>
               {actionError && !editing && (
-                <div data-testid="card-error" className="text-xs text-red-600 dark:text-red-400">
+                <div data-testid="card-error" className="text-xs text-[color:var(--danger-fg)]">
                   {actionError}
                 </div>
               )}
@@ -237,20 +386,21 @@ export function AutoUpdateCard({ repoKey }: AutoUpdateCardProps) {
               {/* No duplicate "Auto-update is off" line — the collapsed
                   trigger label already states off/paused (user UX feedback
                   2026-07-10). */}
-              <p className="text-xs text-gray-500">
+              <p className="text-[11px] text-[color:var(--text-muted)]">
                 When on, the wiki refreshes only the pages whose source files
                 changed since the last run. Click below to set a cadence.
               </p>
               <button
                 type="button"
                 data-testid="enable-auto-update"
+                disabled={disabled}
                 onClick={() => setEditing(true)}
-                className="px-3 py-1 text-xs rounded border border-blue-500 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950"
+                className={drawerBtn}
               >
                 Enable auto-update
               </button>
               {actionError && !editing && (
-                <div data-testid="card-error" className="text-xs text-red-600 dark:text-red-400">
+                <div data-testid="card-error" className="text-xs text-[color:var(--danger-fg)]">
                   {actionError}
                 </div>
               )}
@@ -320,20 +470,21 @@ function ScheduleEditorModal({
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  return (
+  if (typeof document === 'undefined') return null;
+  return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[color:var(--overlay)]"
       onClick={closeIfIdle}
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Update schedule"
-        className="bg-[var(--card-bg)] border border-[var(--border-color)] rounded-lg shadow-xl w-full max-w-md mx-4 p-6"
+        className="bg-[color:var(--surface-1)] border border-[color:var(--border-subtle)] rounded-lg shadow-xl w-full max-w-md mx-4 p-6"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between mb-4">
-          <h3 className="text-base font-semibold text-[var(--foreground)] font-serif">
+          <h3 className="text-base font-semibold text-[color:var(--text-default)]">
             Update schedule
           </h3>
           <button
@@ -341,7 +492,7 @@ function ScheduleEditorModal({
             onClick={closeIfIdle}
             disabled={saving}
             aria-label="Close"
-            className="text-[var(--muted)] hover:text-[var(--foreground)] disabled:opacity-50"
+            className="text-[color:var(--text-muted)] hover:text-[color:var(--text-strong)] disabled:opacity-50"
           >
             <FaTimes />
           </button>
@@ -355,13 +506,14 @@ function ScheduleEditorModal({
         {error && (
           <div
             data-testid="schedule-editor-error"
-            className="mt-3 text-xs text-red-600 dark:text-red-400"
+            className="mt-3 text-xs text-[color:var(--danger-fg)]"
           >
             {error}
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -411,7 +563,7 @@ function ScheduleEditor({
   return (
     <div data-testid="schedule-editor" className="space-y-2 text-sm">
       <fieldset className="space-y-1">
-        <legend className="text-xs uppercase tracking-wider text-gray-500">Cadence</legend>
+        <legend className="text-xs uppercase tracking-wider text-[color:var(--text-muted)]">Cadence</legend>
         <label className="flex items-center gap-2">
           <input type="radio" name="cadence" checked={cadence === 'off'}
                  onChange={() => setCadence('off')}
@@ -427,7 +579,7 @@ function ScheduleEditor({
                  onChange={e => setDailyTime(e.target.value)}
                  onFocus={() => setCadence('daily')}
                  disabled={cadence !== 'daily'}
-                 className="px-1 py-0.5 border border-gray-300 dark:border-gray-600 rounded text-xs"
+                 className="px-1 py-0.5 border border-[color:var(--border-default)] rounded text-xs bg-[color:var(--surface-1)]"
                  data-testid="daily-time" />
           local time
         </label>
@@ -441,7 +593,7 @@ function ScheduleEditor({
                   onFocus={() => setCadence('weekly')}
                   disabled={cadence !== 'weekly'}
                   data-testid="weekly-dow"
-                  className="px-1 py-0.5 border border-gray-300 dark:border-gray-600 rounded text-xs">
+                  className="px-1 py-0.5 border border-[color:var(--border-default)] rounded text-xs bg-[color:var(--surface-1)]">
             <option value={0}>Sunday</option>
             <option value={1}>Monday</option>
             <option value={2}>Tuesday</option>
@@ -456,7 +608,7 @@ function ScheduleEditor({
                  onFocus={() => setCadence('weekly')}
                  disabled={cadence !== 'weekly'}
                  data-testid="weekly-time"
-                 className="px-1 py-0.5 border border-gray-300 dark:border-gray-600 rounded text-xs" />
+                 className="px-1 py-0.5 border border-[color:var(--border-default)] rounded text-xs bg-[color:var(--surface-1)]" />
           local time
         </label>
         <label className="flex items-start gap-2">
@@ -474,7 +626,7 @@ function ScheduleEditor({
         </label>
       </fieldset>
 
-      <p className="text-xs text-gray-500">
+      <p className="text-xs text-[color:var(--text-muted)]">
         Auto-update reads commits since the last run and refreshes only
         the pages whose source files changed. To rebuild the wiki from
         scratch, click &quot;Regenerate wiki&quot; on the main repo card.
@@ -493,7 +645,7 @@ function ScheduleEditor({
               setPending(false);
             }
           }}
-          className="px-3 py-1 text-xs rounded border border-blue-500 bg-blue-500 text-white hover:bg-blue-600 disabled:opacity-50"
+          className="px-3 py-1 text-xs rounded border border-[color:var(--accent)] bg-[color:var(--accent)] text-[color:var(--on-accent)] hover:bg-[color:var(--accent-hover)] disabled:opacity-50"
         >
           {pending ? 'Saving...' : 'Save'}
         </button>
@@ -502,11 +654,11 @@ function ScheduleEditor({
           data-testid="schedule-cancel-edit"
           disabled={pending}
           onClick={onCancel}
-          className="px-3 py-1 text-xs rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-50"
+          className="px-3 py-1 text-xs rounded border border-[color:var(--border-default)] hover:bg-[color:var(--surface-hover)] transition-colors disabled:opacity-50"
         >
           Cancel
         </button>
-        <span className="ml-auto text-xs text-gray-500">
+        <span className="ml-auto text-xs text-[color:var(--text-muted)]">
           → cron <code className="font-mono">{composed}</code>
         </span>
         <label className="text-xs flex items-center gap-1">

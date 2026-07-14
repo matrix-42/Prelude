@@ -12,11 +12,14 @@ import React from 'react';
 
 export interface SeriesPoint { bucket: string; count: number }
 
+// Categorical series colors — dataviz-validated CSS tokens (--cat-1..4,
+// light+dark steps defined in globals.css). Assigned by fixed index order,
+// never cycled by rank.
 const PALETTE = [
-  { bar: 'bg-blue-500', dot: 'bg-blue-500' },
-  { bar: 'bg-emerald-500', dot: 'bg-emerald-500' },
-  { bar: 'bg-amber-500', dot: 'bg-amber-500' },
-  { bar: 'bg-violet-500', dot: 'bg-violet-500' },
+  { bar: 'bg-[color:var(--cat-1)]', dot: 'bg-[color:var(--cat-1)]' },
+  { bar: 'bg-[color:var(--cat-2)]', dot: 'bg-[color:var(--cat-2)]' },
+  { bar: 'bg-[color:var(--cat-3)]', dot: 'bg-[color:var(--cat-3)]' },
+  { bar: 'bg-[color:var(--cat-4)]', dot: 'bg-[color:var(--cat-4)]' },
 ];
 
 /** Short label for a bucket key: "2026-07-01" → "7/1", hour → "14:00". */
@@ -48,7 +51,7 @@ export function TimeSeriesChart({ series, labels, testid, height = 160 }: {
   if (buckets.length === 0) {
     return (
       <div data-testid={testid}
-           className="flex items-center justify-center text-sm text-gray-500"
+           className="flex items-center justify-center text-sm text-[color:var(--text-muted)]"
            style={{ height }}>
         No activity in this range.
       </div>
@@ -76,14 +79,14 @@ export function TimeSeriesChart({ series, labels, testid, height = 160 }: {
           </div>
         ))}
       </div>
-      <div className="flex gap-[3px] mt-1 text-xs text-gray-500">
+      <div className="flex gap-[3px] mt-1 text-xs text-[color:var(--text-muted)]">
         {buckets.map((b, i) => (
           <div key={b} className="flex-1 text-center overflow-hidden whitespace-nowrap">
             {i % labelEvery === 0 ? bucketLabel(b) : ' '}
           </div>
         ))}
       </div>
-      <div className="flex flex-wrap gap-4 mt-3 text-sm text-gray-600 dark:text-gray-400">
+      <div className="flex flex-wrap gap-4 mt-3 text-sm text-[color:var(--text-muted)]">
         {names.map((n, i) => (
           <span key={n} className="inline-flex items-center gap-1.5">
             <span className={`inline-block w-2.5 h-2.5 rounded-sm ${PALETTE[i % PALETTE.length].dot}`} />
@@ -102,24 +105,28 @@ export function DistBars({ data, colorFor, testid }: {
   colorFor?: (key: string) => string;
   testid?: string;
 }) {
+  // CR-001 (dataviz non-negotiable): color follows the ENTITY, never its
+  // rank. Fix a palette index per key from the data's own key order BEFORE
+  // sorting rows for display, so re-ranking never repaints a category.
+  const colorIndex = new Map(Object.keys(data).map((k, i) => [k, i]));
   const entries = Object.entries(data).sort((a, b) => b[1] - a[1]);
   const total = entries.reduce((s, [, v]) => s + v, 0);
   if (entries.length === 0 || total === 0) {
-    return <p data-testid={testid} className="text-sm text-gray-500">Nothing yet.</p>;
+    return <p data-testid={testid} className="text-sm text-[color:var(--text-muted)]">Nothing yet.</p>;
   }
   return (
     <div data-testid={testid} className="space-y-2">
-      {entries.map(([k, v], i) => (
+      {entries.map(([k, v]) => (
         <div key={k} className="flex items-center gap-2 text-sm">
           <span className="w-36 shrink-0 truncate" title={k}>{k}</span>
-          <div className="flex-1 h-4 rounded bg-gray-100 dark:bg-gray-800 overflow-hidden">
+          <div className="flex-1 h-4 rounded bg-[color:var(--surface-3)] overflow-hidden">
             <div
-              className={`h-full rounded ${colorFor ? colorFor(k) : PALETTE[i % PALETTE.length].bar} opacity-80`}
+              className={`h-full rounded ${colorFor ? colorFor(k) : PALETTE[(colorIndex.get(k) ?? 0) % PALETTE.length].bar} opacity-80`}
               style={{ width: `${Math.max(2, Math.round((v / total) * 100))}%` }} />
           </div>
           <span className="w-14 shrink-0 text-right tabular-nums">
             {v}
-            <span className="text-xs text-gray-500"> ({Math.round((v / total) * 100)}%)</span>
+            <span className="text-xs text-[color:var(--text-muted)]"> ({Math.round((v / total) * 100)}%)</span>
           </span>
         </div>
       ))}

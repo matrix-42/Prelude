@@ -58,17 +58,19 @@ export default function FaqPage({ params }: { params: Promise<{ key: string }> }
   };
 
   return (
+    /* U14L-001: the inset pane is overflow-hidden — this route owns its scroll. */
+    <div className="min-h-0 flex-1 overflow-y-auto">
     <div className="mx-auto max-w-5xl p-6 text-base" data-testid="faq-page">
       <h1 className="mb-1 text-2xl font-bold">FAQ — {decodeURIComponent(key)}</h1>
       <p className="mb-6 text-sm opacity-70">
         Usage-driven question cache: rankings show what agents asked; served
         entries have source-verified pages shipped to skills.
       </p>
-      {error && <div className="mb-4 text-red-600">{error}</div>}
+      {error && <div className="mb-4 text-[color:var(--danger-fg)]">{error}</div>}
 
       <div className="mb-8 grid gap-4 md:grid-cols-3" data-testid="faq-rankings">
         {WINDOWS.map(([wk, title]) => (
-          <div key={wk} className="rounded border border-gray-300 p-3 dark:border-gray-700">
+          <div key={wk} className="rounded border border-[color:var(--border-subtle)] p-3">
             <h2 className="mb-2 font-semibold">{title}</h2>
             {(windows[wk] ?? []).length === 0 ? (
               <div className="text-sm opacity-60">No published FAQs in this window yet.</div>
@@ -91,7 +93,7 @@ export default function FaqPage({ params }: { params: Promise<{ key: string }> }
       </div>
 
       {unanswered.length > 0 && (
-        <div className="mb-8 rounded border border-dashed border-gray-300 p-3 dark:border-gray-700">
+        <div className="mb-8 rounded border border-dashed border-[color:var(--border-subtle)] p-3">
           <h2 className="mb-2 font-semibold">Hot questions awaiting answers</h2>
           <ul className="list-disc pl-5 text-sm opacity-80">
             {unanswered.map((c) => (
@@ -146,6 +148,7 @@ export default function FaqPage({ params }: { params: Promise<{ key: string }> }
           </tbody>
         </table>
       </div>
+    </div>
     </div>
   );
 }

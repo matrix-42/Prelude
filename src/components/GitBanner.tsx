@@ -66,10 +66,10 @@ export default function GitBanner({ git, variant = 'compact', className = '' }: 
     ].filter(Boolean);
 
     return (
-      <div className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[var(--muted)] font-mono ${className}`}>
+      <div className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[color:var(--text-muted)] font-mono ${className}`}>
         <span>{parts.join(' · ')}</span>
         {git.dirty && (
-          <span className="px-1.5 py-0.5 rounded bg-[var(--highlight)]/15 text-[var(--highlight)] font-sans font-medium text-[10px] uppercase tracking-wide">
+          <span className="px-1.5 py-0.5 rounded bg-[color:var(--danger-soft)]/15 text-[color:var(--danger-fg)] font-sans font-medium text-[10px] uppercase tracking-wide">
             dirty
           </span>
         )}
@@ -79,15 +79,15 @@ export default function GitBanner({ git, variant = 'compact', className = '' }: 
 
   // Full variant — viewer header
   return (
-    <div className={`flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted)] font-mono ${className}`}>
+    <div className={`flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[color:var(--text-muted)] font-mono ${className}`}>
       <span>
-        <span className="text-[var(--foreground)]/80">branch</span>{' '}
-        <span className="text-[var(--accent-primary)]">{branch}</span>
+        <span className="text-[color:var(--text-default)]/80">branch</span>{' '}
+        <span className="text-[color:var(--accent-fg)]">{branch}</span>
       </span>
       <span>·</span>
       <span>
-        <span className="text-[var(--foreground)]/80">commit</span>{' '}
-        <span className="text-[var(--accent-primary)]">{short}</span>
+        <span className="text-[color:var(--text-default)]/80">commit</span>{' '}
+        <span className="text-[color:var(--accent-fg)]">{short}</span>
       </span>
       {author && committedOn && (
         <>
@@ -102,12 +102,12 @@ export default function GitBanner({ git, variant = 'compact', className = '' }: 
         </>
       )}
       {git.dirty && (
-        <span className="ml-1 px-1.5 py-0.5 rounded bg-[var(--highlight)]/15 text-[var(--highlight)] font-sans font-medium text-[10px] uppercase tracking-wide">
+        <span className="ml-1 px-1.5 py-0.5 rounded bg-[color:var(--danger-soft)]/15 text-[color:var(--danger-fg)] font-sans font-medium text-[10px] uppercase tracking-wide">
           dirty
         </span>
       )}
       {git.commit_subject && (
-        <div className="w-full text-[var(--muted)]/80 italic font-sans truncate mt-0.5" title={git.commit_subject}>
+        <div className="w-full text-[color:var(--text-muted)]/80 italic font-sans truncate mt-0.5" title={git.commit_subject}>
           &ldquo;{git.commit_subject}&rdquo;
         </div>
       )}

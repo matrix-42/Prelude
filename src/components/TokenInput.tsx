@@ -57,17 +57,17 @@ export default function TokenInput({
         <button
           type="button"
           onClick={onToggleTokenSection}
-          className="text-sm text-[var(--accent-primary)] hover:text-[var(--highlight)] flex items-center transition-colors border-b border-[var(--border-color)] hover:border-[var(--accent-primary)] pb-0.5 mb-2"
+          className="text-sm text-[color:var(--accent-fg)] flex items-center transition-colors border-b border-[color:var(--border-subtle)] hover:border-[color:var(--accent)] pb-0.5 mb-2"
         >
           {showTokenSection ? t.form?.hideTokens || 'Hide Access Tokens' : t.form?.addTokens || 'Add Access Tokens for Private Repositories'}
         </button>
       )}
 
       {showTokenSection && (
-        <div className="mt-2 p-4 bg-[var(--background)]/50 rounded-md border border-[var(--border-color)]">
+        <div className="mt-2 p-4 bg-[color:var(--surface-2)] rounded-md border border-[color:var(--border-subtle)]">
           {allowPlatformChange && (
             <div className="mb-3">
-              <label className="block text-xs font-medium text-[var(--foreground)] mb-2">
+              <label className="block text-xs font-medium text-[color:var(--text-default)] mb-2">
                 {t.form?.selectPlatform || 'Select Platform'}
               </label>
               <div className="flex gap-2">
@@ -75,8 +75,8 @@ export default function TokenInput({
                   type="button"
                   onClick={() => setSelectedPlatform('github')}
                   className={`flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-md border transition-all ${selectedPlatform === 'github'
-                    ? 'bg-[var(--accent-primary)]/10 border-[var(--accent-primary)] text-[var(--accent-primary)] shadow-sm'
-                    : 'border-[var(--border-color)] text-[var(--foreground)] hover:bg-[var(--background)]'
+                    ? 'bg-[color:var(--accent-soft)] border-[color:var(--accent)] text-[color:var(--accent-fg)] shadow-sm'
+                    : 'border-[color:var(--border-default)] text-[color:var(--text-default)] hover:bg-[color:var(--surface-hover)]'
                     }`}
                 >
                   <span className="text-sm">GitHub</span>
@@ -85,8 +85,8 @@ export default function TokenInput({
                   type="button"
                   onClick={() => setSelectedPlatform('gitlab')}
                   className={`flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-md border transition-all ${selectedPlatform === 'gitlab'
-                    ? 'bg-[var(--accent-primary)]/10 border-[var(--accent-primary)] text-[var(--accent-primary)] shadow-sm'
-                    : 'border-[var(--border-color)] text-[var(--foreground)] hover:bg-[var(--background)]'
+                    ? 'bg-[color:var(--accent-soft)] border-[color:var(--accent)] text-[color:var(--accent-fg)] shadow-sm'
+                    : 'border-[color:var(--border-default)] text-[color:var(--text-default)] hover:bg-[color:var(--surface-hover)]'
                     }`}
                 >
                   <span className="text-sm">GitLab</span>
@@ -95,8 +95,8 @@ export default function TokenInput({
                   type="button"
                   onClick={() => setSelectedPlatform('bitbucket')}
                   className={`flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-md border transition-all ${selectedPlatform === 'bitbucket'
-                    ? 'bg-[var(--accent-primary)]/10 border-[var(--accent-primary)] text-[var(--accent-primary)] shadow-sm'
-                    : 'border-[var(--border-color)] text-[var(--foreground)] hover:bg-[var(--background)]'
+                    ? 'bg-[color:var(--accent-soft)] border-[color:var(--accent)] text-[color:var(--accent-fg)] shadow-sm'
+                    : 'border-[color:var(--border-default)] text-[color:var(--text-default)] hover:bg-[color:var(--surface-hover)]'
                     }`}
                 >
                   <span className="text-sm">Bitbucket</span>
@@ -106,7 +106,7 @@ export default function TokenInput({
           )}
 
           <div>
-            <label htmlFor="access-token" className="block text-xs font-medium text-[var(--foreground)] mb-2">
+            <label htmlFor="access-token" className="block text-xs font-medium text-[color:var(--text-default)] mb-2">
               {(t.form?.personalAccessToken || 'Personal Access Token').replace('{platform}', platformName)}
             </label>
             <div className="flex gap-2 items-stretch">
@@ -129,13 +129,13 @@ export default function TokenInput({
                     ? '•••• stored — leave blank to reuse, or type to replace'
                     : (t.form?.tokenPlaceholder || 'Enter your access token').replace('{platform}', platformName)
                 }
-                className="input-japanese block w-full px-3 py-2 rounded-md bg-transparent text-[var(--foreground)] focus:outline-none focus:border-[var(--accent-primary)] text-sm"
+                className="block w-full rounded-md border border-[color:var(--border-default)] bg-[color:var(--surface-1)] px-3 py-2 text-sm text-[color:var(--text-default)] outline-none focus:border-[color:var(--focus-ring)]"
               />
               <button
                 type="button"
                 onClick={() => setRevealToken(v => !v)}
                 aria-label={revealToken ? 'Hide token' : 'Show token'}
-                className="px-3 text-xs rounded-md border border-[var(--border-color)] text-[var(--foreground)] hover:bg-[var(--background)]/40"
+                className="px-3 text-xs rounded-md border border-[color:var(--border-default)] text-[color:var(--text-default)] hover:bg-[color:var(--surface-hover)]"
               >
                 {revealToken ? 'Hide' : 'Show'}
               </button>
@@ -144,14 +144,14 @@ export default function TokenInput({
                   type="button"
                   onClick={onClearStoredToken}
                   aria-label="Clear stored token"
-                  className="px-3 text-xs rounded-md border border-[var(--border-color)] text-[var(--foreground)] hover:bg-[var(--background)]/40"
+                  className="px-3 text-xs rounded-md border border-[color:var(--border-default)] text-[color:var(--text-default)] hover:bg-[color:var(--surface-hover)]"
                 >
                   Clear
                 </button>
               )}
             </div>
-            <div className="flex items-center mt-2 text-xs text-[var(--muted)]">
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4 mr-1 text-[var(--muted)]"
+            <div className="flex items-center mt-2 text-xs text-[color:var(--text-muted)]">
+              <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4 mr-1 text-[color:var(--text-muted)]"
                 fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
                   d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />

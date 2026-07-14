@@ -1,5 +1,6 @@
 'use client';
 
+import { createPortal } from 'react-dom';
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { cancelJob } from '@/utils/jobActions';
@@ -85,11 +86,14 @@ export function IdempotencyConflictModal({
       return;
     }
     setPhase('idle');
+    // M-006: the PARENT owns modal state. Parents clear the current conflict
+    // BEFORE replaying; if the retry surfaces a NEW conflict they set fresh
+    // state — an unconditional onClose() here wiped it.
     await onCancelAndRetry();
-    onClose();
   };
 
-  return (
+  if (typeof document === 'undefined') return null;
+  return createPortal(
     <div
       data-testid="idempotency-modal"
       role="dialog"
@@ -99,34 +103,34 @@ export function IdempotencyConflictModal({
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
       <div
-        className="w-full max-w-lg bg-white dark:bg-gray-900 rounded-lg shadow-xl border border-gray-200 dark:border-gray-700 overflow-hidden"
+        className="w-full max-w-lg bg-[color:var(--surface-1)] rounded-lg shadow-xl border border-[color:var(--border-subtle)] overflow-hidden"
         onClick={e => e.stopPropagation()}
       >
-        <header className="px-4 py-3 border-b border-gray-200 dark:border-gray-700">
+        <header className="px-4 py-3 border-b border-[color:var(--border-subtle)]">
           <h2
             id="idempotency-modal-title"
-            className="text-base font-semibold text-gray-900 dark:text-gray-100"
+            className="text-base font-semibold text-[color:var(--text-default)]"
           >
             A wiki regeneration is already running for this repo
           </h2>
         </header>
 
-        <div className="px-4 py-4 space-y-3 text-sm text-gray-700 dark:text-gray-300">
+        <div className="px-4 py-4 space-y-3 text-sm text-[color:var(--text-default)]">
           <p>
             The existing job was started with different settings:
           </p>
           {differingKeys.length === 0 ? (
-            <div data-testid="modal-no-diff" className="text-gray-500 italic">
+            <div data-testid="modal-no-diff" className="text-[color:var(--text-muted)] italic">
               (No semantic differences detected — try View existing job.)
             </div>
           ) : (
             <ul data-testid="modal-diff-list" className="text-xs font-mono space-y-1">
               {differingKeys.map(k => (
-                <li key={k} className="rounded bg-gray-50 dark:bg-gray-800/50 px-2 py-1">
-                  <span className="font-semibold text-gray-600 dark:text-gray-400">{k}:</span>
-                  {' '}<span className="text-gray-500">existing</span>{' '}{fmt(conflict.existing_params[k])}
+                <li key={k} className="rounded bg-[color:var(--surface-2)] px-2 py-1">
+                  <span className="font-semibold text-[color:var(--text-muted)]">{k}:</span>
+                  {' '}<span className="text-[color:var(--text-muted)]">existing</span>{' '}{fmt(conflict.existing_params[k])}
                   <br />
-                  <span className="ml-[5em] text-gray-500">this attempt</span>{' '}{fmt(conflict.attempted_params[k])}
+                  <span className="ml-[5em] text-[color:var(--text-muted)]">this attempt</span>{' '}{fmt(conflict.attempted_params[k])}
                 </li>
               ))}
             </ul>
@@ -136,17 +140,17 @@ export function IdempotencyConflictModal({
         {errorMessage && (
           <div
             data-testid="modal-error"
-            className="mx-4 mb-3 px-3 py-2 text-xs rounded border border-red-300 bg-red-50 dark:bg-red-950/30 dark:border-red-700 text-red-700 dark:text-red-300"
+            className="mx-4 mb-3 px-3 py-2 text-xs rounded border border-[color:var(--danger)] bg-[color:var(--danger-soft)] text-[color:var(--danger-fg)]"
           >
             {errorMessage}
           </div>
         )}
 
-        <footer className="px-4 py-3 border-t border-gray-200 dark:border-gray-700 flex flex-wrap gap-2 justify-end">
+        <footer className="px-4 py-3 border-t border-[color:var(--border-subtle)] flex flex-wrap gap-2 justify-end">
           <Link
-            href={`/jobs?selected=${conflict.existing_job_id}`}
+            href={`/activity?tab=jobs&selected=${conflict.existing_job_id}`}
             data-testid="modal-view-existing"
-            className="px-3 py-1.5 text-sm rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800"
+            className="px-3 py-1.5 text-sm rounded border border-[color:var(--border-subtle)] hover:bg-[color:var(--surface-2)]"
             onClick={onClose}
           >
             View existing job
@@ -156,7 +160,7 @@ export function IdempotencyConflictModal({
             data-testid="modal-cancel-and-retry"
             disabled={phase === 'cancelling'}
             onClick={handleCancelAndRetry}
-            className="px-3 py-1.5 text-sm rounded border border-blue-500 bg-blue-500 text-white hover:bg-blue-600 disabled:opacity-50"
+            className="px-3 py-1.5 text-sm rounded border border-[color:var(--accent)] bg-[color:var(--accent)] text-[color:var(--on-accent)] hover:bg-[color:var(--accent-hover)] disabled:opacity-50"
           >
             {phase === 'cancelling' ? 'Cancelling existing job...' : 'Cancel & start fresh'}
           </button>
@@ -165,12 +169,16 @@ export function IdempotencyConflictModal({
             data-testid="modal-dismiss"
             disabled={phase === 'cancelling'}
             onClick={onClose}
-            className="px-3 py-1.5 text-sm rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-50"
+            className="px-3 py-1.5 text-sm rounded border border-[color:var(--border-subtle)] hover:bg-[color:var(--surface-2)] disabled:opacity-50"
           >
             Dismiss
           </button>
         </footer>
       </div>
-    </div>
+    </div>,
+    /* M-005: portal to <body> — inside SidebarInset (transform = containing
+       block + stacking context) the fixed backdrop was clipped to the inset
+       and could not cover or block the z-10 sidebar. */
+    document.body,
   );
 }

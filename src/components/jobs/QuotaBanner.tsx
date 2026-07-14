@@ -23,7 +23,7 @@ export function QuotaBanner() {
     <div
       data-testid="quota-banner"
       role="status"
-      className="sticky top-0 z-30 px-4 py-2 bg-amber-100 dark:bg-amber-900/40 border-b border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-sm flex items-center gap-3"
+      className="sticky top-0 z-30 px-4 py-2 bg-[color:var(--warning-soft)] border-b border-[color:var(--warning)] text-[color:var(--warning-fg)] text-sm flex items-center gap-3"
     >
       <span aria-hidden>⏳</span>
       <span className="flex-1">
@@ -53,8 +53,8 @@ export function QuotaBanner() {
         )}
       </span>
       <Link
-        href="/jobs?status=RATE_LIMITED"
-        className="text-xs underline whitespace-nowrap hover:text-amber-700 dark:hover:text-amber-100"
+        href="/activity?tab=jobs&status=RATE_LIMITED"
+        className="text-xs underline whitespace-nowrap hover:text-[color:var(--warning-fg)]"
       >
         View affected jobs
       </Link>

@@ -8,12 +8,15 @@ export default function WikiProjectsPage() {
   const { messages } = useLanguage();
 
   return (
-    <div className="container mx-auto p-4">
-      <ProcessedProjects
-        showHeader={true}
-        messages={messages}
-        className=""
-      />
+    /* The inset pane is overflow-hidden — this route owns its scroll. */
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="container mx-auto p-4">
+        <ProcessedProjects
+          showHeader={true}
+          messages={messages}
+          className=""
+        />
+      </div>
     </div>
   );
 }

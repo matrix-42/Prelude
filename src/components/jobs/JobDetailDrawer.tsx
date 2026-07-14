@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Job } from '@/types/jobs';
 import { useJob } from '@/hooks/useJobs';
 import { StatusBadge } from './StatusBadge';
@@ -42,7 +43,8 @@ export function JobDetailDrawer({ jobId, onClose, onRetried }: JobDetailDrawerPr
 
   if (!jobId) return null;
 
-  return (
+  if (typeof document === 'undefined') return null;
+  return createPortal(
     <div
       data-testid="job-detail-drawer"
       data-job-id={jobId}
@@ -55,9 +57,9 @@ export function JobDetailDrawer({ jobId, onClose, onRetried }: JobDetailDrawerPr
         className="flex-1 bg-black/30 pointer-events-auto"
       />
       {/* Panel. */}
-      <aside className="w-[36rem] max-w-full bg-white dark:bg-gray-900 shadow-xl border-l border-gray-200 dark:border-gray-700 pointer-events-auto overflow-y-auto">
-        <header className="sticky top-0 bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-700 px-4 py-3 flex items-center gap-2">
-          <h2 className="text-sm font-semibold text-gray-700 dark:text-gray-200 truncate flex-1">
+      <aside className="w-[36rem] max-w-full bg-[color:var(--surface-1)] shadow-xl border-l border-[color:var(--border-subtle)] pointer-events-auto overflow-y-auto">
+        <header className="sticky top-0 bg-[color:var(--surface-1)] border-b border-[color:var(--border-subtle)] px-4 py-3 flex items-center gap-2">
+          <h2 className="text-sm font-semibold text-[color:var(--text-default)] truncate flex-1">
             Job <span className="font-mono">{jobId.slice(0, 8)}…</span>
           </h2>
           {job && <StatusBadge status={job.status} retryAt={job.retry_at} />}
@@ -66,14 +68,14 @@ export function JobDetailDrawer({ jobId, onClose, onRetried }: JobDetailDrawerPr
             data-testid="drawer-close"
             onClick={onClose}
             aria-label="Close"
-            className="ml-2 px-2 text-gray-500 hover:text-gray-800 dark:hover:text-gray-200"
+            className="ml-2 px-2 text-[color:var(--text-muted)] hover:text-[color:var(--text-strong)]"
           >
             ×
           </button>
         </header>
 
         {error && !job && (
-          <div data-testid="drawer-error" className="px-4 py-3 text-sm text-red-600 dark:text-red-400">
+          <div data-testid="drawer-error" className="px-4 py-3 text-sm text-[color:var(--danger-fg)]">
             Couldn&apos;t load job: {error}
           </div>
         )}
@@ -95,15 +97,15 @@ export function JobDetailDrawer({ jobId, onClose, onRetried }: JobDetailDrawerPr
             {actionError && (
               <div
                 data-testid="drawer-action-error"
-                className="mx-4 mb-3 px-3 py-2 text-xs rounded border border-red-300 bg-red-50 dark:bg-red-950/30 dark:border-red-700 text-red-700 dark:text-red-300"
+                className="mx-4 mb-3 px-3 py-2 text-xs rounded border border-[color:var(--danger)]/30 bg-[color:var(--danger-soft)] text-[color:var(--danger-fg)]"
               >
                 {actionError}
               </div>
             )}
             <ProgressSection job={job} />
             <ParamsSection job={job} />
-            <section className="px-4 py-3 border-t border-gray-200 dark:border-gray-700">
-              <h3 className="text-xs uppercase tracking-wider text-gray-500 mb-2">
+            <section className="px-4 py-3 border-t border-[color:var(--border-subtle)]">
+              <h3 className="text-xs uppercase tracking-wider text-[color:var(--text-muted)] mb-2">
                 Event timeline
               </h3>
               <EventTimeline jobId={job.job_id} />
@@ -111,7 +113,8 @@ export function JobDetailDrawer({ jobId, onClose, onRetried }: JobDetailDrawerPr
           </>
         )}
       </aside>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -121,7 +124,7 @@ function RateLimitBanner({ retryAt }: { retryAt: string }) {
     <div
       data-testid="rate-limit-banner"
       role="status"
-      className="mx-4 mt-3 mb-1 px-3 py-2.5 rounded border border-amber-300 bg-amber-50 dark:bg-amber-900/30 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs flex items-center gap-2"
+      className="mx-4 mt-3 mb-1 px-3 py-2.5 rounded border border-[color:var(--warning)]/30 bg-[color:var(--warning-soft)] text-[color:var(--warning-fg)] text-xs flex items-center gap-2"
     >
       <span aria-hidden>⏳</span>
       <span className="flex-1">
@@ -140,49 +143,49 @@ function RateLimitBanner({ retryAt }: { retryAt: string }) {
 
 function SummarySection({ job }: { job: Job }) {
   return (
-    <section className="px-4 py-3 border-b border-gray-200 dark:border-gray-700 grid grid-cols-2 gap-y-1 gap-x-3 text-xs">
-      <span className="text-gray-500">job_id</span>
+    <section className="px-4 py-3 border-b border-[color:var(--border-subtle)] grid grid-cols-2 gap-y-1 gap-x-3 text-xs">
+      <span className="text-[color:var(--text-muted)]">job_id</span>
       <span className="font-mono break-all">{job.job_id}</span>
-      <span className="text-gray-500">repo</span>
+      <span className="text-[color:var(--text-muted)]">repo</span>
       <span className="font-mono break-all">{job.repo_key}</span>
-      <span className="text-gray-500">type</span>
+      <span className="text-[color:var(--text-muted)]">type</span>
       <span>{job.job_type}</span>
-      <span className="text-gray-500">trigger</span>
+      <span className="text-[color:var(--text-muted)]">trigger</span>
       <span>{job.trigger}</span>
-      <span className="text-gray-500">priority</span>
+      <span className="text-[color:var(--text-muted)]">priority</span>
       <span>{['URGENT', 'HIGH', 'NORMAL'][job.priority] ?? job.priority}</span>
-      <span className="text-gray-500">provider</span>
+      <span className="text-[color:var(--text-muted)]">provider</span>
       <span>{job.provider}</span>
-      <span className="text-gray-500">created</span>
+      <span className="text-[color:var(--text-muted)]">created</span>
       <span><RelativeTime iso={job.created_at} /></span>
-      <span className="text-gray-500">started</span>
+      <span className="text-[color:var(--text-muted)]">started</span>
       <span><RelativeTime iso={job.started_at} /></span>
-      <span className="text-gray-500">completed</span>
+      <span className="text-[color:var(--text-muted)]">completed</span>
       <span><RelativeTime iso={job.completed_at} /></span>
       {job.retry_at && (
         <>
-          <span className="text-gray-500">retry_at</span>
+          <span className="text-[color:var(--text-muted)]">retry_at</span>
           <span><RelativeTime iso={job.retry_at} /></span>
         </>
       )}
       {job.retry_count > 0 && (
         <>
-          <span className="text-gray-500">retry_count</span>
+          <span className="text-[color:var(--text-muted)]">retry_count</span>
           <span>{job.retry_count}</span>
         </>
       )}
       {job.requeue_count > 0 && (
         <>
-          <span className="text-gray-500">requeue_count</span>
+          <span className="text-[color:var(--text-muted)]">requeue_count</span>
           <span>{job.requeue_count}</span>
         </>
       )}
       {job.error && (
         <>
-          <span className="text-gray-500 col-span-2 mt-1">error</span>
+          <span className="text-[color:var(--text-muted)] col-span-2 mt-1">error</span>
           <pre
             data-testid="drawer-error-message"
-            className="col-span-2 px-2 py-1 rounded bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 whitespace-pre-wrap break-all"
+            className="col-span-2 px-2 py-1 rounded bg-[color:var(--danger-soft)] text-[color:var(--danger-fg)] whitespace-pre-wrap break-all"
           >
             {job.error}
           </pre>
@@ -195,9 +198,9 @@ function SummarySection({ job }: { job: Job }) {
 
 function ProgressSection({ job }: { job: Job }) {
   return (
-    <section className="px-4 py-3 border-b border-gray-200 dark:border-gray-700 space-y-2">
-      <h3 className="text-xs uppercase tracking-wider text-gray-500">Progress</h3>
-      <div className="text-sm text-gray-800 dark:text-gray-200">
+    <section className="px-4 py-3 border-b border-[color:var(--border-subtle)] space-y-2">
+      <h3 className="text-xs uppercase tracking-wider text-[color:var(--text-muted)]">Progress</h3>
+      <div className="text-sm text-[color:var(--text-default)]">
         {job.progress.current_step || '—'}
       </div>
       {job.progress.pages_total > 0 && (
@@ -206,7 +209,7 @@ function ProgressSection({ job }: { job: Job }) {
             pct={job.progress.pct}
             label={`${job.progress.pages_completed} of ${job.progress.pages_total} pages`}
           />
-          <div className="text-xs text-gray-500">
+          <div className="text-xs text-[color:var(--text-muted)]">
             {job.progress.pages_completed} of {job.progress.pages_total} pages
           </div>
         </>
@@ -225,11 +228,11 @@ function ParamsSection({ job }: { job: Job }) {
   const raw = (job as unknown as { params?: unknown }).params;
   if (raw === undefined) return null;
   return (
-    <section className="px-4 py-3 border-b border-gray-200 dark:border-gray-700">
-      <h3 className="text-xs uppercase tracking-wider text-gray-500 mb-2">Params</h3>
+    <section className="px-4 py-3 border-b border-[color:var(--border-subtle)]">
+      <h3 className="text-xs uppercase tracking-wider text-[color:var(--text-muted)] mb-2">Params</h3>
       <pre
         data-testid="drawer-params"
-        className="text-xs font-mono p-2 rounded bg-gray-50 dark:bg-gray-800/50 overflow-x-auto"
+        className="text-xs font-mono p-2 rounded bg-[color:var(--surface-2)] overflow-x-auto"
       >
         {prettyJson(raw)}
       </pre>
@@ -270,14 +273,14 @@ function ActionsSection({
   };
 
   return (
-    <section className="px-4 py-3 border-b border-gray-200 dark:border-gray-700 flex flex-wrap gap-2">
+    <section className="px-4 py-3 border-b border-[color:var(--border-subtle)] flex flex-wrap gap-2">
       {cancellable && (
         <button
           type="button"
           data-testid="drawer-cancel"
           disabled={pending}
           onClick={() => wrap(() => cancelJob(job.job_id))}
-          className="px-3 py-1 text-xs rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-50"
+          className="px-3 py-1 text-xs rounded border border-[color:var(--border-default)] hover:bg-[color:var(--surface-hover)] disabled:opacity-50"
         >
           Cancel
         </button>
@@ -288,7 +291,7 @@ function ActionsSection({
           data-testid="drawer-resume"
           disabled={pending}
           onClick={() => wrap(() => resumeJob(job.job_id))}
-          className="px-3 py-1 text-xs rounded border border-blue-500 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950 disabled:opacity-50"
+          className="px-3 py-1 text-xs rounded border border-[color:var(--accent)] text-[color:var(--accent-fg)] hover:bg-[color:var(--accent-soft)] disabled:opacity-50"
         >
           Resume now
         </button>
@@ -314,7 +317,7 @@ function ActionsSection({
               setError(r.error);
             }
           }}
-          className="px-3 py-1 text-xs rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-50"
+          className="px-3 py-1 text-xs rounded border border-[color:var(--border-default)] hover:bg-[color:var(--surface-hover)] disabled:opacity-50"
         >
           Retry
         </button>

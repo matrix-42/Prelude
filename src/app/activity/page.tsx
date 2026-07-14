@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
 import { ActivityTable, Column } from '@/components/activity/ActivityTable';
 import { DetailDrawer, KVGrid, DetailBlock } from '@/components/activity/DetailDrawer';
 import { JobsTable } from '@/components/jobs/JobsTable';
@@ -68,9 +69,9 @@ function prettyJsonStr(s: string): string {
 // Restrained action colouring: secret.* (security-sensitive) stands out;
 // system.* is muted; everything else is the default action blue.
 function actionColor(action: string): string {
-  if (action.startsWith('secret.')) return 'text-amber-700 dark:text-amber-400';
-  if (action.startsWith('system.')) return 'text-gray-500';
-  return 'text-blue-700 dark:text-blue-300';
+  if (action.startsWith('secret.')) return 'text-[color:var(--warning-fg)]';
+  if (action.startsWith('system.')) return 'text-[color:var(--text-muted)]';
+  return 'text-[color:var(--accent-fg)]';
 }
 
 // Time-range options for the audit filter → ?since=ISO.
@@ -84,7 +85,7 @@ function JobLink({ jobId, onOpen }: { jobId: string; onOpen: (id: string) => voi
     <button
       type="button"
       onClick={() => onOpen(jobId)}
-      className="font-mono text-blue-600 dark:text-blue-400 hover:underline"
+      className="font-mono text-[color:var(--accent-fg)] hover:underline"
     >
       {jobId.slice(0, 8)}…
     </button>
@@ -92,7 +93,7 @@ function JobLink({ jobId, onOpen }: { jobId: string; onOpen: (id: string) => voi
 }
 
 const Badge = ({ children }: { children: React.ReactNode }) => (
-  <span className="inline-block rounded bg-gray-100 dark:bg-gray-800 px-1.5 py-0.5 text-xs text-gray-600 dark:text-gray-300">
+  <span className="inline-block rounded bg-[color:var(--surface-3)] px-1.5 py-0.5 text-xs text-[color:var(--text-muted)]">
     {children}
   </span>
 );
@@ -118,14 +119,14 @@ const OPEN_CONFLICT_STATUSES = ['pending', 'processing', 'deferred'];
 // dismissed_*=neutral.
 function ConflictStatusBadge({ status }: { status: string }) {
   const cls = status === 'resolved_fixed'
-    ? 'bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300'
+    ? 'bg-[color:var(--success-soft)] text-[color:var(--success-fg)]'
     : status === 'pending'
-      ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'
+      ? 'bg-[color:var(--warning-soft)] text-[color:var(--warning-fg)]'
       : status === 'processing'
-        ? 'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300'
+        ? 'bg-[color:var(--info-soft)] text-[color:var(--info-fg)]'
         : status === 'deferred'
-          ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900/40 dark:text-indigo-300'
-          : 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300';
+          ? 'bg-[color:var(--info-soft)] text-[color:var(--info-fg)]'
+          : 'bg-[color:var(--surface-3)] text-[color:var(--text-muted)]';
   return <span className={`inline-block rounded px-1.5 py-0.5 text-xs ${cls}`}>{status}</span>;
 }
 
@@ -134,7 +135,7 @@ function FilterBar({ children, count }: { children: React.ReactNode; count?: num
     <div className="flex flex-wrap items-center gap-2 mb-3">
       {children}
       {count !== undefined && (
-        <span className="ml-auto text-xs text-gray-500">{count} row{count === 1 ? '' : 's'}</span>
+        <span className="ml-auto text-xs text-[color:var(--text-muted)]">{count} row{count === 1 ? '' : 's'}</span>
       )}
     </div>
   );
@@ -154,7 +155,7 @@ function FilterSelect({
       data-testid={testid}
       value={value}
       onChange={e => onChange(e.target.value)}
-      className="px-2 py-1 text-xs border rounded bg-transparent border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300"
+      className="px-2 py-1 text-xs border rounded bg-transparent border-[color:var(--border-default)] text-[color:var(--text-default)]"
     >
       <option value="">{allLabel}</option>
       {options.map(o => <option key={o} value={o}>{o}</option>)}
@@ -165,13 +166,13 @@ function FilterSelect({
 
 // ----------------------------------------------------------------- Actions
 const ACTION_COLUMNS: Column<AuditEntry>[] = [
-  { key: 'ts', header: 'Time', className: 'whitespace-nowrap text-gray-500',
+  { key: 'ts', header: 'Time', className: 'whitespace-nowrap text-[color:var(--text-muted)]',
     render: r => <RelativeTime iso={r.ts} /> },
   { key: 'actor', header: 'Actor', render: r => (
       <span className="whitespace-nowrap">
         <Badge>{r.actor_kind}</Badge>
-        {r.actor ? <span className="ml-1 text-gray-500">{r.actor}</span> : null}
-        {r.via_token ? <span className="ml-1 text-amber-600 dark:text-amber-400">· {r.via_token}</span> : null}
+        {r.actor ? <span className="ml-1 text-[color:var(--text-muted)]">{r.actor}</span> : null}
+        {r.via_token ? <span className="ml-1 text-[color:var(--warning-fg)]">· {r.via_token}</span> : null}
       </span>
     ) },
   { key: 'action', header: 'Action',
@@ -181,11 +182,11 @@ const ACTION_COLUMNS: Column<AuditEntry>[] = [
     render: r => <span title={r.target ?? ''}>{r.target ?? '—'}</span> },
   { key: 'outcome', header: 'Outcome',
     render: r => r.outcome === 'ok'
-      ? <span className="text-green-600 dark:text-green-400">ok</span>
-      : <span className="text-red-600 dark:text-red-400">{r.outcome}</span> },
+      ? <span className="text-[color:var(--success-fg)]">ok</span>
+      : <span className="text-[color:var(--danger-fg)]">{r.outcome}</span> },
   { key: 'detail', header: 'Detail', render: r => {
       const s = JSON.stringify(r.detail);
-      return s === '{}' ? '—' : <code className="text-xs text-gray-500">{s}</code>;
+      return s === '{}' ? '—' : <code className="text-xs text-[color:var(--text-muted)]">{s}</code>;
     } },
 ];
 
@@ -224,7 +225,7 @@ function ActionsTab() {
           data-testid="filter-action-range"
           value={range}
           onChange={e => setRange(e.target.value)}
-          className="px-2 py-1 text-xs border rounded bg-transparent border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300"
+          className="px-2 py-1 text-xs border rounded bg-transparent border-[color:var(--border-default)] text-[color:var(--text-default)]"
         >
           <option value="">All time</option>
           <option value="1h">Last hour</option>
@@ -284,13 +285,13 @@ const CONFLICT_COLUMNS: Column<ConflictRow>[] = [
   { key: 'seen_count', header: 'Seen', className: 'text-right',
     render: r => r.seen_count },
   { key: 'last_seen_at', header: 'Last seen',
-    className: 'whitespace-nowrap text-gray-500',
+    className: 'whitespace-nowrap text-[color:var(--text-muted)]',
     render: r => <RelativeTime iso={r.last_seen_at} /> },
   { key: 'last_processed_at', header: 'Processed',
-    className: 'whitespace-nowrap text-gray-500',
+    className: 'whitespace-nowrap text-[color:var(--text-muted)]',
     render: r => <RelativeTime iso={r.last_processed_at} /> },
   { key: 'resolution', header: 'Resolution', className: 'max-w-[16rem] truncate',
-    render: r => <span title={r.resolution ?? ''} className="text-xs text-gray-500">{resolutionSummary(r.resolution)}</span> },
+    render: r => <span title={r.resolution ?? ''} className="text-xs text-[color:var(--text-muted)]">{resolutionSummary(r.resolution)}</span> },
 ];
 
 function ConflictsTab() {
@@ -340,16 +341,16 @@ function ConflictsTab() {
             className={
               'flex items-center gap-1 px-1.5 py-0.5 rounded text-xs border ' +
               (status === s && !openOnly
-                ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/40'
-                : 'border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-900/40')
+                ? 'border-[color:var(--accent)] bg-[color:var(--accent-soft)]'
+                : 'border-[color:var(--border-subtle)] hover:bg-[color:var(--surface-hover)]')
             }
           >
             <ConflictStatusBadge status={s} />
-            <span className="text-gray-500">{counts[s]}</span>
+            <span className="text-[color:var(--text-muted)]">{counts[s]}</span>
           </button>
         ))}
         {Object.keys(counts).length === 0 && (
-          <span className="text-xs text-gray-400">no conflicts reported</span>
+          <span className="text-xs text-[color:var(--text-disabled)]">no conflicts reported</span>
         )}
       </div>
 
@@ -357,7 +358,7 @@ function ConflictsTab() {
         <FilterSelect testid="filter-conflict-status" value={openOnly ? '' : status}
           onChange={v => { setOpenOnly(false); setStatus(v); }}
           options={CONFLICT_STATUSES} allLabel="All statuses" />
-        <label className="flex items-center gap-1 text-xs text-gray-600 dark:text-gray-300">
+        <label className="flex items-center gap-1 text-xs text-[color:var(--text-muted)]">
           <input type="checkbox" data-testid="filter-conflict-open" checked={openOnly}
             onChange={e => setOpenOnly(e.target.checked)} />
           Open only
@@ -418,13 +419,28 @@ function ConflictsTab() {
 function JobsTab() {
   const { data, isLoading, error, refresh } = useJobs({ limit: 200 });
   const [selJob, setSelJob] = useState<string | null>(null);
+  const [urlStatus, setUrlStatus] = useState<string | undefined>(undefined);
+
+  // CR-002 (sidebar-shell A): consume the deep-link params that
+  // /activity?tab=jobs&selected=…&status=… carries (QuotaBanner,
+  // IdempotencyConflictModal, and the /jobs redirect all produce them).
+  // useSearchParams (not a one-shot window.location read) so a Link to the
+  // same route with new params — e.g. clicking the QuotaBanner while
+  // already on /activity — is consumed too.
+  const searchParams = useSearchParams();
+  useEffect(() => {
+    const selected = searchParams.get('selected');
+    if (selected) setSelJob(selected);
+    const status = searchParams.get('status');
+    if (status) setUrlStatus(status);
+  }, [searchParams]);
 
   return (
     <>
       {error && (
         <div
           data-testid="jobs-error-banner"
-          className="mb-3 rounded border border-red-300 bg-red-50 dark:bg-red-950/30 dark:border-red-700 px-3 py-2 text-sm text-red-700 dark:text-red-300"
+          className="mb-3 rounded border border-[color:var(--danger)]/30 bg-[color:var(--danger-soft)] px-3 py-2 text-sm text-[color:var(--danger-fg)]"
         >
           Couldn&apos;t load jobs: {error}. Retrying automatically…
         </div>
@@ -433,12 +449,12 @@ function JobsTab() {
       {data && data.length === 0 && !isLoading ? (
         <div
           data-testid="jobs-empty-state"
-          className="rounded border border-dashed border-gray-300 dark:border-gray-700 px-6 py-12 text-center text-sm text-gray-500"
+          className="rounded border border-dashed border-[color:var(--border-default)] px-6 py-12 text-center text-sm text-[color:var(--text-muted)]"
         >
           No jobs yet — generate a wiki to start.
         </div>
       ) : (
-        <JobsTable jobs={data ?? []} onRowClick={(j: Job) => setSelJob(j.job_id)} />
+        <JobsTable jobs={data ?? []} onRowClick={(j: Job) => setSelJob(j.job_id)} initialStatus={urlStatus} />
       )}
 
       <JobDetailDrawer
@@ -451,15 +467,19 @@ function JobsTab() {
 }
 
 // ------------------------------------------------------------------- Page
-export default function ActivityPage() {
+function ActivityPageInner() {
   const [tab, setTab] = useState<Tab>('jobs');
 
-  // Deep-link support: /activity?tab=jobs (also how /jobs redirects in). Read
-  // from the URL on mount (client-only, so no Suspense boundary is needed).
+  // Deep-link support: /activity?tab=jobs (also how /jobs redirects in).
+  // CR-002 residual: reactive useSearchParams, not a one-shot mount read —
+  // a same-route Link (e.g. the QuotaBanner while already on /activity)
+  // must switch the tab too. Local tab clicks use history.replaceState,
+  // which deliberately does NOT update useSearchParams (no feedback loop).
+  const searchParams = useSearchParams();
   useEffect(() => {
-    const t = new URLSearchParams(window.location.search).get('tab');
+    const t = searchParams.get('tab');
     if (t === 'actions' || t === 'conflicts' || t === 'jobs') setTab(t);
-  }, []);
+  }, [searchParams]);
 
   const selectTab = (t: Tab) => {
     setTab(t);
@@ -473,14 +493,16 @@ export default function ActivityPage() {
   ];
 
   return (
-    <div className="max-w-screen-xl mx-auto px-4 py-6 space-y-4">
+    /* U14d: the inset pane is overflow-hidden — each route owns its scroll. */
+    <div className="min-h-0 flex-1 overflow-y-auto">
+    <div className="mx-auto w-full max-w-[1200px] px-6 py-6 space-y-4">
       <header className="flex items-baseline justify-between">
-        <h1 className="text-xl font-semibold text-gray-800 dark:text-gray-100">
+        <h1 className="text-[22px] font-semibold text-[color:var(--text-strong)]">
           Activity
         </h1>
       </header>
 
-      <div className="flex gap-1 border-b border-gray-200 dark:border-gray-800">
+      <div className="flex gap-1 border-b border-[color:var(--border-subtle)]">
         {tabs.map(t => {
           const active = tab === t.id;
           return (
@@ -492,8 +514,8 @@ export default function ActivityPage() {
               className={
                 'px-3 py-2 text-sm rounded-t transition-colors -mb-px border-b-2 ' +
                 (active
-                  ? 'border-blue-600 text-blue-700 dark:text-blue-300 font-semibold'
-                  : 'border-transparent text-gray-500 hover:text-gray-800 dark:hover:text-gray-200')
+                  ? 'border-[color:var(--accent)] text-[color:var(--accent-fg)] font-semibold'
+                  : 'border-transparent text-[color:var(--text-muted)] hover:text-[color:var(--text-strong)]')
               }
             >
               {t.label}
@@ -504,7 +526,22 @@ export default function ActivityPage() {
 
       {tab === 'actions' && <ActionsTab />}
       {tab === 'conflicts' && <ConflictsTab />}
-      {tab === 'jobs' && <JobsTab />}
+      {/* JobsTab reads useSearchParams; prerender needs a boundary. */}
+      {tab === 'jobs' && (
+        <Suspense fallback={null}>
+          <JobsTab />
+        </Suspense>
+      )}
     </div>
+    </div>
+  );
+}
+
+export default function ActivityPage() {
+  // ActivityPageInner reads useSearchParams; prerender needs a boundary.
+  return (
+    <Suspense fallback={null}>
+      <ActivityPageInner />
+    </Suspense>
   );
 }

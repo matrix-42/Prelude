@@ -36,6 +36,26 @@ export interface JobsTableProps {
   /** Show built-in filter chips above the table. Defaults to true on
    *  the global view. */
   showFilters?: boolean;
+  /**
+   * Deep-link seed for the status chips (?status=… on /activity?tab=jobs,
+   * e.g. the QuotaBanner's RATE_LIMITED link). Accepts a chip name
+   * (all/active/completed/failed) or a raw job status, mapped onto the
+   * nearest chip (RATE_LIMITED/RUNNING/PENDING → active).
+   */
+  initialStatus?: string;
+}
+
+/** Map a chip name or raw job status onto the chip model. */
+function toStatusFilter(v: string): StatusFilter | null {
+  const s = v.toLowerCase();
+  if (s === 'all' || s === 'active' || s === 'completed' || s === 'failed') {
+    return s as StatusFilter;
+  }
+  const raw = v.toUpperCase();
+  if (ACTIVE_STATUSES.includes(raw as JobStatus)) return 'active';
+  if (raw === 'COMPLETED') return 'completed';
+  if (raw === 'FAILED') return 'failed';
+  return null;
 }
 
 
@@ -47,7 +67,7 @@ function SkeletonRow({ showRepoColumn }: { showRepoColumn: boolean }) {
     <tr data-testid="skeleton-row">
       {Array.from({ length: ncols }).map((_, i) => (
         <td key={i} className="px-3 py-2">
-          <div className="h-4 bg-gray-200 dark:bg-gray-700 rounded animate-pulse" />
+          <div className="h-4 bg-[color:var(--surface-3)] rounded animate-pulse" />
         </td>
       ))}
     </tr>
@@ -60,10 +80,19 @@ export function JobsTable({
   onRowClick,
   showRepoColumn = true,
   showFilters = true,
+  initialStatus,
 }: JobsTableProps) {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [typeFilter, setTypeFilter] = useState<JobType | 'all'>('all');
   const [repoQuery, setRepoQuery] = useState('');
+
+  // Deep-link seed arrives after mount (read from the URL in an effect
+  // upstream), so respond to changes rather than only the first render.
+  React.useEffect(() => {
+    if (!initialStatus) return;
+    const mapped = toStatusFilter(initialStatus);
+    if (mapped) setStatusFilter(mapped);
+  }, [initialStatus]);
 
   const filtered = jobs.filter(job => {
     if (statusFilter === 'active' && !ACTIVE_STATUSES.includes(job.status)) return false;
@@ -88,8 +117,8 @@ export function JobsTable({
               className={
                 'px-2 py-1 text-xs rounded border ' +
                 (statusFilter === f
-                  ? 'bg-blue-500 text-white border-blue-500'
-                  : 'bg-transparent border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800')
+                  ? 'bg-[color:var(--accent)] text-[color:var(--on-accent)] border-[color:var(--accent)]'
+                  : 'bg-transparent border-[color:var(--border-default)] text-[color:var(--text-default)] hover:bg-[color:var(--surface-hover)]')
               }
             >
               {f}
@@ -99,7 +128,7 @@ export function JobsTable({
             data-testid="filter-type"
             value={typeFilter}
             onChange={e => setTypeFilter(e.target.value as JobType | 'all')}
-            className="ml-2 px-2 py-1 text-xs border rounded bg-transparent border-gray-300 dark:border-gray-600"
+            className="ml-2 px-2 py-1 text-xs border rounded bg-transparent border-[color:var(--border-default)]"
           >
             <option value="all">All types</option>
             <option value="GENERATE_WIKI">GENERATE_WIKI</option>
@@ -112,15 +141,15 @@ export function JobsTable({
               placeholder="Filter by repo..."
               value={repoQuery}
               onChange={e => setRepoQuery(e.target.value)}
-              className="ml-auto px-2 py-1 text-xs border rounded bg-transparent border-gray-300 dark:border-gray-600 w-48"
+              className="ml-auto px-2 py-1 text-xs border rounded bg-transparent border-[color:var(--border-default)] w-48"
             />
           )}
         </div>
       )}
 
-      <div className="overflow-x-auto rounded border border-gray-200 dark:border-gray-700">
-        <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-700 text-sm">
-          <thead className="bg-gray-50 dark:bg-gray-800/50 text-xs uppercase tracking-wider text-gray-600 dark:text-gray-400">
+      <div className="overflow-x-auto rounded border border-[color:var(--border-subtle)]">
+        <table className="min-w-full divide-y divide-[color:var(--border-subtle)] text-sm">
+          <thead className="bg-[color:var(--surface-2)] text-xs uppercase tracking-wider text-[color:var(--text-muted)]">
             <tr>
               <th className="px-3 py-2 text-left">Job ID</th>
               {showRepoColumn && <th className="px-3 py-2 text-left">Repo</th>}
@@ -131,7 +160,7 @@ export function JobsTable({
               <th className="px-3 py-2 text-left">Step / Progress</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
+          <tbody className="divide-y divide-[color:var(--border-subtle)]">
             {jobs.length === 0 ? (
               <>
                 <SkeletonRow showRepoColumn={showRepoColumn} />
@@ -143,7 +172,7 @@ export function JobsTable({
                 <td
                   data-testid="no-matches"
                   colSpan={showRepoColumn ? 7 : 6}
-                  className="px-3 py-8 text-center text-gray-500"
+                  className="px-3 py-8 text-center text-[color:var(--text-muted)]"
                 >
                   No jobs match the current filter.
                 </td>
@@ -156,30 +185,38 @@ export function JobsTable({
                   data-job-id={job.job_id}
                   onClick={() => onRowClick?.(job)}
                   className={
-                    'hover:bg-gray-50 dark:hover:bg-gray-800/50 ' +
+                    'hover:bg-[color:var(--surface-hover)] ' +
                     (onRowClick ? 'cursor-pointer' : '')
                   }
                 >
-                  <td className="px-3 py-2 font-mono text-sm text-gray-600 dark:text-gray-400">
+                  <td className="px-3 py-2 font-mono text-sm text-[color:var(--text-muted)]">
                     {job.job_id.slice(0, 8)}…
                   </td>
                   {showRepoColumn && (
                     <td className="px-3 py-2 text-sm" title={job.repo_key}>
-                      {repoLabel(job.repo_key)}
+                      {/* U7c: block wrapper with a width cap — in an auto-layout
+                          table `truncate` alone never bites, and one long value
+                          forces whole-page horizontal scrolling. */}
+                      <div className="max-w-[12rem] truncate">{repoLabel(job.repo_key)}</div>
                     </td>
                   )}
                   <td className="px-3 py-2 text-sm">{job.job_type}</td>
                   <td className="px-3 py-2">
                     <StatusBadge status={job.status} retryAt={job.retry_at} />
                   </td>
-                  <td className="px-3 py-2 text-sm text-gray-600 dark:text-gray-400">
+                  <td className="px-3 py-2 text-sm text-[color:var(--text-muted)]">
                     <RelativeTime iso={job.started_at ?? job.created_at} />
                   </td>
-                  <td className="px-3 py-2 text-sm text-gray-600 dark:text-gray-400">
+                  <td className="px-3 py-2 text-sm text-[color:var(--text-muted)]">
                     {formatDuration(job.started_at, job.completed_at)}
                   </td>
                   <td className="px-3 py-2 w-64">
-                    <div className="text-sm text-gray-700 dark:text-gray-300 truncate">
+                    {/* U7c: cap + tooltip — long step text must truncate inside
+                        the cell, never widen the table past the page. */}
+                    <div
+                      className="max-w-[18rem] truncate text-sm text-[color:var(--text-default)]"
+                      title={job.progress.current_step || undefined}
+                    >
                       {job.progress.current_step || '—'}
                     </div>
                     {job.progress.pages_total > 0 && (

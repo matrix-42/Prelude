@@ -1,9 +1,10 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useMemo } from 'react';
 import Link from 'next/link';
 import { FaTimes, FaTh, FaList, FaGithub, FaGitlab, FaBitbucket, FaFolder, FaGitAlt } from 'react-icons/fa';
 import GitBanner, { GitInfo } from './GitBanner';
+import { useContexts } from './ContextsProvider';
 
 interface AutoUpdateStatus {
   enabled: boolean;
@@ -99,23 +100,8 @@ export function formatCadence(cron?: string | null): string | null {
  *     rarely carry 'gitlab' in the domain). Never mutates identity/keys.
  *  A more robust long-term fix is to persist the provider the token probe
  *  already determines at onboarding. */
-export function platformOf(repoType: string, remoteUrl?: string | null): { key: string; label: string } {
-  if ((repoType || '').toLowerCase() === 'local') return { key: 'local', label: 'local' };
-  let host = '';
-  try { host = new URL(remoteUrl || '').host.toLowerCase(); } catch { host = ''; }
-  if (host) {
-    if (host === 'github.com' || host.endsWith('.github.com')) return { key: 'github', label: 'GitHub' };
-    if (host.includes('bitbucket')) return { key: 'bitbucket', label: 'Bitbucket' };
-    // gitlab.com, a *.gitlab.* host, OR any other self-hosted host.
-    return { key: 'gitlab', label: 'GitLab' };
-  }
-  // No usable URL — fall back to the stored type (may be historically off).
-  const t = (repoType || '').toLowerCase();
-  if (t === 'github') return { key: 'github', label: 'GitHub' };
-  if (t === 'gitlab') return { key: 'gitlab', label: 'GitLab' };
-  if (t === 'bitbucket') return { key: 'bitbucket', label: 'Bitbucket' };
-  return { key: 'git', label: repoType || 'git' };
-}
+import { platformOf } from '@/lib/platform';
+export { platformOf };
 
 function PlatformIcon({ platform }: { platform: string }) {
   switch (platform) {
@@ -127,15 +113,21 @@ function PlatformIcon({ platform }: { platform: string }) {
   }
 }
 
-export default function ProcessedProjects({ 
-  showHeader = true, 
-  maxItems, 
+export default function ProcessedProjects({
+  showHeader = true,
+  maxItems,
   className = "",
-  messages 
+  messages
 }: ProcessedProjectsProps) {
-  const [projects, setProjects] = useState<ProcessedProject[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  // CR-003 (sidebar-shell A): the context list is owned by
+  // ContextsProvider — this component consumes it instead of running its
+  // own fetch/delete, so the sidebar and this grid can never disagree.
+  const {
+    contexts: projects,
+    isLoading,
+    error,
+    deleteContext,
+  } = useContexts();
   const [searchQuery, setSearchQuery] = useState('');
   const [viewMode, setViewMode] = useState<'card' | 'list'>('card');
 
@@ -170,33 +162,6 @@ export default function ProcessedProjects({
       + `${project.local_path ? `&local_path=${encodeURIComponent(project.local_path)}` : ''}`;
   };
 
-  useEffect(() => {
-    const fetchProjects = async () => {
-      setIsLoading(true);
-      setError(null);
-      try {
-        const response = await fetch('/api/wiki/projects');
-        if (!response.ok) {
-          throw new Error(`Failed to fetch projects: ${response.statusText}`);
-        }
-        const data = await response.json();
-        if (data.error) {
-          throw new Error(data.error);
-        }
-        setProjects(data as ProcessedProject[]);
-      } catch (e: unknown) {
-        console.error("Failed to load projects from API:", e);
-        const message = e instanceof Error ? e.message : "An unknown error occurred.";
-        setError(message);
-        setProjects([]);
-      } finally {
-        setIsLoading(false);
-      }
-    };
-
-    fetchProjects();
-  }, []);
-
   // Filter projects based on search query
   const filteredProjects = useMemo(() => {
     if (!searchQuery.trim()) {
@@ -218,47 +183,16 @@ export default function ProcessedProjects({
     setSearchQuery('');
   };
 
+  // CR-003: deletion goes through the provider (branch-required +
+  // subfolder-scoped semantics live there now), so the sidebar list and
+  // this grid update together.
   const handleDelete = async (project: ProcessedProject) => {
     if (!confirm(`Are you sure you want to delete project ${project.name}?`)) {
       return;
     }
-    // Phase 4 E: branch is REQUIRED by the backend. Every wiki has a
-    // human-readable branch in the listing (defaults are populated by
-    // the backend); refuse to send the request without one rather than
-    // letting it 400.
-    const branch = (project.branch ?? '').trim();
-    if (!branch) {
-      alert(
-        `Cannot delete project ${project.name}: the server returned no branch ` +
-        `for this entry. Re-onboard the repo so its branch metadata is recorded.`,
-      );
-      return;
-    }
-    // P5: scope the delete to the entry's subfolder so deleting a scoped
-    // wiki targets the right one and never a sibling (whole-repo or another
-    // subfolder). Empty ⇒ omitted (whole-repo delete, byte-identical).
-    const sub = (project.subfolder ?? '').trim();
-    try {
-      const response = await fetch('/api/wiki/projects', {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          owner: project.owner,
-          repo: project.repo,
-          repo_type: project.repo_type,
-          language: project.language,
-          branch,
-          ...(sub ? { subfolder: sub } : {}),
-        }),
-      });
-      if (!response.ok) {
-        const errorBody = await response.json().catch(() => ({ error: response.statusText }));
-        throw new Error(errorBody.error || response.statusText);
-      }
-      setProjects(prev => prev.filter(p => p.id !== project.id));
-    } catch (e: unknown) {
-      console.error('Failed to delete project:', e);
-      alert(`Failed to delete project: ${e instanceof Error ? e.message : 'Unknown error'}`);
+    const err = await deleteContext(project);
+    if (err) {
+      alert(`Failed to delete project: ${err}`);
     }
   };
 

@@ -16,7 +16,18 @@ import ThemeToggle from '@/components/theme-toggle';
  * (e.g. a Playwright stack leaking into the shared .next cache) every call
  * fails with ERR_CONNECTION_REFUSED. Same-origin via the proxy is immune.
  */
-export function SettingsMenu() {
+export function SettingsMenu({
+  placement = 'dropdown',
+}: {
+  /**
+   * 'dropdown' — legacy top-right gear, panel drops down (pre-shell).
+   * 'sidebar'  — sidebar-footer row, panel pops UP from the bottom-left
+   *              (sidebar-shell Phase A6). Test anchors are identical in
+   *              both variants (accessible name "Settings",
+   *              settings-panel / auto-correction-toggle testids).
+   */
+  placement?: 'dropdown' | 'sidebar';
+}) {
   const [open, setOpen] = useState(false);
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
@@ -73,6 +84,8 @@ export function SettingsMenu() {
     }
   }
 
+  const isSidebar = placement === 'sidebar';
+
   return (
     <div className="relative" ref={ref} data-testid="settings-menu">
       <button
@@ -80,7 +93,11 @@ export function SettingsMenu() {
         aria-label="Settings"
         title="Settings"
         onClick={() => setOpen(o => !o)}
-        className="text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-100 rounded p-1.5 transition-colors"
+        className={
+          isSidebar
+            ? 'flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-[13px] text-sidebar-foreground/70 transition-colors duration-150 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-2'
+            : 'text-[color:var(--text-muted)] hover:text-[color:var(--text-default)] rounded p-1.5 transition-colors'
+        }
       >
         <svg viewBox="0 0 24 24" fill="none" className="w-5 h-5" aria-hidden="true">
           <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="2" />
@@ -92,22 +109,32 @@ export function SettingsMenu() {
             strokeLinejoin="round"
           />
         </svg>
+        {isSidebar && (
+          <span className="truncate group-data-[collapsible=icon]:hidden">
+            Settings
+          </span>
+        )}
       </button>
 
       {open && (
         <div
           data-testid="settings-panel"
-          className="absolute right-0 mt-2 w-72 rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-950 shadow-lg p-3 z-50"
+          className={
+            (isSidebar
+              ? 'absolute bottom-full left-0 mb-2 '
+              : 'absolute right-0 mt-2 ') +
+            'w-72 rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-1)] shadow-lg p-3 z-50'
+          }
         >
-          <div className="text-xs font-semibold uppercase tracking-wide text-gray-500 mb-2">
+          <div className="text-xs font-semibold uppercase tracking-wide text-[color:var(--text-muted)] mb-2">
             Settings
           </div>
 
           {/* Theme toggle lives here (user decision 2026-07-10) — it used to
               float top-right and overlap this gear; tucking it into the menu
               removes the collision and keeps one settings surface. */}
-          <div className="flex items-center justify-between gap-3 mb-3 pb-3 border-b border-gray-200 dark:border-gray-800">
-            <div className="text-sm font-medium text-gray-900 dark:text-gray-100">
+          <div className="flex items-center justify-between gap-3 mb-3 pb-3 border-b border-[color:var(--border-subtle)]">
+            <div className="text-sm font-medium text-[color:var(--text-default)]">
               Theme
             </div>
             <ThemeToggle />
@@ -124,7 +151,7 @@ export function SettingsMenu() {
               onClick={toggle}
               className={
                 'mt-0.5 shrink-0 relative inline-flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-50 ' +
-                (enabled ? 'bg-blue-600' : 'bg-gray-300 dark:bg-gray-700')
+                (enabled ? 'bg-[color:var(--accent)]' : 'bg-[color:var(--surface-2)] border border-[color:var(--border-default)]')
               }
             >
               <span
@@ -135,23 +162,23 @@ export function SettingsMenu() {
               />
             </button>
             <div>
-              <div className="text-sm font-medium text-gray-900 dark:text-gray-100">
+              <div className="text-sm font-medium text-[color:var(--text-default)]">
                 Auto Correction
               </div>
-              <div className="text-xs text-gray-500 mt-0.5">
+              <div className="text-xs text-[color:var(--text-muted)] mt-0.5">
                 Automatically review and fix reported wiki/source conflicts each night.
               </div>
               {enabled === null && !error && (
-                <div className="text-xs text-gray-400 mt-1">Loading…</div>
+                <div className="text-xs text-[color:var(--text-muted)] mt-1">Loading…</div>
               )}
               {error && (
-                <div className="text-xs text-red-600 mt-1">
+                <div className="text-xs text-[color:var(--danger-fg)] mt-1">
                   {error}{' '}
                   <button
                     type="button"
                     data-testid="settings-retry"
                     onClick={load}
-                    className="underline font-medium hover:text-red-700"
+                    className="underline font-medium hover:text-[color:var(--danger-fg)]"
                   >
                     Retry
                   </button>

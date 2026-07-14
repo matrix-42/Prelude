@@ -24,6 +24,10 @@ eggs/
 api/logs/
 .eggs/
 lib/
+# The `lib/` rule above is for Python build output; the frontend's
+# TypeScript helpers under src/lib must stay tracked (sidebar-shell A).
+!src/lib/
+!src/lib/**
 lib64/
 parts/
 sdist/

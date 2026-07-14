@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { FaSave, FaTimes, FaUndo } from 'react-icons/fa';
 import Markdown from '@/components/Markdown';
 import TokenInput from '@/components/TokenInput';
@@ -301,8 +302,12 @@ export function GenerationModal({
     setSubmitError(null);
     try {
       // Save guidance to disk whenever the user has entered something,
-      // so it persists and shows up pre-filled on the next open.
-      if (dirty) {
+      // so it persists and shows up pre-filled on the next open. Guard on
+      // non-empty: a dirty-but-EMPTY draft must never erase a stored guidance
+      // file (documented invariant "empty guidance never erases a stored
+      // file"; codex Step-S review BLOCKER — the old `if (dirty)` saved
+      // dirty-empty text and wiped the file before the request's guard ran).
+      if (dirty && guidanceText.trim()) {
         await onSaveGuidance();
       }
       // Flush file filters to parent state (for UI display after close)
@@ -455,7 +460,8 @@ export function GenerationModal({
     </div>
   ) : undefined;
 
-  return (
+  if (typeof document === 'undefined') return null;
+  return createPortal(
     <div
       data-testid="generation-modal"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm"
@@ -746,6 +752,7 @@ export function GenerationModal({
         </div>
 
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

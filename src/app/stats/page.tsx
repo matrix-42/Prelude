@@ -63,9 +63,9 @@ function repoLabel(key: string | null | undefined): string {
 }
 
 const JOB_STATUS_PILL: Record<string, string> = {
-  RATE_LIMITED: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300',
-  FAILED: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300',
-  CANCELLED: 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400',
+  RATE_LIMITED: 'bg-[color:var(--warning-soft)] text-[color:var(--warning-fg)]',
+  FAILED: 'bg-[color:var(--danger-soft)] text-[color:var(--danger-fg)]',
+  CANCELLED: 'bg-[color:var(--surface-3)] text-[color:var(--text-muted)]',
 };
 
 function statusPill(status: string) {
@@ -154,12 +154,12 @@ const HEADLINE_CARDS: Array<{ key: keyof Headline; label: string; hint?: string 
 
 function statusColor(status: string): string {
   switch (status) {
-    case 'completed': return 'text-green-700 dark:text-green-400';
-    case 'conflict_found': return 'text-amber-700 dark:text-amber-400';
-    case 'failed': return 'text-red-700 dark:text-red-400';
-    case 'incomplete': return 'text-gray-500';
-    case 'active': return 'text-blue-700 dark:text-blue-300';
-    default: return 'text-gray-700 dark:text-gray-300';
+    case 'completed': return 'text-[color:var(--success-fg)]';
+    case 'conflict_found': return 'text-[color:var(--warning-fg)]';
+    case 'failed': return 'text-[color:var(--danger-fg)]';
+    case 'incomplete': return 'text-[color:var(--text-muted)]';
+    case 'active': return 'text-[color:var(--info-fg)]';
+    default: return 'text-[color:var(--text-default)]';
   }
 }
 
@@ -370,8 +370,8 @@ export default function StatsPage() {
       onClick={() => setParam('tab', id)}
       className={`px-3 py-1.5 text-base rounded-md border transition-colors ${
         tab === id
-          ? 'bg-[var(--accent-primary)]/15 text-[var(--accent-primary)] border-[var(--accent-primary)]/30'
-          : 'bg-transparent border-gray-300 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800'
+          ? 'bg-[color:var(--accent-soft)] text-[color:var(--accent-fg)] border-[color:var(--accent)]/30'
+          : 'bg-transparent border-[color:var(--border-default)] hover:bg-[color:var(--surface-hover)]'
       }`}
     >
       {label}
@@ -379,14 +379,18 @@ export default function StatsPage() {
   );
 
   return (
-    <main className="max-w-6xl mx-auto px-4 py-6" data-testid="stats-page">
+    /* U7 (user, 2026-07-13): unified page shell — LEFT-ALIGNED (no mx-auto:
+       centered content shifts when width/scrollbar changes = the tab-switch
+       jump), same max-width/padding/title as Activity and Schedules. */
+    <div className="min-h-0 flex-1 overflow-y-auto">
+    <main className="mx-auto w-full max-w-[1200px] px-6 py-6" data-testid="stats-page">
       <div className="flex flex-wrap items-center gap-3 mb-5">
-        <h1 className="text-2xl font-semibold mr-auto">Usage Statistics</h1>
+        <h1 className="text-[22px] font-semibold text-[color:var(--text-strong)] mr-auto">Usage Statistics</h1>
         <select
           data-testid="stats-range"
           value={range}
           onChange={(e) => setParam('range', e.target.value)}
-          className="px-2 py-1.5 text-sm rounded-md border border-gray-300 dark:border-gray-700 bg-transparent"
+          className="px-2 py-1.5 text-sm rounded-md border border-[color:var(--border-default)] bg-transparent"
         >
           {Object.keys(RANGES).map((r) => (
             <option key={r} value={r}>last {r}</option>
@@ -396,7 +400,7 @@ export default function StatsPage() {
           <button
             type="button"
             onClick={() => setParam('repo_key', '')}
-            className="px-2 py-1.5 text-xs rounded-md border border-gray-300 dark:border-gray-700"
+            className="px-2 py-1.5 text-xs rounded-md border border-[color:var(--border-default)]"
             title="Clear the repo filter"
           >
             {repoFilter} ✕
@@ -412,7 +416,7 @@ export default function StatsPage() {
       </div>
 
       {error && (
-        <div className="rounded border border-red-300 bg-red-50 dark:bg-red-950/30 dark:border-red-700 px-3 py-2 text-sm text-red-700 dark:text-red-300 mb-4">
+        <div className="rounded border border-[color:var(--danger)]/30 bg-[color:var(--danger-soft)] px-3 py-2 text-sm text-[color:var(--danger-fg)] mb-4">
           Couldn&apos;t load stats: {error}
         </div>
       )}
@@ -424,17 +428,17 @@ export default function StatsPage() {
                data-testid="headline-cards">
             {HEADLINE_CARDS.map(({ key, label, hint }) => (
               <div key={key}
-                   className="rounded-lg border border-gray-200 dark:border-gray-700 p-3">
+                   className="rounded-lg border border-[color:var(--border-subtle)] p-3">
                 <div className="text-3xl font-semibold tabular-nums">
                   {loading || !headline ? '…' : headline[key]}
                 </div>
-                <div className="text-sm text-gray-500 mt-1">{label}</div>
-                {hint && <div className="text-xs text-gray-400">{hint}</div>}
+                <div className="text-sm text-[color:var(--text-muted)] mt-1">{label}</div>
+                {hint && <div className="text-xs text-[color:var(--text-disabled)]">{hint}</div>}
               </div>
             ))}
           </div>
 
-          <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
+          <div className="rounded-lg border border-[color:var(--border-subtle)] p-4">
             <h2 className="text-base font-semibold mb-3">Activity over time</h2>
             <TimeSeriesChart
               testid="activity-chart"
@@ -446,64 +450,64 @@ export default function StatsPage() {
           </div>
 
           <div className="grid sm:grid-cols-2 gap-4">
-            <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
+            <div className="rounded-lg border border-[color:var(--border-subtle)] p-4">
               <h2 className="text-base font-semibold mb-3">Conflict loop (quality)</h2>
               <KVGrid rows={[
                 ['Reported', String(headline?.conflicts_reported ?? '…')],
                 ['Resolved', String(headline?.conflicts_resolved ?? '…')],
               ]} />
             </div>
-            <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
+            <div className="rounded-lg border border-[color:var(--border-subtle)] p-4">
               <h2 className="text-base font-semibold mb-3">Sync outcomes</h2>
               <DistBars data={delivery?.sync_outcomes ?? {}}
                 colorFor={(k) => k === 'refreshed' || k === 'no_change'
-                  ? 'bg-emerald-500 dark:bg-emerald-600' : 'bg-amber-500 dark:bg-amber-600'} />
+                  ? 'bg-[color:var(--success)]' : 'bg-[color:var(--warning)]'} />
             </div>
           </div>
 
-          <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4"
+          <div className="rounded-lg border border-[color:var(--border-subtle)] p-4"
                data-testid="attention-queue">
             <h2 className="text-base font-semibold mb-3">Attention needed</h2>
             {attention.length === 0 ? (
-              <p className="text-sm text-gray-500">Nothing needs attention. 🎉</p>
+              <p className="text-sm text-[color:var(--text-muted)]">Nothing needs attention. 🎉</p>
             ) : (
               <ul className="space-y-1 text-sm">
                 {attention.map((a) => (
                   <li key={a.label} className="flex justify-between gap-4">
                     <span>{a.label}</span>
-                    <span className="font-semibold tabular-nums text-amber-700 dark:text-amber-400">{a.value}</span>
+                    <span className="font-semibold tabular-nums text-[color:var(--warning-fg)]">{a.value}</span>
                   </li>
                 ))}
               </ul>
             )}
           </div>
 
-          <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4"
+          <div className="rounded-lg border border-[color:var(--border-subtle)] p-4"
                data-testid="troubleshooting-panel">
             <h2 className="text-base font-semibold mb-3">
               Recent job issues
-              <Link href="/jobs" className="ml-2 text-xs font-normal text-blue-600 dark:text-blue-400 hover:underline">
+              <Link href="/activity?tab=jobs" className="ml-2 text-xs font-normal text-[color:var(--accent-fg)] hover:underline">
                 all jobs →
               </Link>
             </h2>
             {problemJobs.length === 0 ? (
-              <p className="text-sm text-gray-500">No failed, rate-limited or cancelled jobs in the last 50.</p>
+              <p className="text-sm text-[color:var(--text-muted)]">No failed, rate-limited or cancelled jobs in the last 50.</p>
             ) : (
               <ul className="text-sm">
                 {problemJobs.map((j) => (
                   <li key={j.job_id}
-                      className="border-b border-gray-100 py-1.5 first:pt-0 last:border-b-0 last:pb-0 dark:border-gray-800">
+                      className="border-b border-[color:var(--border-subtle)] py-1.5 first:pt-0 last:border-b-0 last:pb-0">
                     <div className="grid grid-cols-[4.5rem_minmax(0,1fr)_7.5rem_11rem] items-baseline gap-x-3">
-                      <span className="font-mono text-xs text-gray-500" title={j.job_id}>
+                      <span className="font-mono text-xs text-[color:var(--text-muted)]" title={j.job_id}>
                         {j.job_id.slice(0, 8)}
                       </span>
                       <span className="truncate font-medium">{j.job_type}</span>
                       <span>{statusPill(j.status)}</span>
-                      <span className="text-right text-xs tabular-nums text-gray-500">
+                      <span className="text-right text-xs tabular-nums text-[color:var(--text-muted)]">
                         {fmtTs(j.created_at)}
                       </span>
                     </div>
-                    <div className="truncate pl-[5.25rem] text-xs text-gray-500" title={j.error ?? ''}>
+                    <div className="truncate pl-[5.25rem] text-xs text-[color:var(--text-muted)]" title={j.error ?? ''}>
                       <span className="font-mono">{repoLabel(j.repo_key)}</span>
                       {' — '}
                       {j.error ? j.error.slice(0, 140) : 'no error detail'}
@@ -582,19 +586,19 @@ export default function StatsPage() {
       {tab === 'delivery' && (
         <div className="space-y-6">
           <div className="grid sm:grid-cols-3 gap-4">
-            <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
+            <div className="rounded-lg border border-[color:var(--border-subtle)] p-4">
               <h2 className="text-base font-semibold mb-3">Sync outcomes</h2>
               <DistBars data={delivery?.sync_outcomes ?? {}}
                 colorFor={(k) => k === 'refreshed' || k === 'no_change'
-                  ? 'bg-emerald-500 dark:bg-emerald-600' : 'bg-amber-500 dark:bg-amber-600'} />
+                  ? 'bg-[color:var(--success)]' : 'bg-[color:var(--warning)]'} />
             </div>
-            <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
+            <div className="rounded-lg border border-[color:var(--border-subtle)] p-4">
               <h2 className="text-base font-semibold mb-3">Server deliveries</h2>
               <DistBars data={Object.fromEntries(
                 Object.entries(delivery?.deliveries ?? {}).map(
                   ([k, v]) => [k.replace('wiki.', '').replace('skill.', ''), v]))} />
             </div>
-            <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
+            <div className="rounded-lg border border-[color:var(--border-subtle)] p-4">
               <h2 className="text-base font-semibold mb-3">Actual use</h2>
               <KVGrid rows={[
                 ['Pages used', String(delivery?.pages_used_total ?? '…')],
@@ -622,18 +626,18 @@ export default function StatsPage() {
       {tab === 'questions' && (
         <div className="space-y-6">
           <div className="grid sm:grid-cols-2 gap-4">
-            <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
+            <div className="rounded-lg border border-[color:var(--border-subtle)] p-4">
               <h2 className="text-base font-semibold mb-3">Interaction outcomes</h2>
               <DistBars data={quality?.interaction_statuses ?? {}}
                 colorFor={(k) => ({
-                  completed: 'bg-emerald-500 dark:bg-emerald-600',
-                  conflict_found: 'bg-amber-500 dark:bg-amber-600',
-                  failed: 'bg-red-500 dark:bg-red-600',
-                  incomplete: 'bg-gray-400',
-                  active: 'bg-blue-500 dark:bg-blue-600',
-                } as Record<string, string>)[k] ?? 'bg-violet-500'} />
+                  completed: 'bg-[color:var(--success)]',
+                  conflict_found: 'bg-[color:var(--warning)]',
+                  failed: 'bg-[color:var(--danger)]',
+                  incomplete: 'bg-[color:var(--text-disabled)]',
+                  active: 'bg-[color:var(--info)]',
+                } as Record<string, string>)[k] ?? 'bg-[color:var(--cat-4)]'} />
             </div>
-            <div className="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
+            <div className="rounded-lg border border-[color:var(--border-subtle)] p-4">
               <h2 className="text-base font-semibold mb-3">Demand signals</h2>
               <KVGrid rows={[
                 ['Questions captured', String(headline?.questions_captured ?? '…')],
@@ -704,5 +708,6 @@ export default function StatsPage() {
         )}
       </DetailDrawer>
     </main>
+    </div>
   );
 }

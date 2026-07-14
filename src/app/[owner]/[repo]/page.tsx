@@ -1,9 +1,8 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
 'use client';
 
+import { createPortal } from 'react-dom';
 import Markdown from '@/components/Markdown';
-import GitBanner from '@/components/GitBanner';
-import WikiTreeView from '@/components/WikiTreeView';
 import { useLanguage } from '@/contexts/LanguageContext';
 import { RepoInfo } from '@/types/repoinfo';
 import getRepoUrl from '@/utils/getRepoUrl';
@@ -11,81 +10,65 @@ import { extractUrlDomain, extractUrlPath } from '@/utils/urlDecoder';
 import Link from 'next/link';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FaBitbucket, FaBookOpen, FaComments, FaDownload, FaExclamationTriangle, FaFileExport, FaFolder, FaGithub, FaGitlab, FaHome, FaSync, FaTimes } from 'react-icons/fa';
+import { FaBookOpen, FaDownload, FaExclamationTriangle, FaHome, FaSync, FaTimes } from 'react-icons/fa';
 import { GenerationModal, StoredTokenState } from '@/components/jobs/GenerationModal';
 import { IdempotencyConflictModal } from '@/components/jobs/IdempotencyConflictModal';
-import { AutoUpdateCard } from '@/components/jobs/AutoUpdateCard';
 import { backendHttpUrl } from '@/utils/backendUrl';
-// Define the WikiSection and WikiStructure types directly in this file
-// since the imported types don't have the sections and rootSections properties
-interface WikiSection {
-  id: string;
-  title: string;
-  pages: string[];
-  subsections?: string[];
-}
-
-interface WikiPage {
-  id: string;
-  title: string;
-  content: string;
-  filePaths: string[];
-  importance: 'high' | 'medium' | 'low';
-  relatedPages: string[];
-  parentId?: string;
-  isSection?: boolean;
-  children?: string[];
-}
-
-interface WikiStructure {
-  id: string;
-  title: string;
-  description: string;
-  pages: WikiPage[];
-  sections: WikiSection[];
-  rootSections: string[];
-}
+import { useContextSidebar } from '@/components/sidebar/ContextSidebarProvider';
+import { contextKey, normalizeSubfolder } from '@/lib/contexts';
+import { bootstrapKey, evictBootstrap, getCachedBootstrap, putCachedBootstrap } from '@/lib/wikiBootstrapCache';
+import { platformOf } from '@/lib/platform';
+import { useAddContextOptional } from '@/components/onboarding/AddContextProvider';
+// B1: shared wiki types (previously duplicated here and in WikiTreeView).
+import type { WikiPage, WikiSection, WikiStructure } from '@/lib/wiki';
 
 // Add CSS styles for wiki with Japanese aesthetic
 const wikiStyles = `
   .prose code {
-    @apply bg-[var(--background)]/70 px-1.5 py-0.5 rounded font-mono text-xs border border-[var(--border-color)];
+    /* U10b: pink ink for inline code (file/symbol names) — the legacy
+       two-color system: pink = code, purple = links. */
+    @apply bg-[color:var(--surface-2)]/70 px-1.5 py-0.5 rounded font-mono text-xs border border-[color:var(--border-subtle)] text-[color:var(--code-fg)];
+  }
+
+  .prose pre code {
+    /* Block code keeps the default ink — pink is for INLINE mentions only. */
+    @apply text-[color:var(--text-default)] border-0 bg-transparent p-0;
   }
 
   .prose pre {
-    @apply bg-[var(--background)]/80 text-[var(--foreground)] rounded-md p-4 overflow-x-auto border border-[var(--border-color)] shadow-sm;
+    @apply bg-[color:var(--surface-2)]/80 text-[color:var(--text-default)] rounded-md p-4 overflow-x-auto border border-[color:var(--border-subtle)] shadow-sm;
   }
 
   .prose h1, .prose h2, .prose h3, .prose h4 {
-    @apply font-serif text-[var(--foreground)];
+    @apply text-[color:var(--text-strong)] font-semibold;
   }
 
   .prose p {
-    @apply text-[var(--foreground)] leading-relaxed;
+    @apply text-[color:var(--text-default)] leading-relaxed;
   }
 
   .prose a {
-    @apply text-[var(--accent-primary)] hover:text-[var(--highlight)] transition-colors no-underline border-b border-[var(--border-color)] hover:border-[var(--accent-primary)];
+    @apply text-[color:var(--accent-fg)] hover:text-[color:var(--accent-hover)] transition-colors no-underline border-b border-[color:var(--border-subtle)] hover:border-[color:var(--accent)];
   }
 
   .prose blockquote {
-    @apply border-l-4 border-[var(--accent-primary)]/30 bg-[var(--background)]/30 pl-4 py-1 italic;
+    @apply border-l-4 border-[color:var(--accent)]/30 bg-[color:var(--surface-2)]/30 pl-4 py-1 italic;
   }
 
   .prose ul, .prose ol {
-    @apply text-[var(--foreground)];
+    @apply text-[color:var(--text-default)];
   }
 
   .prose table {
-    @apply border-collapse border border-[var(--border-color)];
+    @apply border-collapse border border-[color:var(--border-subtle)];
   }
 
   .prose th {
-    @apply bg-[var(--background)]/70 text-[var(--foreground)] p-2 border border-[var(--border-color)];
+    @apply bg-[color:var(--surface-2)]/70 text-[color:var(--text-strong)] p-2 border border-[color:var(--border-subtle)];
   }
 
   .prose td {
-    @apply p-2 border border-[var(--border-color)];
+    @apply p-2 border border-[color:var(--border-subtle)];
   }
 `;
 
@@ -232,12 +215,13 @@ export default function RepoWikiPage() {
   const token = '';
   const branch = searchParams.get('branch') || undefined;
   // Subfolder scope (subfolder-scoped wikis). Read from the URL and
-  // .trim()'d — unlike `branch`, it is NOT canonicalized here (the home
-  // page already normalized it at onboarding; the backend folds it into
-  // the identity hash). A whitespace-only `?subfolder=` is treated as
-  // whole-repo. Empty ⇒ whole repo ⇒ no `subfolder` is added to any
-  // request body/URL below (byte-identical to the pre-feature flow).
-  const subfolder = (searchParams.get('subfolder') || '').trim();
+  // normalized with the SAME rules the backend folds into the identity
+  // hash (U14L-003: onboarding emits canonical URLs, but a hand-typed alias like
+  // `?subfolder=./services//api/` must not register a second identity).
+  // A whitespace-only `?subfolder=` is treated as whole-repo. Empty ⇒ whole
+  // repo ⇒ no `subfolder` is added to any request body/URL below
+  // (byte-identical to the pre-feature flow).
+  const subfolder = normalizeSubfolder(searchParams.get('subfolder'));
   const localPath = searchParams.get('local_path') ? decodeURIComponent(searchParams.get('local_path') || '') : undefined;
   const repoUrl = searchParams.get('repo_url') ? decodeURIComponent(searchParams.get('repo_url') || '') : undefined;
   const language = searchParams.get('language') || 'en';
@@ -272,6 +256,12 @@ export default function RepoWikiPage() {
 
   // Import language context for translations
   const { messages } = useLanguage();
+
+  // Step M: the Add-context dialog POSTs before navigating here and hands the
+  // accepted job id off keyed by canonical identity — consumed by loadData
+  // BEFORE its race-dependent active-job lookup (codex Step-M BLOCKING-1).
+  // Null-safe: tests may render the page without the shell provider.
+  const addContext = useAddContextOptional();
 
   // Initialize repo info
   const repoInfo = useMemo<RepoInfo>(() => ({
@@ -372,6 +362,101 @@ export default function RepoWikiPage() {
   const [wikiStructure, setWikiStructure] = useState<WikiStructure | undefined>();
   const [currentPageId, setCurrentPageId] = useState<string | undefined>();
   const [generatedPages, setGeneratedPages] = useState<Record<string, WikiPage>>({});
+  // ── U20-9 structure-first reader ─────────────────────────────────────────
+  // The reader no longer downloads every page body up front (9MB for a
+  // 400-page wiki): /api/wiki/bootstrap supplies the NAVIGATION model + ONE
+  // page's markdown; other bodies stream in on demand via
+  // /api/wiki/lookup/page/{repo_key}/{page_id}. `generatedPages` becomes a
+  // METADATA map (every structure page, content '' unless it arrived through
+  // generation polling); bodies live in an LRU keyed by page id, reset
+  // whenever the snapshot (revision/scope) changes.
+  const pageBodiesRef = useRef<Map<string, string>>(new Map());
+  const [bodiesVersion, setBodiesVersion] = useState(0);       // re-render tick
+  const [pageLoadingId, setPageLoadingId] = useState<string | null>(null);
+  const [pageLoadError, setPageLoadError] = useState<string | null>(null);
+  const pageFetchAbortRef = useRef<AbortController | null>(null);
+  const bootstrapRepoKeyRef = useRef<string | null>(null);
+  const wikiRevisionRef = useRef<string | null>(null);
+  const [isComplete, setIsComplete] = useState(false);
+  const PAGE_BODY_LRU_MAX = 12;
+  const seedPageBody = useCallback((id: string, md: string) => {
+    const m = pageBodiesRef.current;
+    m.delete(id);            // re-insert = move to newest position
+    m.set(id, md);
+    while (m.size > PAGE_BODY_LRU_MAX) m.delete(m.keys().next().value as string);
+    setBodiesVersion(v => v + 1);
+  }, []);
+  const resetPageBodies = useCallback(() => {
+    pageFetchAbortRef.current?.abort();
+    pageBodiesRef.current.clear();
+    setPageLoadingId(null);
+    setPageLoadError(null);
+    setBodiesVersion(v => v + 1);
+  }, []);
+  /** Meta map for EVERY structure page (content '' — bodies are lazy). */
+  const metaFromStructure = useCallback((structure: WikiStructure): Record<string, WikiPage> => {
+    const out: Record<string, WikiPage> = {};
+    for (const p of structure.pages) out[p.id] = { ...p, content: p.content || '' };
+    return out;
+  }, []);
+  // Lazy body fetch: whenever the selected page's markdown is neither in the
+  // LRU nor carried by generation polling, stream it from the per-page
+  // endpoint. Stale selections abort; failures surface an inline retryable
+  // message instead of a blank document.
+  useEffect(() => {
+    const id = currentPageId;
+    if (!id) return;
+    if (pageBodiesRef.current.has(id)) return;
+    if (generatedPages[id]?.content) return;
+    const repoKey = bootstrapRepoKeyRef.current;
+    if (!repoKey) return; // pre-bootstrap states (generation flows) have no key yet
+    pageFetchAbortRef.current?.abort();
+    const ac = new AbortController();
+    pageFetchAbortRef.current = ac;
+    setPageLoadingId(id);
+    setPageLoadError(null);
+    (async () => {
+      try {
+        const r = await fetch(
+          `/api/wiki/lookup/page/${encodeURIComponent(repoKey)}/${encodeURIComponent(id)}`,
+          { signal: ac.signal });
+        if (ac.signal.aborted) return;
+        if (!r.ok) throw new Error(`page ${r.status}`);
+        const md = await r.text();
+        if (ac.signal.aborted) return;
+        seedPageBody(id, md);
+      } catch (e) {
+        if (ac.signal.aborted) return;
+        console.warn('page body fetch failed', id, e);
+        setPageLoadError(id);
+      } finally {
+        if (!ac.signal.aborted) setPageLoadingId(cur => (cur === id ? null : cur));
+      }
+    })();
+    // bodiesVersion is a legitimate dep: a reset (new revision) must re-run
+    // the check for the still-selected page.
+  }, [currentPageId, generatedPages, bodiesVersion, seedPageBody]);
+  // Step S (regeneration): progress state kept SEPARATE from the reader so a
+  // force-rebuild never blanks the visible document. `regen.active` drives the
+  // in-document "viewing previous version" banner and the sidebar strip; the
+  // dedicated pollRegeneration() owns it and never touches isLoading/error/
+  // wikiStructure/generatedPages while running. See docs/REGENERATION_REDESIGN.md.
+  const [regen, setRegen] = useState<
+    { active: boolean; jobId?: string; phase?: string; pagesDone?: number; pagesTotal?: number; error?: string } | null
+  >(null);
+  // Immutable, SANITIZED (no token) request snapshot — so an idempotency-conflict
+  // retry replays the exact force_rebuild + filters (the old retry dropped them).
+  const regenRequestRef = useRef<Record<string, unknown> | null>(null);
+  // Ephemeral token for retry only — never in React state or the conflict diff.
+  const regenTokenRef = useRef<string | null>(null);
+  const regenPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Monotonic run token: a superseded/stale in-flight tick bails instead of
+  // mutating a newer run's reader.
+  const regenRunRef = useRef(0);
+  // Live "is there a usable reader snapshot on screen?" — read by confirmRefresh
+  // (whose deps intentionally EXCLUDE wikiStructure/generatedPages) to choose
+  // regen mode without going stale. Kept current by the effect just below.
+  const hasReaderSnapshotRef = useRef(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [skillModalOpen, setSkillModalOpen] = useState(false);
@@ -461,16 +546,33 @@ export default function RepoWikiPage() {
   const [resolvedScope, setResolvedScope] = useState<string | null>(null);
   const scopeResolvePending = resolvedScope !==
     `${(branchOverride ?? branch ?? '').trim()} ${(subfolderOverride ?? subfolder).trim()}`;
+  // U20-9 (perf consult §5): /api/branch/canonical costs >1s for hosted
+  // repos (network git). When the bootstrap read has ALREADY returned this
+  // scope's canonical 5-part repo_key, reuse it and skip the POST entirely;
+  // the effect below waits a short grace period for bootstrap to win the
+  // race before paying for the resolve.
+  const bootstrapScopeRef = useRef<string | null>(null);
   useEffect(() => {
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const reqB = (branchOverride ?? branch ?? '').trim();
+    // Effective onboard subfolder — the live modal value at a fresh
+    // onboard, the URL value at regen (they're equal then). Mirrors
+    // `reqB` so the user's typed subfolder re-routes every dependent
+    // lookup the instant it changes, exactly like branchOverride.
+    const reqSub = (subfolderOverride ?? subfolder).trim();
+    const target = `${reqB} ${reqSub}`;
+    const adoptFromBootstrap = () => {
+      if (bootstrapScopeRef.current === target && bootstrapRepoKeyRef.current) {
+        setEffectiveRepoKey(bootstrapRepoKeyRef.current);
+        setResolvedScope(target);
+        return true;
+      }
+      return false;
+    };
+    const post = async () => {
     (async () => {
       try {
-        const reqB = (branchOverride ?? branch ?? '').trim();
-        // Effective onboard subfolder — the live modal value at a fresh
-        // onboard, the URL value at regen (they're equal then). Mirrors
-        // `reqB` so the user's typed subfolder re-routes every dependent
-        // lookup the instant it changes, exactly like branchOverride.
-        const reqSub = (subfolderOverride ?? subfolder).trim();
         const r = await fetch('/api/branch/canonical', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -511,7 +613,18 @@ export default function RepoWikiPage() {
         }
       } catch { /* offline / boot — leave empty; gated by callers */ }
     })();
-    return () => { cancelled = true; };
+    };
+    if (adoptFromBootstrap()) return () => { cancelled = true; };
+    if (reqB) {
+      // Canonical URL (branch known): give the 30-50ms bootstrap read a
+      // moment to supply the key before paying >1s for the resolve.
+      timer = setTimeout(() => {
+        if (!cancelled && !adoptFromBootstrap()) void post();
+      }, 600);
+    } else {
+      void post();
+    }
+    return () => { cancelled = true; if (timer) clearTimeout(timer); };
   }, [effectiveRepoInfo, language, branch, branchOverride, subfolder, subfolderOverride]);
   // Scope change (branch/subfolder edit) → drop the previous scope's token
   // state immediately so the expiry banner never shows another wiki's token
@@ -662,7 +775,22 @@ export default function RepoWikiPage() {
     // stays pinned).
     scopeEpochRef.current += 1;
     guidanceLoadedKeyRef.current = null;
+    // U20-9: the body LRU and snapshot identity belong to the OLD scope.
+    resetPageBodies();
+    bootstrapRepoKeyRef.current = null;
+    wikiRevisionRef.current = null;
+    setIsComplete(false);
     if (pollingRef.current) clearInterval(pollingRef.current);
+    // Step S (codex S-003): a scope navigation must also tear down any active
+    // REGENERATION — otherwise the old-scope regen keeps polling and its
+    // completion would swap a stale cache into the NEW context. Invalidate the
+    // run token so any in-flight tick bails, stop the interval, and reset regen.
+    if (regenPollRef.current) clearInterval(regenPollRef.current);
+    regenPollRef.current = null;
+    regenRunRef.current += 1;
+    setRegen(null);
+    regenRequestRef.current = null;
+    regenTokenRef.current = null;
     setWikiStructure(undefined);
     setGeneratedPages({});
     setCurrentPageId(undefined);
@@ -822,7 +950,11 @@ export default function RepoWikiPage() {
           // "In effect".
           try {
             const cacheParams = new URLSearchParams(cacheParamsRef.current);
-            const cacheRes = await fetch(`/api/wiki_cache?${cacheParams}`);
+            {
+              const urlPage0 = new URLSearchParams(window.location.search).get('page');
+              if (urlPage0) cacheParams.set('page', urlPage0);
+            }
+            const cacheRes = await fetch(`/api/wiki/bootstrap?${cacheParams}`);
             if (scopeEpochRef.current !== myEpoch) return; // scope changed mid-await
             if (cacheRes.ok) {
               const cachedData = await cacheRes.json();
@@ -852,10 +984,34 @@ export default function RepoWikiPage() {
                     sections: cachedData.wiki_structure.sections || [],
                     rootSections: cachedData.wiki_structure.rootSections || [],
                   };
+                  // U20-9: fresh snapshot identity + seed the selected body;
+                  // KEEP incrementally-polled page contents as fallbacks
+                  // (they were just generated — identical to disk) so pages
+                  // read during generation don't refetch.
+                  bootstrapRepoKeyRef.current = cachedData.repo_key ?? null;
+                  wikiRevisionRef.current = cachedData.revision ?? null;
+                  bootstrapScopeRef.current = `${(branch ?? '').trim()} ${subfolder.trim()}`;
+                  if (cachedData.repo_key) {
+                    setEffectiveRepoKey(cachedData.repo_key);
+                    setResolvedScope(bootstrapScopeRef.current);
+                  }
+                  setIsComplete(!!cachedData.is_complete);
+                  resetPageBodies();
+                  if (cachedData.initial_page?.id) {
+                    seedPageBody(cachedData.initial_page.id, cachedData.initial_page.content ?? '');
+                  }
                   setWikiStructure(structure);
-                  if (structure.pages.length > 0) setCurrentPageId(structure.pages[0].id);
+                  setGeneratedPages(prev => {
+                    const meta = metaFromStructure(structure);
+                    for (const [id, p] of Object.entries(prev)) {
+                      if (p?.content && meta[id]) meta[id] = { ...meta[id], content: p.content };
+                    }
+                    return meta;
+                  });
+                  setCurrentPageId(
+                    cachedData.initial_page?.id
+                    ?? (structure.pages.length > 0 ? structure.pages[0].id : undefined));
                 }
-                if (cachedData.generated_pages) setGeneratedPages(cachedData.generated_pages);
                 if (cachedData.git) setGitInfo(cachedData.git);
                 if (typeof cachedData.guidance_used !== 'undefined') setGuidanceUsed(cachedData.guidance_used ?? null);
                 // Restore file filters too — without this the modal loses the
@@ -902,15 +1058,163 @@ export default function RepoWikiPage() {
     // moves. applyCachedGenerationSettings is a stable useCallback.
   }, [currentPageId, applyCachedGenerationSettings]);
 
+  // Step S: a DEDICATED regeneration poller, isolated from the boot poller
+  // above so a force-rebuild NEVER blanks the visible reader. It only writes
+  // `regen` progress while running; on completion it atomically swaps the full
+  // cache. The boot `startJobPolling` is left byte-identical. Staleness is
+  // guarded by BOTH a monotonic run token (regenRunRef) and scopeEpochRef, so a
+  // superseded run or a context navigation drops in-flight ticks. See
+  // docs/REGENERATION_REDESIGN.md §3.
+  const pollRegeneration = useCallback((jobId: string) => {
+    const myRun = ++regenRunRef.current;
+    const myEpoch = scopeEpochRef.current;
+    setRegen({ active: true, jobId });
+    if (regenPollRef.current) clearInterval(regenPollRef.current);
+    const stale = () => regenRunRef.current !== myRun || scopeEpochRef.current !== myEpoch;
+    // S-005/S-006 closure guards: `claimed` makes terminal handling run at most
+    // once even if a slow tick overlaps; `inFlight` skips overlapping ticks;
+    // `failures` bounds transient status errors so a dead job can't poll forever.
+    let claimed = false;
+    let inFlight = false;
+    let failures = 0;
+    const stop = () => {
+      clearInterval(intervalId);
+      if (regenPollRef.current === intervalId) regenPollRef.current = null;
+    };
+    const intervalId = setInterval(async () => {
+      if (inFlight || claimed) return;
+      inFlight = true;
+      try {
+        const statusRes = await fetch(`/api/wiki/status/${jobId}`);
+        if (stale()) { stop(); return; }
+        if (!statusRes.ok) {
+          // S-006: a 404 (job/status gone) is terminal now; other errors get a
+          // bounded retry before we give up. Keep the reader either way.
+          if (statusRes.status === 404 || ++failures >= 5) {
+            claimed = true; stop();
+            setRegen({ active: false, error:
+              'Lost contact with the regeneration job — the previous version is still shown. Try regenerating again.' });
+          }
+          return;
+        }
+        failures = 0;
+        const status = await statusRes.json();
+        if (stale()) { stop(); return; }
+
+        // Progress ONLY — never touch the visible reader while running.
+        setRegen(r => (r && r.active ? {
+          ...r,
+          phase: status.current_step || undefined,
+          pagesDone: status.pages_completed,
+          pagesTotal: status.pages_total,
+        } : r));
+
+        if (status.status === 'completed') {
+          if (claimed) return;
+          claimed = true;
+          stop();
+          try {
+            const cacheParams = new URLSearchParams(cacheParamsRef.current);
+            // Preserve the LIVE URL page selection (user may have navigated
+            // the old reader mid-regen): bootstrap inlines that page's NEW
+            // body (falls back to the first page for unknown ids).
+            const urlPage = new URLSearchParams(window.location.search).get('page') || undefined;
+            if (urlPage) cacheParams.set('page', urlPage);
+            const cacheRes = await fetch(`/api/wiki/bootstrap?${cacheParams}`);
+            if (stale()) return;
+            if (!cacheRes.ok) throw new Error(`cache ${cacheRes.status}`);
+            const cachedData = await cacheRes.json();
+            if (stale()) return;
+            // Branch-mismatch guard: keep the OLD reader, report via regen.error.
+            const reqBranch = branchIntentRef.current;
+            const builtBranch = (cachedData?.git?.branch ?? '').trim();
+            if (reqBranch && builtBranch && reqBranch !== builtBranch) {
+              setRegen({ active: false, error:
+                `Regenerated wiki reports branch "${builtBranch}", but "${reqBranch}" was requested. The previous version is still shown.` });
+              return;
+            }
+            // S-001 (bootstrap form): adopt ONLY a genuinely complete
+            // snapshot — server-verified is_complete plus a readable initial
+            // page; otherwise keep the previous reader and show a recoverable
+            // "refreshing" state (the swap must never blank the document).
+            const structure: WikiStructure = {
+              ...cachedData?.wiki_structure,
+              pages: cachedData?.wiki_structure?.pages || [],
+              sections: cachedData?.wiki_structure?.sections || [],
+              rootSections: cachedData?.wiki_structure?.rootSections || [],
+            };
+            if (structure.pages.length === 0 || !cachedData?.is_complete || !cachedData?.initial_page) {
+              setRegen({ active: false, error: 'Regeneration completed; refreshing the new version…' });
+              return;
+            }
+            const keepId: string = cachedData.initial_page.id;
+            // NEW revision: every previously cached body is stale — reset the
+            // LRU and seed the kept page's fresh body in the SAME commit so
+            // there is no empty-page flash.
+            bootstrapRepoKeyRef.current = cachedData.repo_key ?? null;
+            wikiRevisionRef.current = cachedData.revision ?? null;
+            bootstrapScopeRef.current = `${(branch ?? '').trim()} ${subfolder.trim()}`;
+            if (cachedData.repo_key) {
+              setEffectiveRepoKey(cachedData.repo_key);
+              setResolvedScope(bootstrapScopeRef.current);
+            }
+            setIsComplete(true);
+            resetPageBodies();
+            seedPageBody(keepId, cachedData.initial_page.content ?? '');
+            setWikiStructure(structure);
+            setGeneratedPages(metaFromStructure(structure));
+            if (cachedData.git) setGitInfo(cachedData.git);
+            if (typeof cachedData.guidance_used !== 'undefined') setGuidanceUsed(cachedData.guidance_used ?? null);
+            applyCachedGenerationSettings(cachedData);
+            setCurrentPageId(keepId);
+            setRegen(null);
+          } catch (e) {
+            if (stale()) return;
+            console.error('Regeneration cache reload failed:', e);
+            setRegen({ active: false, error: 'Regeneration completed; refreshing the new version…' });
+          }
+        } else if (status.status === 'failed' || status.status === 'cancelled') {
+          if (claimed) return;
+          claimed = true;
+          stop();
+          setRegen({ active: false, error: status.error ||
+            (status.status === 'cancelled' ? 'Regeneration was cancelled.' : 'Regeneration failed.') });
+        }
+      } catch (pollErr) {
+        console.error('Regen polling error:', pollErr);
+      } finally {
+        inFlight = false;
+      }
+    }, 2000);
+    regenPollRef.current = intervalId;
+  }, [applyCachedGenerationSettings]);
+
   // Backend-driven context generation
   const startBackendGeneration = useCallback(async (
     forceRebuild?: boolean,
     filterOverrides?: { excludedDirs: string; excludedFiles: string; includedDirs: string; includedFiles: string },
     tokenOverride?: string,
+    // Step S: when true, this is a REGENERATION of an existing wiki — do NOT
+    // touch isLoading/error (that would blank the reader); route progress and
+    // terminal states through `regen` + the dedicated pollRegeneration instead.
+    regenMode = false,
   ) => {
-    setIsLoading(true);
-    setError(null);
-    setLoadingMessage('Starting context generation...');
+    // U20-9 P2: a starting generation makes any cached snapshot for this
+    // scope untrustworthy — tombstone it (consult: prefetch must never mask
+    // a just-completed regeneration).
+    evictBootstrap(bootstrapKey({
+      owner: effectiveRepoInfo.owner, repo: effectiveRepoInfo.repo,
+      repo_type: effectiveRepoInfo.type, language,
+      branch: (branchOverride ?? branch ?? '').trim() || null,
+      subfolder: (subfolderOverride ?? subfolder).trim() || null,
+    }));
+    if (regenMode) {
+      setRegen({ active: true });
+    } else {
+      setIsLoading(true);
+      setError(null);
+      setLoadingMessage('Starting context generation...');
+    }
     const myEpoch = scopeEpochRef.current;  // scope captured at op start
 
     // Use explicit overrides when provided (avoids stale-state race from modal)
@@ -959,12 +1263,28 @@ export default function RepoWikiPage() {
 
       // Only send custom_guidance when it differs from the on-disk file.
       // Otherwise leave it out so the backend reads the file itself.
-      // custom_guidance_save persists it to .prelude/guidance.md so it
-      // prefills on the next Regenerate (fixes onboarding guidance being lost).
       // Guarded by non-empty + dirty, so an empty regen never wipes saved guidance.
       if (guidanceText.trim() && guidanceText !== guidanceFileText) {
         requestBody.custom_guidance = guidanceText;
-        requestBody.custom_guidance_save = true;
+        // U15-5 (same class as U14L-002): at regen the modal's pre-generate
+        // auto-save has ALREADY persisted the text with the correct scope
+        // (whole-repo → branch-agnostic legacy file); custom_guidance_save
+        // would make the generator write a SECOND, branch-scoped copy that
+        // shadows the branch-agnostic file — later editor saves would then be
+        // silently ignored by generation. Only the legacy fresh-onboard modal
+        // path (branch unresolved, auto-save skipped) still needs the in-run
+        // persistence.
+        if (!regenMode) requestBody.custom_guidance_save = true;
+      }
+
+      if (regenMode) {
+        // Immutable, SANITIZED (no token) snapshot so an idempotency-conflict
+        // retry replays the exact force_rebuild + filters + guidance; the token
+        // rides a separate ephemeral ref and never enters the conflict diff.
+        const sanitized: Record<string, unknown> = { ...requestBody };
+        delete sanitized.token;
+        regenRequestRef.current = sanitized;
+        regenTokenRef.current = effToken || null;
       }
 
       const response = await fetch('/api/wiki/generate', {
@@ -981,13 +1301,36 @@ export default function RepoWikiPage() {
         if (scopeEpochRef.current !== myEpoch) return; // scope changed mid-await
         const detail = body?.detail ?? {};
         if (detail?.error === 'idempotency_conflict' && detail?.existing_job_id) {
+          // The conflict modal RENDERS attempted params — never hand it the raw
+          // request body, which can carry the token (codex Step-M review found
+          // the fresh path leaking it; the regen path already snapshots
+          // sanitized). Strip credentials for BOTH modes.
+          const sanitizedAttempt: Record<string, unknown> =
+            regenMode && regenRequestRef.current
+              ? regenRequestRef.current
+              : (() => { const c = { ...requestBody }; delete c.token; return c; })();
           setIdempotencyConflict({
             existing_job_id: detail.existing_job_id,
             existing_params: detail.existing_params ?? {},
-            attempted_params: requestBody as Record<string, unknown>,
+            attempted_params: sanitizedAttempt,
           });
-          setIsLoading(false);
-          setLoadingMessage(undefined);
+          if (regenMode) setRegen(null);
+          else { setIsLoading(false); setLoadingMessage(undefined); }
+          return;
+        }
+        // scope_busy: a GENERATE_WIKI/STALE_UPDATE already owns this scope and
+        // the force-rebuild was REJECTED. Keep the visible reader; do NOT adopt
+        // the owning job's cache (it may be an unrelated STALE_UPDATE that would
+        // drop the requested filters/guidance). Report so the user retries once
+        // it finishes. (codex Step-S BLOCKER 6.)
+        if (detail?.error === 'scope_busy') {
+          const owner = detail?.existing_job_id ? ` (job ${detail.existing_job_id})` : '';
+          if (regenMode) {
+            setRegen({ active: false, error: `Another update${owner} is running on this context — regenerate once it finishes.` });
+          } else {
+            setError(`This context is busy${owner} — another update is running. Try again once it finishes.`);
+            setIsLoading(false); setLoadingMessage(undefined);
+          }
           return;
         }
       }
@@ -1001,37 +1344,101 @@ export default function RepoWikiPage() {
       // for the old scope. Don't attach polling under the new scope's URL;
       // the reload starts/attaches the correct-scope job.
       if (scopeEpochRef.current !== myEpoch) {
-        setIsLoading(false);
-        setLoadingMessage(undefined);
+        if (regenMode) setRegen(null);
+        else { setIsLoading(false); setLoadingMessage(undefined); }
         return;
       }
       console.log('Started backend generation job:', job_id);
-      startJobPolling(job_id);
+      if (regenMode) pollRegeneration(job_id);
+      else startJobPolling(job_id);
 
     } catch (err) {
       console.error('Failed to start backend generation:', err);
-      setError(err instanceof Error ? err.message : 'Failed to start generation');
-      setIsLoading(false);
+      if (regenMode) {
+        setRegen({ active: false, error: err instanceof Error ? err.message : 'Failed to start regeneration' });
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to start generation');
+        setIsLoading(false);
+      }
     }
   }, [effectiveRepoInfo, language, currentToken, branchOverride, subfolder, subfolderOverride,
       modelExcludedDirs, modelExcludedFiles, modelIncludedDirs, modelIncludedFiles,
-      guidanceText, guidanceFileText, startJobPolling]);
+      guidanceText, guidanceFileText, startJobPolling, pollRegeneration]);
 
-  // Cleanup polling on unmount
+  // Step S (codex S-002): retry a regeneration by REPLAYING the exact immutable
+  // request snapshot — NOT by reconstructing from current React state (guidance/
+  // filters may have changed since the original click). Used by the failed-regen
+  // Retry and the idempotency Cancel-and-retry so the retried run is byte-for-byte
+  // the one the user confirmed; the token is merged from its ephemeral ref and
+  // never lives in the snapshot or the conflict diff.
+  const retryRegeneration = useCallback(async () => {
+    const body = regenRequestRef.current;
+    if (!body) return;
+    const myEpoch = scopeEpochRef.current;
+    setRegen({ active: true });
+    try {
+      const token = regenTokenRef.current;
+      const response = await fetch('/api/wiki/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(token ? { ...body, token } : body),
+      });
+      if (scopeEpochRef.current !== myEpoch) { setRegen(null); return; }
+      if (response.status === 409) {
+        const b = await response.json().catch(() => ({}));
+        if (scopeEpochRef.current !== myEpoch) { setRegen(null); return; }
+        const detail = b?.detail ?? {};
+        if (detail?.error === 'idempotency_conflict' && detail?.existing_job_id) {
+          setIdempotencyConflict({
+            existing_job_id: detail.existing_job_id,
+            existing_params: detail.existing_params ?? {},
+            attempted_params: body,
+          });
+          setRegen(null);
+          return;
+        }
+        if (detail?.error === 'scope_busy') {
+          const owner = detail?.existing_job_id ? ` (job ${detail.existing_job_id})` : '';
+          setRegen({ active: false, error: `Another update${owner} is running on this context — regenerate once it finishes.` });
+          return;
+        }
+      }
+      if (!response.ok) throw new Error(`Failed to start regeneration: ${response.status}`);
+      const { job_id } = await response.json();
+      if (scopeEpochRef.current !== myEpoch) { setRegen(null); return; }
+      pollRegeneration(job_id);
+    } catch (err) {
+      setRegen({ active: false, error: err instanceof Error ? err.message : 'Failed to start regeneration' });
+    }
+  }, [pollRegeneration]);
+
+  // Cleanup polling on unmount (both the boot poller and the regen poller).
   useEffect(() => {
     return () => {
       if (pollingRef.current) clearInterval(pollingRef.current);
+      if (regenPollRef.current) clearInterval(regenPollRef.current);
     };
   }, []);
 
+  // Step S: keep the live snapshot flag current for confirmRefresh's regen-mode
+  // decision (see hasReaderSnapshotRef). A scope navigation increments
+  // scopeEpochRef and clears the reader, so this naturally goes false then.
+  useEffect(() => {
+    hasReaderSnapshotRef.current = !!wikiStructure && Object.keys(generatedPages).length > 0;
+  }, [wikiStructure, generatedPages]);
+
   // Memoize repo info to avoid triggering updates in callbacks
 
-  // Add useEffect to handle scroll reset
+  // Scroll to top when the page changes. CR-004: B6 moved the vertical
+  // scroller from #wiki-content (now a non-scrolling inner div) to the
+  // <main id="wiki-scroll"> shell column, and page nav uses router.push
+  // with scroll:false, so we must reset the real scroll owner ourselves.
   useEffect(() => {
-    // Scroll to top when currentPageId changes
-    const wikiContent = document.getElementById('wiki-content');
-    if (wikiContent) {
-      wikiContent.scrollTo({ top: 0, behavior: 'smooth' });
+    const scroller =
+      document.getElementById('wiki-scroll') ??
+      document.getElementById('wiki-content');
+    if (scroller) {
+      scroller.scrollTo({ top: 0, behavior: 'smooth' });
     }
   }, [currentPageId]);
 
@@ -1073,10 +1480,19 @@ export default function RepoWikiPage() {
       setExportError(null);
       setLoadingMessage(`${language === 'ja' ? 'コンテキストを' : 'Exporting context as '} ${format} ${language === 'ja' ? 'としてエクスポート中...' : '...'}`);
 
+      // U20-9: the reader no longer holds every body client-side (lazy
+      // pages), so export fetches the FULL payload once, on demand — an
+      // explicit user action where the multi-MB cost is fine.
+      const fullRes = await fetch(`/api/wiki_cache?${new URLSearchParams(cacheParamsRef.current)}`);
+      if (!fullRes.ok) throw new Error(`Error fetching content for export: ${fullRes.status}`);
+      const fullData = await fullRes.json();
+      const fullPages: Record<string, WikiPage> = fullData?.generated_pages || {};
+
       // Prepare the pages for export
       const pagesToExport = wikiStructure.pages.map(page => {
-        // Use the generated content if available, otherwise use an empty string
-        const content = generatedPages[page.id]?.content || 'Content not generated';
+        const content = fullPages[page.id]?.content
+          || generatedPages[page.id]?.content
+          || 'Content not generated';
         return {
           ...page,
           content
@@ -1161,6 +1577,20 @@ export default function RepoWikiPage() {
       // canonical resolve. /api/wiki/generate is the single writer.
       setCurrentToken(token);
       setHasStoredToken(true);
+    }
+
+    // Step S (codex S-004): a REGENERATION of an existing, on-screen wiki has a
+    // FIXED canonical scope — the modal renders branch/subfolder as read-only,
+    // so they already equal the URL's canonical identity (the page refuses to
+    // load until the branch is canonical). The onboarding canonicalization
+    // preflight and navigate-first arm below are therefore redundant for regen,
+    // and a preflight failure would write the GLOBAL error state, which the
+    // render prioritizes over the reader — blanking the previous version. So
+    // POST directly in regen mode and return: no preflight, no navigate, no
+    // reader clear. The reader stays until pollRegeneration's atomic swap.
+    if (forceRebuild && hasReaderSnapshotRef.current) {
+      await startBackendGeneration(forceRebuild, filterOverrides, token, true);
+      return;
     }
 
     // Phase 4 E (codex round 2): the modal allows clearing the branch
@@ -1264,14 +1694,23 @@ export default function RepoWikiPage() {
       return;
     }
 
-    // Phase 4: no localStorage cache to clear here — the wiki content
-    // is server-authoritative under the branch-aware storage dir.
-    setWikiStructure(undefined);
-    setCurrentPageId(undefined);
-    setGeneratedPages({});
-    setError(null);
+    // Step S: a REGENERATION of an existing, on-screen wiki must NOT blank the
+    // reader — the previous version stays visible until the new cache is
+    // atomically swapped in on completion. Only clear the reader for a fresh
+    // onboard (no snapshot) or a regen of an incomplete/corrupt wiki that has
+    // nothing usable to keep on screen (codex Step-S BLOCKER 9). hasReaderSnapshotRef
+    // is read live so confirmRefresh's deps need not include wikiStructure.
+    const regenMode = forceRebuild && hasReaderSnapshotRef.current;
+    if (!regenMode) {
+      // Phase 4: no localStorage cache to clear here — the wiki content
+      // is server-authoritative under the branch-aware storage dir.
+      setWikiStructure(undefined);
+      setCurrentPageId(undefined);
+      setGeneratedPages({});
+      setError(null);
+    }
 
-    await startBackendGeneration(forceRebuild, filterOverrides, token);
+    await startBackendGeneration(forceRebuild, filterOverrides, token, regenMode);
   }, [effectiveRepoInfo, language, branch, branchOverride, subfolder, subfolderOverride,
       searchParams, router, startBackendGeneration]);
 
@@ -1332,8 +1771,44 @@ export default function RepoWikiPage() {
 
       const loadData = async () => {
         const myEpoch = scopeEpochRef.current;  // scope captured at op start
-        // Try loading from server-side cache first
-        setLoadingMessage(messages.loading?.fetchingCache || 'Checking for cached context...');
+
+        // Step M (codex M-002): consume the Add-context handoff BEFORE the
+        // cache read — the accepted job writes pages incrementally, so a
+        // partial cache would otherwise render as "complete" and the loader
+        // would return without ever attaching to the job. Polling adopts
+        // incremental pages and the completed cache through its normal paths.
+        {
+          const handoffKey = contextKey({
+            owner: effectiveRepoInfo.owner,
+            repo: effectiveRepoInfo.repo,
+            repo_type: effectiveRepoInfo.type,
+            language,
+            branch: (branch ?? '').trim() || null,
+            subfolder: (subfolderOverride ?? subfolder).trim() || null,
+          });
+          const handoffJob = addContext?.consumeAcceptedJob(handoffKey);
+          if (handoffJob) {
+            console.log('Attaching to handed-off onboarding job:', handoffJob);
+            startJobPolling(handoffJob);
+            return;
+          }
+        }
+
+        // Try loading from server-side cache first.
+        // U20-9 P2 (SWR): a prefetched/previously-loaded snapshot renders
+        // INSTANTLY (no "Checking..." flash); a background revalidation
+        // refreshes the shared cache only — the mutation channels
+        // (generation/regeneration/delete) evict + re-adopt through their
+        // own flows, so a seconds-stale read-only snapshot is acceptable.
+        const swrKey = bootstrapKey({
+          owner: effectiveRepoInfo.owner, repo: effectiveRepoInfo.repo,
+          repo_type: effectiveRepoInfo.type, language,
+          branch: (branch ?? '').trim() || null, subfolder,
+        });
+        const prefetched = getCachedBootstrap(swrKey);
+        if (!prefetched) {
+          setLoadingMessage(messages.loading?.fetchingCache || 'Checking for cached context...');
+        }
         try {
           const params = new URLSearchParams({
             owner: effectiveRepoInfo.owner,
@@ -1349,13 +1824,37 @@ export default function RepoWikiPage() {
           // Subfolder scope: empty ⇒ no param (whole-repo cache lookup,
           // byte-identical). Non-empty resolves the scoped storage dir.
           if (subfolder) params.set('subfolder', subfolder);
-          const response = await fetch(`/api/wiki_cache?${params.toString()}`);
-          if (scopeEpochRef.current !== myEpoch) return; // scope changed mid-await
-
-          if (response.ok) {
-            const cachedData = await response.json(); // Returns null if no cache
+          // U20-9: structure-first bootstrap (8-90KB) instead of the full
+          // wiki_cache payload (multi-MB) — nav model + the URL-selected
+          // page's body in one small round-trip.
+          {
+            const urlPage0 = new URLSearchParams(window.location.search).get('page');
+            if (urlPage0) params.set('page', urlPage0);
+          }
+          let cachedData: Record<string, any> | null; // eslint-disable-line @typescript-eslint/no-explicit-any
+          if (prefetched) {
+            cachedData = prefetched as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+            // Cache-only background revalidation (never touches the reader).
+            void (async () => {
+              try {
+                const r = await fetch(`/api/wiki/bootstrap?${params.toString()}`);
+                if (r.ok) putCachedBootstrap(swrKey, await r.json());
+              } catch { /* revalidation is best-effort */ }
+            })();
+          } else {
+            const response = await fetch(`/api/wiki/bootstrap?${params.toString()}`);
             if (scopeEpochRef.current !== myEpoch) return; // scope changed mid-await
-            if (cachedData && cachedData.wiki_structure && cachedData.generated_pages && Object.keys(cachedData.generated_pages).length > 0) {
+            if (!response.ok) throw new Error(`bootstrap ${response.status}`);
+            cachedData = await response.json(); // Returns null if no cache
+            putCachedBootstrap(swrKey, cachedData);
+          }
+
+          {
+            if (scopeEpochRef.current !== myEpoch) return; // scope changed mid-await
+            // Adopt when something is READABLE (initial_page ≠ null keeps the
+            // old partial-wiki-still-renders behavior); is_complete is kept as
+            // server truth for the completeness-sensitive flows.
+            if (cachedData && cachedData.wiki_structure && cachedData.wiki_structure.pages?.length > 0 && cachedData.initial_page) {
               // Branch-mismatch guard (UX invariant: a branch mismatch is a
               // blocking error, never a silent banner). If the user asked for
               // a specific branch but the cached wiki was built from a
@@ -1506,9 +2005,25 @@ export default function RepoWikiPage() {
               // Restore last-used file filters so the modal pre-populates correctly
               applyCachedGenerationSettings(cachedData);
 
+              // U20-9: adopt the bootstrap snapshot — meta for every page,
+              // ONE body seeded (the requested/first page), lazy for the rest.
+              bootstrapRepoKeyRef.current = cachedData.repo_key ?? null;
+              wikiRevisionRef.current = cachedData.revision ?? null;
+              bootstrapScopeRef.current = `${(branch ?? '').trim()} ${subfolder.trim()}`;
+              if (cachedData.repo_key) {
+                setEffectiveRepoKey(cachedData.repo_key);
+                setResolvedScope(bootstrapScopeRef.current);
+              }
+              setIsComplete(!!cachedData.is_complete);
+              resetPageBodies();
+              if (cachedData.initial_page?.id) {
+                seedPageBody(cachedData.initial_page.id, cachedData.initial_page.content ?? '');
+              }
               setWikiStructure(cachedStructure);
-              setGeneratedPages(cachedData.generated_pages);
-              setCurrentPageId(cachedStructure.pages.length > 0 ? cachedStructure.pages[0].id : undefined);
+              setGeneratedPages(metaFromStructure(cachedStructure));
+              setCurrentPageId(
+                cachedData.initial_page?.id
+                ?? (cachedStructure.pages.length > 0 ? cachedStructure.pages[0].id : undefined));
               setIsLoading(false);
               setLoadingMessage(undefined);
               // The eager mount-time useEffect already opens the modal
@@ -1534,13 +2049,11 @@ export default function RepoWikiPage() {
             } else {
               console.log('No valid context data in server cache or cache is empty.');
             }
-          } else {
-            // Log error but proceed to fetch structure, as cache is optional
-            console.error('Error fetching context cache from server:', response.status, await response.text());
           }
         } catch (error) {
+          // Non-ok bootstrap responses throw above — cache is optional, so
+          // fall through to the no-wiki flow either way.
           console.error('Error loading from server cache:', error);
-          // Proceed to fetch structure if cache loading fails
         }
 
         // No completed wiki. Before starting a new job, check whether one
@@ -1815,40 +2328,172 @@ export default function RepoWikiPage() {
 
 
 
+  // B2: page selection is URL-backed via ?page=<id>. All identity params
+  // (type/language/branch/subfolder/repo_url/local_path) are preserved —
+  // only `page` changes — so wiki pages are bookmarkable and Back/Forward
+  // navigates reading history. The scope-reset effect is keyed on
+  // branch\x00subfolder only, so writing ?page= never triggers a reload.
+  const urlPage = searchParams.get('page') || undefined;
+
   const handlePageSelect = (pageId: string) => {
-    if (currentPageId != pageId) {
-      setCurrentPageId(pageId)
-    }
+    if (!pageId || pageId === currentPageId) return;
+    setCurrentPageId(pageId); // optimistic; the URL effect reconciles
+    const sp = new URLSearchParams(searchParams?.toString() ?? '');
+    sp.set('page', pageId);
+    router.push(`${window.location.pathname}?${sp.toString()}`, { scroll: false });
   };
+
+  // Reconcile currentPageId with ?page= once the structure is known.
+  // Invalid/missing page → fall back to the first page and canonicalize
+  // the URL with replace (no history entry for the correction).
+  useEffect(() => {
+    if (!wikiStructure || wikiStructure.pages.length === 0) return;
+    const valid = (id?: string) =>
+      !!id && wikiStructure.pages.some((p) => p.id === id && !p.isSection);
+    if (valid(urlPage)) {
+      if (urlPage !== currentPageId) setCurrentPageId(urlPage);
+      return;
+    }
+    const fallback =
+      wikiStructure.pages.find((p) => !p.isSection)?.id ??
+      wikiStructure.pages[0].id;
+    if (fallback && fallback !== currentPageId) setCurrentPageId(fallback);
+    if (urlPage && !valid(urlPage) && fallback) {
+      const sp = new URLSearchParams(searchParams?.toString() ?? '');
+      sp.set('page', fallback);
+      router.replace(`${window.location.pathname}?${sp.toString()}`, { scroll: false });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wikiStructure, urlPage]);
 
   const [isGenerationModalOpen, setIsGenerationModalOpen] = useState(false);
 
+  // B3: register this page's context model with the global sidebar, gated
+  // on a RESOLVED canonical identity (effectiveRepoKey) so a half-resolved
+  // or stale scope never registers. The sidebar does not render from this
+  // yet (that is B5) — this establishes the identity-gated bridge and its
+  // clean unregister. contextKey() must exactly match the sidebar's
+  // URL-derived key for the registration to be shown.
+  const { register: registerContextSidebar, unregister: unregisterContextSidebar } =
+    useContextSidebar();
+  const registeredKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    // B6 (biggest-risk guard): while the canonical scope is unresolved,
+    // the sidebar panel must NOT show a stale/over-permissive context —
+    // actively unregister the previous scope rather than merely returning,
+    // so no prior branch's controls (carrying the old repoKey) linger.
+    if (!effectiveRepoKey || scopeResolvePending) {
+      if (registeredKeyRef.current) {
+        unregisterContextSidebar(registeredKeyRef.current);
+        registeredKeyRef.current = null;
+      }
+      return;
+    }
+    const key = contextKey({
+      owner: effectiveRepoInfo.owner,
+      repo: effectiveRepoInfo.repo,
+      repo_type: effectiveRepoInfo.type,
+      language,
+      branch: branchOverride ?? branch ?? null,
+      subfolder: (subfolderOverride ?? subfolder) || null,
+    });
+    registeredKeyRef.current = key;
+    registerContextSidebar({
+      contextKey: key,
+      name: wikiStructure?.title || `${effectiveRepoInfo.owner}/${effectiveRepoInfo.repo}`,
+      owner: effectiveRepoInfo.owner,
+      repo: effectiveRepoInfo.repo,
+      // Display-only provider label (U8): the stored type says 'github' even
+      // for self-hosted GitLab; the identity card should say the real host.
+      repoType: platformOf(effectiveRepoInfo.type, repoUrl).key,
+      branch: branchOverride ?? branch ?? null,
+      subfolder: (subfolderOverride ?? subfolder) || null,
+      git: gitInfo,
+      guidanceQuote: guidanceUsed
+        ? guidanceUsed.split('\n').find((l) => l.trim()) ?? null
+        : null,
+      dirty: gitInfo?.dirty ?? false,
+      wikiStructure,
+      currentPageId,
+      // Step S: during a regeneration the strip is driven by `regen` (progress
+      // + error + Retry) while the reader keeps showing the previous version;
+      // otherwise it mirrors the boot load.
+      generation: regen
+        ? { active: regen.active, error: regen.error ?? null, phase: regen.phase,
+            pagesTotal: regen.pagesTotal, pagesDone: regen.pagesDone }
+        : { active: isLoading, error: error || null },
+      repoKey: effectiveRepoKey,
+      // B6: mirror the OLD render gate exactly — Configure existed only
+      // after loading, with no error, and with a structure. A blanket
+      // `true` would break branch_identity_phase0's toHaveCount(0) on a
+      // blocking identity error once the panel is the only control.
+      // Disable Configure while a regeneration runs so a second click can't
+      // fire a duplicate force-rebuild (codex Step-S BLOCKER 10).
+      canConfigure: !isLoading && !error && !!wikiStructure && !regen?.active,
+      canAutoUpdate: Object.keys(generatedPages).length > 0 && !!effectiveRepoKey,
+      canExport: Object.keys(generatedPages).length > 0 && !!effectiveRepoKey,
+      canDownloadSkill: Object.keys(generatedPages).length > 0 && !!effectiveRepoKey,
+      exportHref: effectiveRepoKey ? `/api/wiki/pages-zip/${effectiveRepoKey}` : undefined,
+      tokenWarning:
+        tokenState &&
+        (tokenState.state === 'expired' ||
+          tokenState.state === 'expiring' ||
+          tokenState.state === 'auth_failing')
+          ? {
+              state: tokenState.state,
+              expiresAt: tokenState.expires_at,
+              daysLeft: tokenState.days_left,
+            }
+          : null,
+      onConfigure: () => setIsGenerationModalOpen(true),
+      onUpdateToken: () => setIsGenerationModalOpen(true),
+      onSelectPage: handlePageSelect,
+      onDownloadSkill: () => {
+        setSkillServerUrl(window.location.origin);
+        setSkillModalOpen(true);
+      },
+      // Step S: retry a FAILED regeneration in place (keeps the old reader) by
+      // replaying the exact request snapshot. Only meaningful when regen.error
+      // is set and a snapshot exists.
+      onRetry: regen?.error && regenRequestRef.current
+        ? () => { void retryRegeneration(); }
+        : undefined,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveRepoKey, scopeResolvePending, wikiStructure, currentPageId,
+      branchOverride, subfolderOverride, branch, subfolder, language, gitInfo,
+      guidanceUsed, isLoading, error, generatedPages, tokenState, regen,
+      retryRegeneration, registerContextSidebar, unregisterContextSidebar]);
+
+  // Clean unregister on unmount (identity-gated inside the provider).
+  useEffect(() => {
+    return () => {
+      if (registeredKeyRef.current) unregisterContextSidebar(registeredKeyRef.current);
+    };
+  }, [unregisterContextSidebar]);
+
   return (
-    <div className="h-screen paper-texture p-4 md:p-8 flex flex-col">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[color:var(--canvas)]">
       <style>{wikiStyles}</style>
 
-      <header className="max-w-[90%] xl:max-w-[1400px] mx-auto mb-8 h-fit w-full">
-        <div className="flex items-center justify-between gap-4">
-          <Link href="/" className="text-[var(--accent-primary)] hover:text-[var(--highlight)] flex items-center gap-1.5 transition-colors border-b border-[var(--border-color)] hover:border-[var(--accent-primary)] pb-0.5">
-            <FaHome /> {messages.repoPage?.home || 'Home'}
-          </Link>
-          {/* Theme toggle now lives in the Settings gear (top nav), so it is
-              not repeated here (user decision 2026-07-10). */}
-        </div>
-      </header>
+      {/* A13 (user, 2026-07-12): the page's own Home header is gone — the
+          global sidebar owns navigation now, so content starts flush. */}
 
-      <main className="flex-1 max-w-[90%] xl:max-w-[1400px] mx-auto overflow-y-auto">
+      <main id="wiki-scroll" className="min-h-0 w-full flex-1 overflow-y-auto overflow-x-hidden">
         {isLoading ? (
-          <div className="flex flex-col items-center justify-center p-8 bg-[var(--card-bg)] rounded-lg shadow-custom card-japanese">
+          /* U20-8: a frameless, PANE-CENTERED indicator — the old version was
+             a bordered card hugging the top of the pane, which read as a
+             stray white band. */
+          <div className="flex min-h-full flex-col items-center justify-center p-8">
             <div className="relative mb-6">
-              <div className="absolute -inset-4 bg-[var(--accent-primary)]/10 rounded-full blur-md animate-pulse"></div>
+              <div className="absolute -inset-4 bg-[color:var(--accent)]/10 rounded-full blur-md animate-pulse"></div>
               <div className="relative flex items-center justify-center">
-                <div className="w-3 h-3 bg-[var(--accent-primary)]/70 rounded-full animate-pulse"></div>
-                <div className="w-3 h-3 bg-[var(--accent-primary)]/70 rounded-full animate-pulse delay-75 mx-2"></div>
-                <div className="w-3 h-3 bg-[var(--accent-primary)]/70 rounded-full animate-pulse delay-150"></div>
+                <div className="w-3 h-3 bg-[color:var(--accent)]/70 rounded-full animate-pulse"></div>
+                <div className="w-3 h-3 bg-[color:var(--accent)]/70 rounded-full animate-pulse delay-75 mx-2"></div>
+                <div className="w-3 h-3 bg-[color:var(--accent)]/70 rounded-full animate-pulse delay-150"></div>
               </div>
             </div>
-            <p className="text-[var(--foreground)] text-center mb-3 font-serif">
+            <p className="text-[color:var(--text-default)] text-center mb-3">
               {loadingMessage || messages.common?.loading || 'Loading...'}
               {isExporting && (messages.loading?.preparingDownload || ' Please wait while we prepare your download...')}
             </p>
@@ -1861,15 +2506,15 @@ export default function RepoWikiPage() {
               const pendingCount = pending.length;
               return (
                 <div className="w-full max-w-md mt-3">
-                  <div className="bg-[var(--background)]/50 rounded-full h-2 mb-3 overflow-hidden border border-[var(--border-color)]">
+                  <div className="bg-[color:var(--surface-2)]/50 rounded-full h-2 mb-3 overflow-hidden border border-[color:var(--border-subtle)]">
                     <div
-                      className="bg-[var(--accent-primary)] h-2 rounded-full transition-all duration-300 ease-in-out"
+                      className="bg-[color:var(--accent)] h-2 rounded-full transition-all duration-300 ease-in-out"
                       style={{
                         width: `${Math.max(5, 100 * completedCount / Math.max(totalCount, 1))}%`
                       }}
                     />
                   </div>
-                  <p className="text-xs text-[var(--muted)] text-center">
+                  <p className="text-xs text-[color:var(--text-muted)] text-center">
                     {language === 'ja'
                       ? `${totalCount}ページ中${completedCount}ページ完了`
                       : messages.repoPage?.pagesCompleted
@@ -1882,15 +2527,15 @@ export default function RepoWikiPage() {
                   {/* Show list of pending pages */}
                   {pendingCount > 0 && (
                     <div className="mt-4 text-xs">
-                      <p className="text-[var(--muted)] mb-2">
+                      <p className="text-[color:var(--text-muted)] mb-2">
                         {messages.repoPage?.currentlyProcessing || 'Currently processing:'}
                       </p>
-                      <ul className="text-[var(--foreground)] space-y-1">
+                      <ul className="text-[color:var(--text-default)] space-y-1">
                         {pending.slice(0, 3).map(p => (
-                          <li key={p.id} className="truncate border-l-2 border-[var(--accent-primary)]/30 pl-2">{p.title}</li>
+                          <li key={p.id} className="truncate border-l-2 border-[color:var(--accent)]/30 pl-2">{p.title}</li>
                         ))}
                         {pendingCount > 3 && (
-                          <li className="text-[var(--muted)]">
+                          <li className="text-[color:var(--text-muted)]">
                             {language === 'ja'
                               ? `...他に${pendingCount - 3}ページ`
                               : messages.repoPage?.andMorePages
@@ -1906,19 +2551,22 @@ export default function RepoWikiPage() {
             })()}
           </div>
         ) : error ? (
-          <div className="bg-[var(--highlight)]/5 border border-[var(--highlight)]/30 rounded-lg p-5 mb-4 shadow-sm">
-            <div className="flex items-center text-[var(--highlight)] mb-3">
+          <div className="bg-[color:var(--danger-soft)]/5 border border-[color:var(--danger)]/30 rounded-lg p-5 mb-4 shadow-sm">
+            <div className="flex items-center text-[color:var(--danger-fg)] mb-3">
               <FaExclamationTriangle className="mr-2" />
-              <span className="font-bold font-serif">{messages.repoPage?.errorTitle || messages.common?.error || 'Error'}</span>
+              <span className="font-bold">{messages.repoPage?.errorTitle || messages.common?.error || 'Error'}</span>
             </div>
-            <p className="text-[var(--foreground)] text-sm mb-3">{error}</p>
-            <p className="text-[var(--muted)] text-xs">
+            {/* data-testid: the branch-identity specs anchor here — the old
+                selector was CLASS-coupled (p.text-[var(--foreground)]) and
+                silently broke when D4 retokened the class. */}
+            <p data-testid="page-error-text" className="text-[color:var(--text-default)] text-sm mb-3">{error}</p>
+            <p className="text-[color:var(--text-muted)] text-xs">
               {messages.repoPage?.errorMessageDefault || 'Please check that your repository exists and is public. Valid formats are "owner/repo", "https://github.com/owner/repo", "https://gitlab.com/owner/repo", "https://bitbucket.org/owner/repo", or local folder paths like "C:\\path\\to\\folder" or "/path/to/folder".'}
             </p>
             <div className="mt-5">
               <Link
                 href="/"
-                className="btn-japanese px-5 py-2 inline-flex items-center gap-1.5"
+                className="bg-[color:var(--accent)] text-[color:var(--on-accent)] hover:bg-[color:var(--accent-hover)] transition-colors rounded-md px-5 py-2 inline-flex items-center gap-1.5"
               >
                 <FaHome className="text-sm" />
                 {messages.repoPage?.backToHome || 'Back to Home'}
@@ -1926,180 +2574,86 @@ export default function RepoWikiPage() {
             </div>
           </div>
         ) : wikiStructure ? (
-          <div className="h-full overflow-y-auto flex flex-col lg:flex-row gap-4 w-full overflow-hidden bg-[var(--card-bg)] rounded-lg shadow-custom card-japanese">
-            {/* Wiki Navigation */}
-            <div className="h-full w-full lg:w-[280px] xl:w-[320px] flex-shrink-0 bg-[var(--background)]/50 rounded-lg rounded-r-none p-5 border-b lg:border-b-0 lg:border-r border-[var(--border-color)] overflow-y-auto">
-              <h3 className="text-lg font-bold text-[var(--foreground)] mb-3 font-serif">{wikiStructure.title}</h3>
-              <p className="text-[var(--muted)] text-sm mb-5 leading-relaxed">{wikiStructure.description}</p>
-
-              {/* Display repository info */}
-              <div className="text-xs text-[var(--muted)] mb-2 flex items-center">
-                {effectiveRepoInfo.type === 'local' ? (
-                  <div className="flex items-center">
-                    <FaFolder className="mr-2" />
-                    <span className="break-all">{effectiveRepoInfo.localPath}</span>
-                  </div>
-                ) : (
-                  <>
-                    {effectiveRepoInfo.type === 'github' ? (
-                      <FaGithub className="mr-2" />
-                    ) : effectiveRepoInfo.type === 'gitlab' ? (
-                      <FaGitlab className="mr-2" />
-                    ) : (
-                      <FaBitbucket className="mr-2" />
-                    )}
-                    <a
-                      href={effectiveRepoInfo.repoUrl ?? ''}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hover:text-[var(--accent-primary)] transition-colors border-b border-[var(--border-color)] hover:border-[var(--accent-primary)]"
-                    >
-                      {effectiveRepoInfo.owner}/{effectiveRepoInfo.repo}
-                    </a>
-                  </>
-                )}
+          // B6: single-column document surface — the wiki tree + actions
+          // now live in the global sidebar's context panel.
+          <div className="w-full">
+            {/* Step S: a regeneration is running — the document below is the
+                PREVIOUS successful version; it is atomically replaced when the
+                new build completes. Detailed counts live in the sidebar strip;
+                this banner exists because the sidebar may be collapsed or on
+                "All contexts". */}
+            {regen?.active && (
+              <div
+                role="status"
+                aria-live="polite"
+                data-testid="regen-banner"
+                className="flex items-center gap-2 border-b border-[color:var(--border-subtle)] bg-[color:var(--info-soft)] px-6 py-2 text-[13px] text-[color:var(--info-fg)]"
+              >
+                <FaSync className="animate-spin text-[11px]" aria-hidden />
+                Regenerating context — you are viewing the previous successful version.
               </div>
-
-              {/* Git metadata captured at context-generation time */}
-              {gitInfo && <GitBanner git={gitInfo} variant="full" className="mb-3" />}
-
-
-              {/* Token expiry warning (token-expiry design). Gated on
-                  tokenState, which is only ever fetched under the resolved
-                  canonical key (danger zone D12). `auth_failing` = updates
-                  are being rejected NOW (expiry may be unknowable — old
-                  GitLab, classic GitHub tokens); red like expired. */}
-              {!scopeResolvePending && tokenState && (tokenState.state === 'expired' || tokenState.state === 'expiring' || tokenState.state === 'auth_failing') && (
-                <div
-                  data-testid="token-expiry-banner"
-                  className={`mb-3 px-3 py-2 rounded-md border text-xs ${
-                    tokenState.state === 'expiring'
-                      ? 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
-                      : 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300'
-                  }`}
-                >
-                  <p className="mb-1.5">
-                    {tokenState.state === 'auth_failing'
-                      ? 'Git updates are failing with authentication errors — the stored token is likely expired or revoked.'
-                      : tokenState.state === 'expired'
-                        ? `Git access token expired ${tokenState.expires_at} — updates will fail until it is replaced.`
-                        : `Git access token expires ${tokenState.expires_at}${
-                            tokenState.days_left !== null
-                              ? ` (${tokenState.days_left} day${tokenState.days_left === 1 ? '' : 's'} left)`
-                              : ''
-                          }.`}
-                  </p>
-                  <button
-                    type="button"
-                    data-testid="token-expiry-banner-update"
-                    onClick={() => setIsGenerationModalOpen(true)}
-                    className="underline font-medium hover:opacity-80"
-                  >
-                    Update token
-                  </button>
-                </div>
-              )}
-
-              {/* Generate / Regenerate Context button */}
-              <div className="mb-3">
-                <button
-                  data-testid="generation-modal-button"
-                  onClick={() => setIsGenerationModalOpen(true)}
-                  disabled={isLoading}
-                  className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 disabled:opacity-50 disabled:cursor-not-allowed border border-[var(--border-color)] transition-colors hover:cursor-pointer"
-                >
-                  <FaSync className={`mr-2 ${isLoading ? 'animate-spin' : ''}`} />
-                  {Object.keys(generatedPages).length > 0
-                    ? (messages.repoPage?.refreshWiki || 'Configure Context')
-                    : 'Generate context'}
-                </button>
-              </div>
-
-              {/* Auto-update card. Shown only after the wiki has been
-                  generated (the schedule needs an existing wiki to
-                  refresh against). Wired to STALE_UPDATE under the hood.
-
-                  Phase 4 E: card uses the canonical 5-part
-                  `effectiveRepoKey` so schedule CRUD / Run Now are
-                  branch-scoped. Gated on the resolved key so a 4-part
-                  query can never reach the schedule endpoints. */}
-              {Object.keys(generatedPages).length > 0 && effectiveRepoKey && (
-                <div className="mb-3">
-                  <AutoUpdateCard repoKey={effectiveRepoKey} />
-                </div>
-              )}
-
-
-              {/* Export pages as ZIP */}
-              {Object.keys(generatedPages).length > 0 && effectiveRepoKey && (
-                <div className="mb-3">
-                  <a
-                    href={`/api/wiki/pages-zip/${effectiveRepoKey}`}
-                    download
-                    className="flex items-center w-full text-xs px-3 py-2 bg-[var(--background)] text-[var(--foreground)] rounded-md hover:bg-[var(--background)]/80 border border-[var(--border-color)] transition-colors hover:cursor-pointer"
-                  >
-                    <FaFileExport className="mr-2" />
-                    {messages.repoPage?.exportAsMarkdown || 'Export as Markdown'}
-                  </a>
-                </div>
-              )}
-
-              {/* Download Skill button — shown when wiki exists and key is resolved */}
-              {Object.keys(generatedPages).length > 0 && effectiveRepoKey && (
-                <div className="mb-3">
-                  <button
-                    onClick={() => {
-                      // Single-ingress (docs/SINGLE_INGRESS_IMPL.md S4):
-                      // default to the origin the browser ALREADY reached —
-                      // always correct by construction. The old default
-                      // (hostname + build-time NEXT_PUBLIC_BACKEND_PORT)
-                      // produced a wrong address on any port-remapped
-                      // deployment (e.g. container 8200→8001).
-                      setSkillServerUrl(window.location.origin);
-                      setSkillModalOpen(true);
-                    }}
-                    className="flex items-center w-full text-xs px-3 py-2 rounded-md border border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white hover:bg-[var(--highlight)] transition-colors hover:cursor-pointer"
-                  >
-                    <FaDownload className="mr-2" />
-                    Download Bound Skill
-                  </button>
-                </div>
-              )}
-
-              <h4 className="text-md font-semibold text-[var(--foreground)] mb-3 font-serif">
-                {messages.repoPage?.pages || 'Pages'}
-              </h4>
-              <WikiTreeView
-                wikiStructure={wikiStructure}
-                currentPageId={currentPageId}
-                onPageSelect={handlePageSelect}
-                messages={messages.repoPage}
-              />
-            </div>
-
-            {/* Wiki Content */}
-            <div id="wiki-content" className="w-full flex-grow p-6 lg:p-8 overflow-y-auto">
+            )}
+            <div id="wiki-content" className="w-full p-6 lg:p-8" aria-busy={!!pageLoadingId}>
               {currentPageId && generatedPages[currentPageId] ? (
+                (() => {
+                  // U20-9: body resolution — LRU first, then any content the
+                  // generation poller carried; null means "still streaming".
+                  const currentBody =
+                    pageBodiesRef.current.get(currentPageId)
+                    ?? (generatedPages[currentPageId].content || null);
+                  if (currentBody == null) {
+                    return (
+                      <div className="flex min-h-[40vh] flex-col items-center justify-center text-[color:var(--text-muted)]">
+                        {pageLoadError === currentPageId ? (
+                          <>
+                            <p className="mb-3 text-sm" data-testid="page-body-error">
+                              Could not load this page.
+                            </p>
+                            <button
+                              type="button"
+                              className="rounded-md bg-[color:var(--surface-2)] px-3 py-1.5 text-sm hover:bg-[color:var(--surface-hover)]"
+                              onClick={() => setBodiesVersion(v => v + 1)}
+                            >
+                              Retry
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <div className="mb-3 flex items-center justify-center gap-1.5">
+                              <span className="size-2 animate-pulse rounded-full bg-[color:var(--accent)]/70" />
+                              <span className="size-2 animate-pulse rounded-full bg-[color:var(--accent)]/70 [animation-delay:75ms]" />
+                              <span className="size-2 animate-pulse rounded-full bg-[color:var(--accent)]/70 [animation-delay:150ms]" />
+                            </div>
+                            <p className="text-sm">{generatedPages[currentPageId].title}</p>
+                          </>
+                        )}
+                      </div>
+                    );
+                  }
+                  return (
                 <div className="max-w-[900px] xl:max-w-[1000px] mx-auto">
-                  <h3 className="text-xl font-bold text-[var(--foreground)] mb-4 break-words font-serif">
-                    {generatedPages[currentPageId].title}
-                  </h3>
-
-
-
+                  {/* U16 (codex round-1 §4): generated pages open with their
+                      own H1 — render the reader's title header only when the
+                      body does NOT, so every page stops showing its name
+                      twice. */}
+                  {!/^\s*#\s/.test(currentBody) && (
+                    <h3 className="text-xl font-bold text-[color:var(--text-default)] mb-4 break-words">
+                      {generatedPages[currentPageId].title}
+                    </h3>
+                  )}
                   <div className="prose prose-sm md:prose-base lg:prose-lg max-w-none">
                     <Markdown
-                      content={generatedPages[currentPageId].content}
+                      content={currentBody}
                       onWikiLinkClick={(href) => {
                         const target = resolveWikiHref(href, currentPageId, generatedPages);
-                        if (target) setCurrentPageId(target);
+                        if (target) handlePageSelect(target); // B2: URL-backed
                       }}
                     />
                   </div>
 
                   {generatedPages[currentPageId].relatedPages.length > 0 && (
-                    <div className="mt-8 pt-4 border-t border-[var(--border-color)]">
-                      <h4 className="text-sm font-semibold text-[var(--muted)] mb-3">
+                    <div className="mt-8 pt-4 border-t border-[color:var(--border-subtle)]">
+                      <h4 className="text-sm font-semibold text-[color:var(--text-muted)] mb-3">
                         {messages.repoPage?.relatedPages || 'Related Pages:'}
                       </h4>
                       <div className="flex flex-wrap gap-2">
@@ -2108,7 +2662,7 @@ export default function RepoWikiPage() {
                           return relatedPage ? (
                             <button
                               key={relatedId}
-                              className="bg-[var(--accent-primary)]/10 hover:bg-[var(--accent-primary)]/20 text-xs text-[var(--accent-primary)] px-3 py-1.5 rounded-md transition-colors truncate max-w-full border border-[var(--accent-primary)]/20"
+                              className="bg-[color:var(--accent)]/10 hover:bg-[color:var(--accent)]/20 text-xs text-[color:var(--accent-fg)] px-3 py-1.5 rounded-md transition-colors truncate max-w-full border border-[color:var(--accent)]/20"
                               onClick={() => handlePageSelect(relatedId)}
                             >
                               {relatedPage.title}
@@ -2119,13 +2673,15 @@ export default function RepoWikiPage() {
                     </div>
                   )}
                 </div>
+                  );
+                })()
               ) : (
-                <div className="flex flex-col items-center justify-center p-8 text-[var(--muted)] h-full">
+                <div className="flex flex-col items-center justify-center p-8 text-[color:var(--text-muted)] h-full">
                   <div className="relative mb-4">
-                    <div className="absolute -inset-2 bg-[var(--accent-primary)]/5 rounded-full blur-md"></div>
+                    <div className="absolute -inset-2 bg-[color:var(--accent)]/5 rounded-full blur-md"></div>
                     <FaBookOpen className="text-4xl relative z-10" />
                   </div>
-                  <p className="font-serif">
+                  <p className="">
                     {messages.repoPage?.selectPagePrompt || 'Select a page from the navigation to view its content'}
                   </p>
                 </div>
@@ -2212,45 +2768,56 @@ export default function RepoWikiPage() {
         conflict={idempotencyConflict}
         onClose={() => setIdempotencyConflict(null)}
         onCancelAndRetry={async () => {
-          // After the existing job is cancelled (handled inside the
-          // modal), retry the original generation.
+          // After the existing job is cancelled (handled inside the modal),
+          // retry the SAME kind of run. Step S: the old retry called
+          // startBackendGeneration() with no args, silently dropping
+          // force_rebuild + the token — so a conflicted REGENERATION retried as
+          // a non-rebuild. Derive the original mode from the attempted params
+          // and replay with force_rebuild + regen mode + the ephemeral token.
+          const attempted = idempotencyConflict?.attempted_params as Record<string, unknown> | undefined;
+          const wasRegen = !!attempted?.force_rebuild && !!regenRequestRef.current;
           setIdempotencyConflict(null);
-          await startBackendGeneration();
+          // Regen: replay the EXACT snapshot (S-002). Fresh onboard: the
+          // original state-rebuilt path.
+          if (wasRegen) await retryRegeneration();
+          else await startBackendGeneration();
         }}
       />
 
-      {/* Download Skill modal */}
-      {skillModalOpen && effectiveRepoKey && (
+      {/* Download Skill modal — portaled: inside the transformed inset a
+          fixed overlay is clipped to the pane and can't cover the sidebar
+          (codex U14L-005). */}
+      {skillModalOpen && effectiveRepoKey && typeof document !== 'undefined' && createPortal(
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[color:var(--overlay)]"
           onClick={() => setSkillModalOpen(false)}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-label="Download Bound Skill"
-            className="bg-[var(--card-bg)] border border-[var(--border-color)] rounded-lg shadow-xl w-full max-w-md mx-4 p-6"
+            className="bg-[color:var(--surface-1)] border border-[color:var(--border-subtle)] rounded-lg shadow-xl w-full max-w-md mx-4 p-6"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between mb-4">
-              <h3 className="text-base font-semibold text-[var(--foreground)] font-serif">Download Bound Skill</h3>
+              <h3 className="text-base font-semibold text-[color:var(--text-default)]">Download Bound Skill</h3>
               <button
                 type="button"
                 aria-label="Close"
                 onClick={() => setSkillModalOpen(false)}
-                className="text-[var(--muted)] hover:text-[var(--foreground)]"
+                className="text-[color:var(--text-muted)] hover:text-[color:var(--text-default)]"
               >
                 <FaTimes />
               </button>
             </div>
-            <p className="text-xs text-[var(--muted)] mb-4">
-              A skill bound to <span className="text-[var(--foreground)]">this context</span> — your
+            <p className="text-xs text-[color:var(--text-muted)] mb-4">
+              A skill bound to <span className="text-[color:var(--text-default)]">this context</span> — your
               agents always get exactly this repo, branch, and folder, with no
               runtime matching.
             </p>
             <label
               htmlFor="bound-skill-server-url"
-              className="block text-[10px] font-semibold uppercase tracking-wide text-[var(--muted)] mb-1"
+              className="block text-[10px] font-semibold uppercase tracking-wide text-[color:var(--text-muted)] mb-1"
             >
               Prelude server URL
             </label>
@@ -2259,16 +2826,16 @@ export default function RepoWikiPage() {
               type="text"
               value={skillServerUrl}
               onChange={(e) => setSkillServerUrl(e.target.value)}
-              className="input-japanese w-full px-3 py-2 text-sm rounded-md bg-transparent text-[var(--foreground)] font-mono mb-2"
+              className="w-full px-3 py-2 text-sm rounded-md border border-[color:var(--border-default)] bg-[color:var(--surface-2)] text-[color:var(--text-default)] font-mono mb-2 outline-none focus:border-[color:var(--focus-ring)]"
             />
-            <p className="text-xs text-[var(--muted)] mb-4">
+            <p className="text-xs text-[color:var(--text-muted)] mb-4">
               Edit if agents connect from a different network (VPN, SSH tunnel, etc.)
             </p>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setSkillModalOpen(false)}
-                className="px-4 py-2 text-sm rounded-md border border-[var(--border-color)] text-[var(--muted)] hover:text-[var(--foreground)] hover:bg-[var(--background)] transition-colors"
+                className="px-4 py-2 text-sm rounded-md border border-[color:var(--border-subtle)] text-[color:var(--text-muted)] hover:text-[color:var(--text-default)] hover:bg-[color:var(--surface-2)] transition-colors"
               >
                 Cancel
               </button>
@@ -2276,14 +2843,15 @@ export default function RepoWikiPage() {
                 href={`/api/wiki/skill-package/${effectiveRepoKey}?server_url=${encodeURIComponent(skillServerUrl)}`}
                 download="prelude-skill-bound.zip"
                 onClick={() => setSkillModalOpen(false)}
-                className="btn-japanese px-4 py-2 text-sm rounded-md flex items-center gap-2"
+                className="bg-[color:var(--accent)] text-[color:var(--on-accent)] hover:bg-[color:var(--accent-hover)] transition-colors px-4 py-2 text-sm rounded-md flex items-center gap-2"
               >
                 <FaDownload />
                 Download
               </a>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
 
 

@@ -2,13 +2,17 @@ import React from 'react';
 import { JobStatus } from '@/types/jobs';
 import { RateLimitCountdown } from './RateLimitCountdown';
 
+// C1: semantic status tokens (light+dark handled by the token values in
+// globals.css — no more raw gray-*/blue-* + dark: pairs).
+// CR-004: text uses the contrast-safe -fg tokens (>=4.5:1 on the soft bg);
+// CANCELLED uses text-muted (not the sub-contrast disabled ink).
 const STATUS_CLASSES: Record<JobStatus, string> = {
-  PENDING:      'bg-gray-200 text-gray-800 dark:bg-gray-700 dark:text-gray-200',
-  RUNNING:      'bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300',
-  RATE_LIMITED: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300',
-  COMPLETED:    'bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300',
-  FAILED:       'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300',
-  CANCELLED:    'bg-gray-200 text-gray-600 dark:bg-gray-700 dark:text-gray-400 line-through',
+  PENDING:      'bg-[color:var(--surface-3)] text-[color:var(--text-default)]',
+  RUNNING:      'bg-[color:var(--info-soft)] text-[color:var(--info-fg)]',
+  RATE_LIMITED: 'bg-[color:var(--warning-soft)] text-[color:var(--warning-fg)]',
+  COMPLETED:    'bg-[color:var(--success-soft)] text-[color:var(--success-fg)]',
+  FAILED:       'bg-[color:var(--danger-soft)] text-[color:var(--danger-fg)]',
+  CANCELLED:    'bg-[color:var(--surface-3)] text-[color:var(--text-muted)] line-through',
 };
 
 const STATUS_LABELS: Record<JobStatus, string> = {
