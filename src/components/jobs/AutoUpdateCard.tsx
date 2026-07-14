@@ -153,9 +153,9 @@ export function useAutoUpdateStatus(repoKey: string): AutoUpdateStatus {
 // the expansion reads as part of the same system. Destructive actions keep
 // the shape and only tint the label. No dark outlines (design law).
 const drawerBtn =
-  'flex h-[28px] items-center justify-center rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-1)] px-2.5 text-[11.5px] [font-weight:550] text-[color:var(--text-default)] transition-colors hover:bg-[color:var(--surface-2)] disabled:opacity-50';
+  'flex h-[28px] items-center justify-center rounded-lg border border-[color:var(--border-default)] bg-[color:var(--control-secondary-bg)] px-2.5 text-[11.5px] [font-weight:550] text-[color:var(--text-default)] transition-colors hover:bg-[color:var(--control-secondary-bg-hover)] disabled:opacity-50';
 const drawerBtnDanger =
-  'flex h-[28px] items-center justify-center rounded-lg border border-[color:var(--border-subtle)] bg-[color:var(--surface-1)] px-2.5 text-[11.5px] [font-weight:550] text-[color:var(--danger-fg)] transition-colors hover:bg-[color:var(--surface-2)] disabled:opacity-50';
+  'flex h-[28px] items-center justify-center rounded-lg border border-[color:var(--border-default)] bg-[color:var(--control-secondary-bg)] px-2.5 text-[11.5px] [font-weight:550] text-[color:var(--danger-fg)] transition-colors hover:bg-[color:var(--control-secondary-bg-hover)] disabled:opacity-50';
 
 
 function lastRunSummary(jobs: Job[] | null): React.ReactNode {

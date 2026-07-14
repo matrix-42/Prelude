@@ -289,7 +289,7 @@ const WikiTreeView: React.FC<WikiTreeViewProps> = ({
         placeholder="Search pages…"
         aria-label="Search pages"
         data-testid="wiki-page-search"
-        className="h-8 w-full rounded-md border border-[color:var(--border-default)] bg-[color:var(--surface-1)] px-2.5 text-sm text-[color:var(--text-default)] outline-none focus-visible:border-[color:var(--focus-ring)]"
+        className="h-8 w-full rounded-md border border-[color:var(--border-default)] bg-[color:var(--control-secondary-bg)] px-2.5 text-sm text-[color:var(--text-default)] outline-none focus-visible:border-[color:var(--focus-ring)]"
       />
       {q && (
         <span role="status" aria-live="polite" className="px-1 text-[11px] text-[color:var(--text-muted)]">

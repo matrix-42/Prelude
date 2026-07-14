@@ -25,11 +25,8 @@ import { useContexts } from '@/components/ContextsProvider';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import type { ContextSidebarRegistration } from '@/components/sidebar/ContextSidebarProvider';
 
-// Identity-card shared bits. Chips = 20px white pills with a subtle border
-// and purple mono ink (variant C, owner-approved). DIRTY keeps the danger
-// pill it always had, kept inline inside the mono COMMIT value.
-const chipCls =
-  'inline-flex h-5 shrink-0 items-center rounded-[5px] border border-[color:var(--border-subtle)] bg-[color:var(--surface-1)] px-1.5 font-mono text-[11.5px] leading-none text-[color:var(--accent-fg)]';
+// Identity-card shared bits. DIRTY keeps the danger pill it always had,
+// kept inline inside the mono COMMIT value.
 const dirtyCls =
   'ml-1.5 inline-block rounded-full bg-[color:var(--danger-soft)] px-1.5 align-middle font-sans text-[10px] font-semibold tracking-wide text-[color:var(--danger-fg)]';
 
@@ -43,23 +40,31 @@ function IdRow({
   mono,
   clamp,
   title,
+  accent,
   children,
 }: {
   label: string;
   mono?: boolean;
   clamp?: boolean;
   title?: string;
+  accent?: boolean;
   children: ReactNode;
 }) {
   return (
     <>
-      <dt className="font-mono text-[10px] uppercase leading-[1.45] tracking-[0.06em] text-[color:var(--text-muted)]">
+      <dt
+        className={
+          'font-mono text-[10px] uppercase leading-[1.45] tracking-[0.06em] ' +
+          (accent ? 'text-[color:var(--accent-fg)]' : 'text-[color:var(--text-muted)]')
+        }
+      >
         {label}
       </dt>
       <dd
         title={title}
         className={
-          'min-w-0 text-[12.5px] leading-[1.45] text-[color:var(--text-default)]' +
+          'min-w-0 text-[12.5px] leading-[1.45] ' +
+          (accent ? 'text-[color:var(--accent-fg)]' : 'text-[color:var(--text-default)]') +
           (mono ? ' font-mono' : '') +
           (clamp ? ' truncate' : '')
         }
@@ -105,7 +110,10 @@ export default function ContextSidebarPanel({
 
   const git = reg.git;
   const commitShort = git?.commit_short ?? git?.commit_sha?.slice(0, 10) ?? null;
-  const branchChip = git?.branch ?? reg.branch ?? null;
+  // Identity row prefers reg.branch (it participates in the canonical context
+  // key); git.branch is only provenance (codex, 2026-07-14).
+  const branchRow = reg.branch?.trim() || git?.branch?.trim() || null;
+  const subfolder = (reg.subfolder ?? '').trim();
   // BUILT collapses "<generated> · N pages · M modules" — each segment is
   // dropped when its datum is absent (modules only when there is >1).
   const builtSegs: ReactNode[] = [];
@@ -118,7 +126,7 @@ export default function ContextSidebarPanel({
   // (the primary Skill button drops the border for the accent fill).
   const actionBtn =
     'flex h-[30px] flex-1 items-center justify-center gap-[5px] rounded-lg text-[12px] [font-weight:550] transition-colors';
-  const secondaryBtn = `${actionBtn} border border-[color:var(--border-subtle)] bg-[color:var(--surface-1)] text-[color:var(--text-default)] hover:bg-[color:var(--surface-hover)]`;
+  const secondaryBtn = `${actionBtn} border border-[color:var(--border-default)] bg-[color:var(--control-secondary-bg)] text-[color:var(--text-default)] hover:bg-[color:var(--control-secondary-bg-hover)]`;
   // U57: Bound Skill primary — the old "Download Skill" FAB's exact hover:
   // accent purple at rest, coral --highlight on hover (user: "一模一样的颜色").
   const primaryBtn = `${actionBtn} bg-[color:var(--accent)] text-[color:var(--on-accent)] hover:bg-[color:var(--highlight)]`;
@@ -157,23 +165,38 @@ export default function ContextSidebarPanel({
         All contexts
       </Link>
 
-      {/* Identity card (variant C, owner-approved): purple title + inline
-          branch/subfolder chips over a two-column key/value grid. Metadata
-          lives HERE (user decision); list cards keep only time + hash. */}
+      {/* Identity card (variant C): purple title with the subfolder trailing it
+          (slash-separated, muted — U66/A), branch as a frameless BRANCH row in
+          the grid below (U66/B1); no white chips. */}
       <div className="mx-2 mb-2 rounded-md border-l-2 border-[color:var(--accent-rail)] bg-[color:var(--surface-active)] px-2.5 py-2">
         {/* Title row. Semantic heading: golden/identity specs locate the wiki
-            title by role, so this must stay an <h2> (B6). */}
-        <div className="flex min-w-0 items-center gap-2">
-          <h2 className="min-w-0 truncate text-[18px] leading-tight [font-weight:680] text-[color:var(--accent-fg)]">
+            title by role, so this must stay an <h2> (B6). The subfolder trails
+            the title (it scopes which slice of the tree), not the branch. */}
+        <div className="flex min-w-0 items-baseline gap-1.5">
+          <h2
+            className="min-w-0 truncate text-[18px] leading-tight [font-weight:680] text-[color:var(--accent-fg)]"
+            title={reg.name}
+          >
             {reg.name}
           </h2>
-          {branchChip ? <span className={chipCls}>{branchChip}</span> : null}
-          {reg.subfolder ? <span className={chipCls}>{reg.subfolder}</span> : null}
+          {subfolder ? (
+            <span
+              className="min-w-0 truncate text-[18px] leading-tight [font-weight:450] text-[color:var(--accent-fg-soft)]"
+              title={`${reg.name} / ${subfolder}`}
+            >
+              <span className="opacity-60 [font-weight:300]">/</span> {subfolder}
+            </span>
+          ) : null}
         </div>
 
         {/* Key/value grid: keys in the auto column, values in the 1fr column.
             Rows whose datum is absent are omitted entirely (no empty cells). */}
         <dl className="mt-2 grid grid-cols-[auto_1fr] items-baseline gap-x-3 gap-y-[3px]">
+          {branchRow ? (
+            <IdRow label="BRANCH" mono clamp accent title={branchRow}>
+              {branchRow}
+            </IdRow>
+          ) : null}
           <IdRow label="REPO" mono clamp title={`${reg.repoType} · ${reg.owner}/${reg.repo}`}>
             {reg.repoType} · {reg.owner}/{reg.repo}
           </IdRow>

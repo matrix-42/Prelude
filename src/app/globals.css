@@ -69,6 +69,13 @@ html[data-theme='dark'] {
   --surface-2: #f4f2ec;
   --surface-3: #eae7de;
   --surface-hover: #edeae1;
+  /* U66 (user + codex): secondary controls (Config/Update-idle/Export, the
+     Update-drawer buttons, the page-search input) rest on the deeper beige
+     instead of white. --control-secondary-bg aliases --surface-hover so it
+     tracks the theme; hover steps one shade darker. A distinct control state,
+     not a global surface change (surface-1 has many unrelated consumers). */
+  --control-secondary-bg: var(--surface-hover);
+  --control-secondary-bg-hover: #e6e2d8;
   --surface-active: #eae5f1;
   /* U42 (codex): sidebar context cards get their OWN pair — rest softened
      into the sidebar, hover LIFTS toward white (never the shared darkening
@@ -122,6 +129,10 @@ html[data-theme='dark'] {
   --danger-fg: #b62a34;
   --info-fg: #3f52ad;
   --accent-fg: #6b4e97;
+  /* U67 (user): softened accent for the subfolder trailing a repo name — the
+     two read as ONE identity unit (same size, one purple), the name leading by
+     weight. color-mix resolves per-theme (uses the active --accent-fg/--text-muted). */
+  --accent-fg-soft: color-mix(in srgb, var(--accent-fg) 70%, var(--text-muted));
   /* Inline-code ink (U10b, user): the legacy wiki used PINK for file/symbol
      names vs purple for links — a deliberate two-color system lost in the D4
      token sweep. Deepened from the old pink-500 to hold >=4.5:1 on the beige
@@ -167,6 +178,9 @@ html[data-theme='dark'] {
   --surface-2: #24221f;
   --surface-3: #2c2a25;
   --surface-hover: #2a2824;
+  /* U66 dark: control rest = dark --surface-hover (#2a2824, via the alias);
+     hover lifts LIGHTER so the interaction reads in dark too. */
+  --control-secondary-bg-hover: #302e29;
   --surface-active: #2e283a;
   /* U42 dark: rest a step above the sidebar; hover lifts brighter. */
   --surface-card: #1c1b18;

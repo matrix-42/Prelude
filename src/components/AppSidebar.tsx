@@ -121,22 +121,24 @@ function ContextRowBody({ c }: { c: ProjectContext }) {
           language chip right-aligned. */}
       {/* U22: no language chip — everything is English; showing "en"
           everywhere was noise. */}
-      <span className="flex items-center gap-1.5 text-[color:var(--accent-fg)]">
+      <span className="flex min-w-0 items-center gap-1.5 text-[color:var(--accent-fg)]">
         <PlatformIcon repoType={platformOf(c.repo_type, c.repo_url).key} />
         <span className="truncate text-[16px] leading-6 font-semibold">
           {c.repo}
         </span>
+        {/* U66/U67: subfolder trails the repo NAME as one identity unit — same
+            size as the name, softened accent (not muted grey), name leads by weight. */}
+        {(c.subfolder ?? '').trim() ? (
+          <span className="min-w-0 truncate text-[16px] leading-6 [font-weight:450] text-[color:var(--accent-fg-soft)]">
+            <span className="opacity-60 [font-weight:300]">/</span> {(c.subfolder ?? '').trim()}
+          </span>
+        ) : null}
       </span>
-      {/* Scope line — the identity that distinguishes same-repo contexts. */}
+      {/* Scope line — branch alone now distinguishes same-repo contexts. */}
       <span className="flex min-w-0 items-center gap-1.5">
         {c.branch ? (
           <span className="truncate text-[13px] font-medium text-[color:var(--text-default)]">
             {c.branch}
-          </span>
-        ) : null}
-        {(c.subfolder ?? '').trim() ? (
-          <span className="shrink-0 rounded bg-[color:var(--accent-soft)] px-1.5 text-[11px] font-medium text-[color:var(--accent-fg)]">
-            /{(c.subfolder ?? '').trim()}
           </span>
         ) : null}
         {c.git?.dirty ? (

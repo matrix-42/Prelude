@@ -160,9 +160,14 @@ function RecentRow({ c, activity }: { c: ProjectContext; activity?: FeedItem }) 
       <span className="flex min-w-0 items-center gap-1.5 text-[color:var(--accent-fg)]">
         <PlatformIcon k={platformOf(c.repo_type, c.repo_url).key} />
         <span className="truncate text-sm font-semibold">{c.repo}</span>
+        {sub ? (
+          <span className="min-w-0 truncate text-sm [font-weight:450] text-[color:var(--accent-fg-soft)]">
+            <span className="opacity-60 [font-weight:300]">/</span> {sub}
+          </span>
+        ) : null}
       </span>
       <span className="truncate text-[12px] text-[color:var(--text-default)]">
-        {c.branch ?? ''}{sub ? ` · /${sub}` : ''}
+        {c.branch ?? ''}
       </span>
       <span className="ml-auto shrink-0 truncate text-[12px] text-[color:var(--success-fg)]">
         {activity && activity.at ? (
