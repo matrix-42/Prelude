@@ -43,6 +43,7 @@ import {
 } from '@/components/ui/sidebar';
 import { SettingsMenu } from '@/components/SettingsMenu';
 import { GenericSkillModal } from '@/components/GenericSkillModal';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { LuDownload } from 'react-icons/lu';
 import { useContexts } from '@/components/ContextsProvider';
 import { useContextSidebar } from '@/components/sidebar/ContextSidebarProvider';
@@ -384,7 +385,7 @@ export default function AppSidebar() {
                           'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring/50 ' +
                           (active
                             ? 'bg-[color:var(--surface-active)] shadow-[inset_3px_0_0_var(--accent-rail),var(--shadow-raised)]'
-                            : 'bg-[color:var(--surface-card)] hover:shadow-[inset_3px_0_0_var(--accent-rail),var(--shadow-card-hover)]')
+                            : 'bg-[color:var(--surface-card)] hover:bg-[color:var(--surface-card-hover)] hover:shadow-[inset_3px_0_0_var(--accent-rail),var(--shadow-card-hover)]')
                         }
                       >
                         <Link
@@ -412,26 +413,40 @@ export default function AppSidebar() {
           panel already offers "Bound Skill" (a footer Skills row is
           misleading there), and Settings isn't a context-level action. */}
       {!showContextPanel && (
-        <SidebarFooter>
+        // U65 (user): pt-2 pb-3 gives the row more breathing room below so it
+        // no longer hugs the bottom edge — top/bottom feel even.
+        <SidebarFooter className="pt-2 pb-3">
           <SidebarSeparator className="mx-0" />
-          <SidebarMenu>
-            <SidebarMenuItem>
-              {/* U15-8: THE single generic-skill entry — opens the shared
-                  dialog directly from any route (the old row only linked to
-                  the home page, which had its own duplicate entry). */}
-              <SidebarMenuButton
-                tooltip="Download the Prelude skill for your AI agents"
-                data-testid="sidebar-skills"
-                onClick={() => setSkillModalOpen(true)}
-              >
-                <LuDownload />
-                <span>Skills</span>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
-            <SidebarMenuItem>
+          {/* U62 (user, claude.ai footer pattern): ONE row — Settings is the
+              main (labeled) control; the skill download is demoted to a
+              compact icon button pinned to its right. Both are ~40px tall so
+              the bottom-edge targets are comfortable to hit (Fitts).
+              U65: pr-3 nudges the download in from the right edge (claude.ai
+              insets it, rather than hugging the corner). */}
+          <div className="flex items-center gap-1 pl-1 pr-3">
+            <div className="min-w-0 flex-1">
               <SettingsMenu placement="sidebar" />
-            </SidebarMenuItem>
-          </SidebarMenu>
+            </div>
+            {/* U64: thin border (claude.ai footer pattern) + a proper styled
+                tooltip (dark bg, white text, points UP with an arrow) instead
+                of the tiny native title. */}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  data-testid="sidebar-skills"
+                  aria-label="Download the Prelude skill for your AI agents"
+                  onClick={() => setSkillModalOpen(true)}
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-[color:var(--border-default)] text-[color:var(--accent-fg)] transition-colors hover:border-[color:var(--highlight)] hover:bg-[color:var(--highlight)] hover:text-[color:var(--on-accent)]"
+                >
+                  {/* icon unchanged (LuDownload); same coral --highlight hover
+                      as the Bound Skill button (user U57). */}
+                  <LuDownload className="size-[18px]" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="top">Download the Prelude skill</TooltipContent>
+            </Tooltip>
+          </div>
         </SidebarFooter>
       )}
       <GenericSkillModal open={skillModalOpen} onClose={() => setSkillModalOpen(false)} />

@@ -16,7 +16,7 @@
  */
 import { useState, type ReactNode } from 'react';
 import Link from 'next/link';
-import { FaChevronDown, FaChevronLeft, FaDownload, FaFlag, FaSync, FaWrench } from 'react-icons/fa';
+import { FaChevronDown, FaChevronLeft, FaDownload, FaFileExport, FaSync, FaWrench } from 'react-icons/fa';
 
 import { RelativeTime } from '@/components/jobs/RelativeTime';
 import WikiTreeView from '@/components/WikiTreeView';
@@ -119,7 +119,9 @@ export default function ContextSidebarPanel({
   const actionBtn =
     'flex h-[30px] flex-1 items-center justify-center gap-[5px] rounded-lg text-[12px] [font-weight:550] transition-colors';
   const secondaryBtn = `${actionBtn} border border-[color:var(--border-subtle)] bg-[color:var(--surface-1)] text-[color:var(--text-default)] hover:bg-[color:var(--surface-hover)]`;
-  const primaryBtn = `${actionBtn} bg-[color:var(--accent)] text-[color:var(--on-accent)] hover:bg-[color:var(--accent-hover)]`;
+  // U57: Bound Skill primary — the old "Download Skill" FAB's exact hover:
+  // accent purple at rest, coral --highlight on hover (user: "一模一样的颜色").
+  const primaryBtn = `${actionBtn} bg-[color:var(--accent)] text-[color:var(--on-accent)] hover:bg-[color:var(--highlight)]`;
   // U48 (user): the WHOLE Update button reflects the schedule status —
   // tinted wash + ink like the sidebar cards' pills (icon keeps the ink).
   // Built as a complete class set (never appended over secondaryBtn: the
@@ -340,7 +342,7 @@ export default function ContextSidebarPanel({
                   aria-label="Export Markdown"
                   className={secondaryBtn}
                 >
-                  <FaDownload className="text-[11px]" />
+                  <FaFileExport className="text-[11px]" />
                   Export
                 </a>
               </TooltipTrigger>
@@ -356,7 +358,8 @@ export default function ContextSidebarPanel({
                   aria-label="Download Bound Skill"
                   className={primaryBtn}
                 >
-                  <FaFlag className="text-[11px]" />
+                  {/* U57: match the Generic Skill button's download icon. */}
+                  <FaDownload className="text-[11px]" />
                   Skill
                 </button>
               </TooltipTrigger>

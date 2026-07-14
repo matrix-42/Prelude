@@ -74,7 +74,10 @@ html[data-theme='dark'] {
      into the sidebar, hover LIFTS toward white (never the shared darkening
      --surface-hover, which made cards read like flat rows). */
   --surface-card: #faf9f5;
-  --surface-card-hover: #f4effa;  /* E: faint accent-tinted lift */
+  /* U60 (user: no purple, warm beige): hover settles slightly from the
+     near-white rest but stays a touch BRIGHTER than the sidebar (#f0eee6),
+     so the card darkens a little on hover yet never blends into the bar. */
+  --surface-card-hover: #f5f3ec;
 
   /* borders — U16 lightened (codex spec): separation comes from surface
      contrast + spacing; borders are a whisper, not an outline stack. */
@@ -167,7 +170,7 @@ html[data-theme='dark'] {
   --surface-active: #2e283a;
   /* U42 dark: rest a step above the sidebar; hover lifts brighter. */
   --surface-card: #1c1b18;
-  --surface-card-hover: #2a2338;  /* E dark: purple-washed charcoal lift */
+  --surface-card-hover: #272521;  /* U60 dark: warm charcoal lift, no purple */
 
   /* U16: "lighter" in dark = LOWER contrast against the surface. */
   --border-subtle: #25231f;
