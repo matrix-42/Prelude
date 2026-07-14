@@ -11,6 +11,10 @@ vi.mock('next/link', () => ({
 }));
 
 import ProcessedProjects from '@/components/ProcessedProjects';
+// CR-003/CR-101 (sidebar-shell A): the component now consumes the shared
+// ContextsProvider instead of fetching on its own, so tests must render
+// inside the provider (the fetch stub feeds the provider's single GET).
+import ContextsProvider from '@/components/ContextsProvider';
 
 afterEach(cleanup);
 beforeEach(() => vi.unstubAllGlobals());
@@ -38,7 +42,11 @@ async function renderWithProject(project: Project) {
     statusText: 'OK',
     json: async () => [project],
   }));
-  render(<ProcessedProjects />);
+  render(
+    <ContextsProvider>
+      <ProcessedProjects />
+    </ContextsProvider>,
+  );
   await screen.findByText('alice/myrepo');
 }
 

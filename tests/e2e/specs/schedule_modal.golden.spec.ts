@@ -99,7 +99,9 @@ test.describe('golden: auto-update schedule modal (enable -> save -> persist -> 
     // instead of our choice would be caught.
     const DAILY_TIME = '09:15';
     const EXPECTED_CRON = '15 9 * * *';           // compose(): "m h * * *"
-    const EXPECTED_LABEL = /Auto-update · Daily at 09:15/;
+    // U45/U48: cadence renders in the drawer's status line ('Daily at
+    // 09:15 · next run …'); the old 'Auto-update ·' prefix is gone.
+    const EXPECTED_LABEL = /Daily at 09:15/;
     // A second time used only to MUTATE the form before Cancel/Escape/backdrop,
     // to prove those paths discard without persisting.
     const MUTATED_TIME = '11:30';
@@ -190,15 +192,14 @@ test.describe('golden: auto-update schedule modal (enable -> save -> persist -> 
         // ================================================================
         // ---- 1. REACH A GENERATED REPO PAGE (onboard + seed)
         // ================================================================
+        // Step L flow: composer -> /new -> Generate (POST-then-navigate).
         await page.goto(stack.frontendURL);
-        await page.getByPlaceholder(/owner\/repo/i).fill(repoPath);
-        await page.getByRole('button', { name: 'Generate Context' }).click();
-
-        await page.waitForURL(new RegExp(`/${owner}/${repo}\\?`), { timeout: 30_000 });
-        expect(page.url()).toContain('onboard=1');
-        await expect(page.getByTestId('generation-modal')).toBeVisible({ timeout: 30_000 });
-        await page.getByTestId('generation-confirm').click();
-        await page.waitForURL(/[?&]branch=/, { timeout: 30_000 });
+        // U17: the home form is ALWAYS open — fill it directly (no /new).
+        await page.getByTestId('add-context-repo-input').fill(repoPath);
+        await page.getByTestId('add-context-continue').click();
+        await page.getByTestId('add-context-generate').click();
+        await page.waitForURL(new RegExp(`/${owner}/${repo}\\?.*[?&]branch=`), { timeout: 30_000 });
+        expect(page.url()).not.toContain('onboard=1');
         await expect(page.getByTestId('generation-modal')).toHaveCount(0, { timeout: 30_000 });
 
         // Resolve the canonical 5-part repo_key exactly as the FE does.
@@ -227,7 +228,9 @@ test.describe('golden: auto-update schedule modal (enable -> save -> persist -> 
         // repo page (canonicalize effect re-adds ?branch=).
         await seedWikiPages();
         await page.goto(repoViewURL());
-        await expect(page.getByTestId('top-nav')).toBeVisible({ timeout: 30_000 });
+        // U1 (2026-07-13): repo pages run the sidebar in CONTEXT MODE — the
+        // top-nav is hidden there; assert the shell via the sidebar root.
+        await expect(page.getByTestId('app-sidebar')).toBeVisible({ timeout: 30_000 });
         await page.waitForURL(/[?&]branch=/, { timeout: 30_000 });
         await expect(
             page.getByRole('heading', { name: 'Schedule-repo' }).first(),
@@ -241,14 +244,17 @@ test.describe('golden: auto-update schedule modal (enable -> save -> persist -> 
         // ================================================================
         const toggle = page.getByTestId('auto-update-toggle');
         await expect(toggle).toBeVisible({ timeout: 15_000 });
-        // Off state: the collapsed label says so.
-        await expect(toggle).toContainText(/Auto-update · off/);
+        // U45/U48: the toggle is now the compact "Update" button; the ON/OFF
+        // verdict + cadence live in the drawer it opens.
+        await expect(toggle).toContainText(/Update/);
 
         const card = page.getByTestId('auto-update-card');
         if (!(await card.isVisible())) {
             await toggle.click();
         }
         await expect(card).toBeVisible({ timeout: 15_000 });
+        // Off state: the drawer label says so.
+        await expect(card).toContainText(/AUTO-UPDATE · OFF/i);
         await expect(card).toHaveAttribute('data-state', 'off');
         // Off panel exposes "Enable auto-update", NOT the active 2x2 actions.
         await expect(page.getByTestId('enable-auto-update')).toBeVisible();
@@ -290,7 +296,7 @@ test.describe('golden: auto-update schedule modal (enable -> save -> persist -> 
 
         // Card flips to active; the collapsed trigger shows the cadence.
         await expect(card).toHaveAttribute('data-state', 'active', { timeout: 15_000 });
-        await expect(toggle).toContainText(EXPECTED_LABEL, { timeout: 15_000 });
+        await expect(page.getByTestId('auto-update-card')).toContainText(EXPECTED_LABEL, { timeout: 15_000 });
 
         // ================================================================
         // ---- 4. RELOAD: persisted cadence survives a fresh mount
@@ -298,13 +304,14 @@ test.describe('golden: auto-update schedule modal (enable -> save -> persist -> 
         await page.goto(repoViewURL());
         await page.waitForURL(/[?&]branch=/, { timeout: 30_000 });
         const toggleAfterReload = page.getByTestId('auto-update-toggle');
-        // Collapsed label already reflects the PERSISTED cadence (server truth,
-        // not stale in-memory FE state).
-        await expect(toggleAfterReload).toContainText(EXPECTED_LABEL, { timeout: 15_000 });
+        await expect(toggleAfterReload).toBeVisible({ timeout: 15_000 });
         if (!(await page.getByTestId('auto-update-card').isVisible())) {
             await toggleAfterReload.click();
         }
         await expect(page.getByTestId('auto-update-card')).toHaveAttribute('data-state', 'active');
+        // The drawer reflects the PERSISTED cadence (server truth, not stale
+        // in-memory FE state).
+        await expect(page.getByTestId('auto-update-card')).toContainText(EXPECTED_LABEL, { timeout: 15_000 });
 
         // ================================================================
         // ---- 5. EDIT reopens the modal PREFILLED; MUTATE + CANCEL discards
@@ -328,8 +335,8 @@ test.describe('golden: auto-update schedule modal (enable -> save -> persist -> 
         const afterCancel = await staleSchedule();
         expect(afterCancel?.cron).toBe(EXPECTED_CRON);
         expect(afterCancel?.enabled).toBe(true);
-        // Card still active; label unchanged.
-        await expect(page.getByTestId('auto-update-toggle')).toContainText(EXPECTED_LABEL);
+        // Card still active; drawer label unchanged.
+        await expect(page.getByTestId('auto-update-card')).toContainText(EXPECTED_LABEL);
 
         // ================================================================
         // ---- 6. ESCAPE and BACKDROP close the modal without change

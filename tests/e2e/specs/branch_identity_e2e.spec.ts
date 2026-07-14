@@ -143,6 +143,35 @@ async function stubBackend(page: Page, state: State) {
         return json(route, cachePayload(entry.branch, entry.marker));
     });
 
+    // /api/wiki/bootstrap — the /new probes' structure-first endpoint (perf
+    // canary): same branch routing as wiki_cache, bootstrap shape
+    // (is_complete drives the "Open it" / "already exists" affordances).
+    await page.route('**/api/wiki/bootstrap**', async (route) => {
+        const url = new URL(route.request().url());
+        // The reader's identity-bearing lookup moved from wiki_cache to
+        // bootstrap — record it in the SAME log the branch-routing
+        // contracts assert against.
+        state.cacheCalls.push(url.search);
+        const owner = url.searchParams.get('owner') || '';
+        const repo = url.searchParams.get('repo') || '';
+        const branch = url.searchParams.get('branch') || '';
+        const entry = state.cachesByBranch.get(`${owner}/${repo}/${branch}`);
+        if (!entry) return json(route, null);
+        const full = cachePayload(entry.branch, entry.marker) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+        const first = (full.wiki_structure?.pages ?? [])[0];
+        const gen = (full.generated_pages ?? {}) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+        delete full.generated_pages;
+        return json(route, {
+            ...full,
+            is_complete: true,
+            revision: '2026-07-13T00:00:00Z',
+            repo_key: `github__${owner}__${repo}__b-${branch}00000000__en`,
+            initial_page: first && gen[first.id]
+                ? { id: first.id, content: gen[first.id].content ?? '' }
+                : null,
+        });
+    });
+
     // /api/jobs — the FE filters here by repo_key + reqBranch.
     await page.route('**/api/jobs**', (route) => {
         const url = new URL(route.request().url());
@@ -218,14 +247,13 @@ test.describe('branch-identity E2E', () => {
 
         await page.goto(stack.frontendURL);
 
-        // Type the repo URL — home form parses it into owner/repo.
-        const input = page.locator('input[type="text"]').first();
-        await input.fill(REPO_URL);
-
-        await Promise.all([
-            page.waitForURL(new RegExp(`/${OWNER}/${REPO}\\?.*`), { timeout: 15_000 }),
-            page.getByRole('button', { name: /generate/i }).first().click(),
-        ]);
+        // Step L: composer -> /new; the probe finds the stubbed master cache
+        // and offers "Open it" — the token-hygiene invariants apply to that
+        // navigation.
+        // U17: the home form is ALWAYS open — fill it directly (no /new).
+        await page.getByTestId('add-context-repo-input').fill(REPO_URL);
+        await page.getByTestId('add-context-open-existing').click();
+        await page.waitForURL(new RegExp(`/${OWNER}/${REPO}\\?.*`), { timeout: 15_000 });
 
         // Hard invariant — Phase 1: no token= in the navigated URL.
         const navigated = page.url();
@@ -338,6 +366,27 @@ test.describe('branch-identity E2E', () => {
                 body: JSON.stringify(cachePayload('test', 'TEST-CONTENT')),
             }),
         );
+        // U20-9: the reader consumes bootstrap now — corrupt IT the same way
+        // (test-branch payload regardless of the requested branch).
+        await page.route('**/api/wiki/bootstrap**', (route) => {
+            const full = cachePayload('test', 'TEST-CONTENT') as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+            const first = (full.wiki_structure?.pages ?? [])[0];
+            const gen = (full.generated_pages ?? {}) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+            delete full.generated_pages;
+            return route.fulfill({
+                status: 200,
+                contentType: 'application/json',
+                body: JSON.stringify({
+                    ...full,
+                    is_complete: true,
+                    revision: '2026-07-13T00:00:00Z',
+                    repo_key: 'github__octocat__Hello-World__b-test00000000__en',
+                    initial_page: first && gen[first.id]
+                        ? { id: first.id, content: gen[first.id].content ?? '' }
+                        : null,
+                }),
+            });
+        });
 
         await page.goto(repoURL('master'));
 
@@ -370,14 +419,12 @@ test.describe('branch-identity E2E', () => {
         });
         await stubBackend(page, state);
 
-        // Visit home → repo page on master.
+        // Visit home → /new → open the existing master context (Step L flow).
         await page.goto(stack.frontendURL);
-        const input = page.locator('input[type="text"]').first();
-        await input.fill(REPO_URL);
-        await Promise.all([
-            page.waitForURL(new RegExp(`/${OWNER}/${REPO}\\?.*`), { timeout: 15_000 }),
-            page.getByRole('button', { name: /generate/i }).first().click(),
-        ]);
+        // U17: the home form is ALWAYS open — fill it directly (no /new).
+        await page.getByTestId('add-context-repo-input').fill(REPO_URL);
+        await page.getByTestId('add-context-open-existing').click();
+        await page.waitForURL(new RegExp(`/${OWNER}/${REPO}\\?.*`), { timeout: 15_000 });
 
         // (i) URL has no token.
         expect(page.url()).not.toMatch(/[?&]token=/);

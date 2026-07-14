@@ -92,7 +92,9 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
         //         ?branch=<canonical>), and auto-opens the Generate Context
         //         modal. Confirming the modal starts generation, which the
         //         instant_complete stub finishes immediately.
-        await expect(page.getByTestId('top-nav')).toBeVisible({
+        // U1 (2026-07-13): repo pages put the sidebar in CONTEXT MODE (no
+        // top-nav) — assert the shell via the sidebar root instead.
+        await expect(page.getByTestId('app-sidebar')).toBeVisible({
             timeout: 30_000,
         });
         // Wait for the URL rewrite to settle: a nav Link clicked while the
@@ -112,6 +114,7 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
         //         `top-nav-jobs` no longer exists and /jobs redirects to
         //         /activity?tab=jobs. Pre-existing spec drift, repaired
         //         2026-07-09.
+        await page.getByTestId('context-back').click(); // U1: leave context mode
         await page.getByTestId('top-nav-activity').click();
         await expect(page).toHaveURL(/\/activity/);
 
@@ -145,7 +148,9 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
         //         AutoUpdateCard. The card lives on the repo page
         //         (slice 14 component) — wait for it.
         await page.goto(repoPageURL);
-        await expect(page.getByTestId('top-nav')).toBeVisible({
+        // U1 (2026-07-13): repo pages put the sidebar in CONTEXT MODE (no
+        // top-nav) — assert the shell via the sidebar root instead.
+        await expect(page.getByTestId('app-sidebar')).toBeVisible({
             timeout: 30_000,
         });
         // See step 3 note: let the ?branch= URL rewrite settle before any
@@ -170,6 +175,7 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
             await page.getByTestId('schedule-save').click();
 
             // Verify it appears on /schedules.
+            await page.getByTestId('context-back').click(); // U1: leave context mode
             await page.getByTestId('top-nav-schedules').click();
             await expect(page.getByTestId('schedule-row')).toBeVisible();
             await expect(
@@ -187,6 +193,7 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
             }
             await page.getByTestId('run-now').click();
             // Jobs live in the Activity hub now (see step 3 note).
+            await page.getByTestId('context-back').click(); // U1: leave context mode
             await page.getByTestId('top-nav-activity').click();
             await expect(page).toHaveURL(/\/activity/);
             // The stale-update job row appears (instant_complete makes it
@@ -210,6 +217,7 @@ test.describe('onboarding happy-path: register → generate → trigger every fe
 
             // Navigate to Activity → Jobs and verify a GENERATE_WIKI row is
             // there (see step 3 note on the /jobs → Activity move).
+            await page.getByTestId('context-back').click(); // U1: leave context mode
             await page.getByTestId('top-nav-activity').click();
             await expect.poll(async () => {
                 const rows = await page.getByTestId('job-row').all();

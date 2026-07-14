@@ -182,48 +182,38 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         // ================================================================
         // ---- 1. ONBOARD VIA UI (golden flow #1)
         // ================================================================
-        // Home page -> type the LOCAL PATH into the repo input -> submit.
+        // Step L (2026-07-13): onboarding now flows home composer -> /new
+        // (in-pane two-stage form) -> POST -> navigate. The legacy home form
+        // + ?onboard=1 bridge are retired.
         await page.goto(stack.frontendURL);
-        await page.getByPlaceholder(/owner\/repo/i).fill(repoPath);
-        await page.getByRole('button', { name: 'Generate Context' }).click();
+        // U17: the home form is ALWAYS open — fill it directly (no /new).
+        await page.getByTestId('add-context-repo-input').fill(repoPath);
+        await expect(page.getByTestId('add-context-view')).toBeVisible({ timeout: 30_000 });
 
-        // Modal-first onboarding: navigation to /local/<repo>?onboard=1&...
-        // and the Generate Context modal auto-opens (no branch resolve yet —
-        // the repo page skips the unauthenticated resolve for ?onboard=1).
-        await page.waitForURL(new RegExp(`/${owner}/${repo}\\?`), { timeout: 30_000 });
-        expect(page.url()).toContain('onboard=1');
-        await expect(page.getByTestId('generation-modal')).toBeVisible({ timeout: 30_000 });
+        // Stage 1 -> Stage 2 (identity parsed as local).
+        await page.getByTestId('add-context-continue').click();
+        await expect(page.getByTestId('add-context-generate')).toBeVisible({ timeout: 10_000 });
 
-        // D5 pin: LOCAL repos get NO token surface — neither the TokenInput
-        // (#access-token) nor the standalone save section.
-        await expect(page.locator('#access-token')).toHaveCount(0);
-        await expect(page.getByTestId('token-save-section')).toHaveCount(0);
+        // D5 pin (migrated): LOCAL repos get NO token surface in the form.
+        await expect(page.getByTestId('add-context-token')).toHaveCount(0);
 
         // Fresh onboard: branch + subfolder are EDITABLE identity choices.
-        await expect(page.locator('#gen-branch')).toBeEnabled();
-        await expect(page.getByTestId('gen-subfolder')).toBeEnabled();
+        await expect(page.getByTestId('add-context-branch')).toBeEnabled();
+        await expect(page.getByTestId('add-context-subfolder')).toBeEnabled();
 
-        // Fill excluded dirs + guidance, then confirm.
-        await page.locator('#gen-excl-dirs').fill('node_modules');
-        const guidanceBox = page.getByPlaceholder(/Describe this repo for the LLM/);
-        await guidanceBox.fill('Golden guidance v1');
-        await page.getByTestId('generation-confirm').click();
+        // Fill excluded dirs + guidance, then generate.
+        await page.getByTestId('add-context-excluded-dirs').fill('node_modules');
+        await page.getByTestId('add-context-guidance').fill('Golden guidance v1');
+        await page.getByTestId('add-context-generate').click();
 
-        // confirmRefresh resolves the canonical branch and navigates
-        // (?branch=main) with the pending-generate intent; the reloaded
-        // state machine POSTs /api/wiki/generate. Settle-wait on the URL
-        // rewrite before anything else (proven onboarding pattern).
-        await page.waitForURL(/[?&]branch=/, { timeout: 30_000 });
+        // /new POSTs FIRST (canonicalize -> exact-scope check -> generate)
+        // and navigates to the CANONICAL URL only on acceptance — no
+        // ?onboard=1, ever.
+        await page.waitForURL(new RegExp(`/${owner}/${repo}\\?.*[?&]branch=`), { timeout: 30_000 });
+        expect(page.url()).not.toContain('onboard=1');
 
-        // FIXED PRODUCT BUG (this spec's run-1 discovery, 2026-07-09): the
-        // fresh-onboard modal used to RE-OPEN itself after Generate whenever
-        // guidance/filters were edited (loader-effect re-fire through the
-        // recreated startBackendGeneration dep). Fixed with the one-shot
-        // autoOpenedOnboardModalRef. Pin the FIXED behavior on the real
-        // backend: the modal the user's Generate closed STAYS closed — the
-        // old conditional Cancel-dismissal is gone on purpose; if this
-        // assertion ever fails, the one-shot guard regressed. (Route-stub
-        // pins of the same contract: guidance_regression (a1)/(a2).)
+        // No auto-opened modal in the new flow: the repo page attaches to the
+        // accepted job via the shell handoff and just shows progress.
         await expect(page.getByTestId('generation-modal')).toHaveCount(0, { timeout: 10_000 });
 
         // Resolve the canonical 5-part repo_key the same way the FE does
@@ -265,7 +255,9 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         // without onboard=1; the canonicalize effect re-adds ?branch=).
         await seedWikiPages();
         await page.goto(repoViewURL());
-        await expect(page.getByTestId('top-nav')).toBeVisible({ timeout: 30_000 });
+        // U1 (2026-07-13): on a repo page the sidebar is in CONTEXT MODE and
+        // the top-nav is squeezed out — assert the shell via the sidebar root.
+        await expect(page.getByTestId('app-sidebar')).toBeVisible({ timeout: 30_000 });
         await page.waitForURL(/[?&]branch=/, { timeout: 30_000 });
 
         // Wiki renders: sidebar wiki title (repo name capitalized by
@@ -278,7 +270,9 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         ).toBeVisible();
 
         // Jobs view (Activity hub -> Jobs tab, the default) shows the
-        // COMPLETED GENERATE_WIKI row.
+        // COMPLETED GENERATE_WIKI row. U1: leave context mode first — the
+        // top-nav only renders in list mode.
+        await page.getByTestId('context-back').click();
         await page.getByTestId('top-nav-activity').click();
         await expect(page).toHaveURL(/\/activity/);
         const genRow = page.getByTestId('job-row').filter({ hasText: 'GENERATE_WIKI' }).first();
@@ -294,6 +288,9 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         ).toBeVisible({ timeout: 30_000 });
         await page.getByTestId('generation-modal-button').click();
         await expect(page.getByTestId('generation-modal')).toBeVisible();
+        // The regen modal's guidance textarea (declared here — the onboarding
+        // section no longer touches this modal since the /new rewrite).
+        const guidanceBox = page.getByPlaceholder(/Describe this repo for the LLM/);
         await expect(guidanceBox).toHaveValue('Golden guidance v1');
         await expect(page.locator('#gen-excl-dirs')).toHaveValue('node_modules');
         await expect(page.locator('#gen-branch')).toBeDisabled();
@@ -367,6 +364,8 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         await expect(card).toHaveAttribute('data-state', 'active', { timeout: 15_000 });
 
         // /schedules shows the STALE_UPDATE row for exactly this repo_key.
+        // U1: leave context mode first.
+        await page.getByTestId('context-back').click();
         await page.getByTestId('top-nav-schedules').click();
         await expect(page).toHaveURL(/\/schedules$/);
         const schedRow = page.getByTestId('schedule-row').first();
@@ -509,18 +508,19 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         // ================================================================
         // ---- 6. DELETE + CASCADE (cleanup as a tested feature)
         // ================================================================
-        await page.goto(stack.frontendURL);
-        const deleteBtn = page.locator('button[title="Delete project"]').first();
+        // Step L: deletion lives on /contexts now (the management page).
+        await page.goto(`${stack.frontendURL}/contexts`);
+        const deleteBtn = page.getByRole('button', { name: /^Delete / }).first();
         await expect(deleteBtn).toBeVisible({ timeout: 15_000 });
         page.once('dialog', (d) => d.accept()); // window.confirm(...)
         await deleteBtn.click();
-        // Card disappears from the live list...
-        await expect(page.locator('button[title="Delete project"]')).toHaveCount(0, {
+        // Row disappears from the live list...
+        await expect(page.getByTestId('contexts-row')).toHaveCount(0, {
             timeout: 15_000,
         });
         // ...and stays gone after a hard reload (server-side truth).
         await page.reload();
-        await expect(page.locator('button[title="Delete project"]')).toHaveCount(0);
+        await expect(page.getByTestId('contexts-row')).toHaveCount(0);
 
         // Backend listing is empty.
         const ppRes = await fetch(`${stack.backendURL}/api/processed_projects`);

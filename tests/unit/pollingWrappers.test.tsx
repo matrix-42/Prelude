@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { renderHook, act, waitFor } from '@testing-library/react';
+import React from 'react';
+import ContextsProvider from '@/components/ContextsProvider';
 import { useJobs } from '@/hooks/useJobs';
 import { useJobEvents } from '@/hooks/useJobEvents';
 import { useQuota } from '@/hooks/useQuota';
@@ -102,9 +104,17 @@ describe('useJobEvents — jobId gate + 404 handling', () => {
 });
 
 describe('useProcessedProjects — one-shot load', () => {
+  // CR-003/CR-101 (sidebar-shell A): the hook now delegates to
+  // ContextsProvider, so renders need the provider around them. The
+  // fetch/error contract under test is unchanged — it just lives in the
+  // provider now.
+  const wrapper = ({ children }: { children: React.ReactNode }) => (
+    <ContextsProvider>{children}</ContextsProvider>
+  );
+
   it('loads /api/wiki/projects into data', async () => {
     const f = mockFetch(async () => ({ ok: true, json: async () => [{ id: 'a' }] }));
-    const { result } = renderHook(() => useProcessedProjects());
+    const { result } = renderHook(() => useProcessedProjects(), { wrapper });
     await waitFor(() => expect(result.current.isLoading).toBe(false));
     expect(f.mock.calls[0][0]).toBe('/api/wiki/projects');
     expect(result.current.projects).toEqual([{ id: 'a' }]);
@@ -113,7 +123,7 @@ describe('useProcessedProjects — one-shot load', () => {
 
   it('surfaces an {error} payload and clears projects', async () => {
     mockFetch(async () => ({ ok: true, json: async () => ({ error: 'backend down' }) }));
-    const { result } = renderHook(() => useProcessedProjects());
+    const { result } = renderHook(() => useProcessedProjects(), { wrapper });
     await waitFor(() => expect(result.current.isLoading).toBe(false));
     expect(result.current.error).toBe('backend down');
     expect(result.current.projects).toEqual([]);
@@ -121,7 +131,7 @@ describe('useProcessedProjects — one-shot load', () => {
 
   it('surfaces a non-ok response as an error', async () => {
     mockFetch(async () => ({ ok: false, status: 500, statusText: 'Server Error', json: async () => ({}) }));
-    const { result } = renderHook(() => useProcessedProjects());
+    const { result } = renderHook(() => useProcessedProjects(), { wrapper });
     await waitFor(() => expect(result.current.isLoading).toBe(false));
     expect(result.current.error).toMatch(/Server Error|500/);
     expect(result.current.projects).toEqual([]);

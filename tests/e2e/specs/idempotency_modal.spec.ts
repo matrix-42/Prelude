@@ -133,6 +133,28 @@ async function stubBackendUI(page: Page, state: UIState) {
 
     await page.route('**/api/auth/status', (r) => json(r, { auth_required: false }));
     await page.route('**/api/wiki_cache**', (r) => json(r, uiCachePayload('main')));
+
+    // U20-9: the READER now loads via the structure-first bootstrap endpoint
+    // — mirror the cache stub (initial_page = first page's content) so the
+    // wiki renders exactly as it did with the full payload.
+    await page.route('**/api/wiki/bootstrap**', (r) => {
+        const c = uiCachePayload('main') as Record<string, any> | null; // eslint-disable-line @typescript-eslint/no-explicit-any
+        if (!c || !c.wiki_structure) return json(r, null);
+        const pages = (c.wiki_structure.pages ?? []) as Array<Record<string, any>>; // eslint-disable-line @typescript-eslint/no-explicit-any
+        const first = pages[0];
+        const gen = (c.generated_pages ?? {}) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+        return json(r, {
+            ...c,
+            generated_pages: undefined,
+            is_complete: pages.length > 0 && pages.every((p) => gen[p.id]),
+            revision: '2026-07-13T00:00:00Z',
+            repo_key: UI_REPO_KEY,
+            initial_page: first && gen[first.id]
+                ? { id: first.id, content: gen[first.id].content ?? '' }
+                : null,
+        });
+    });
+
     await page.route('**/api/wiki/guidance**', (r) =>
         json(r, { text: '', exists: false, path: null }),
     );
@@ -213,7 +235,7 @@ async function triggerConflict(page: Page) {
 }
 
 test.describe('IdempotencyConflictModal — UI contract (E-A28..E-A31)', () => {
-    test('E-A28: View existing job navigates to /jobs?selected=<existing id>', async ({
+    test('E-A28: View existing job navigates to Activity jobs tab with the job selected', async ({
         page,
     }) => {
         const state: UIState = { generateBodies: [], cancelPaths: [], conflictsRemaining: 99 };
@@ -224,10 +246,11 @@ test.describe('IdempotencyConflictModal — UI contract (E-A28..E-A31)', () => {
         // The diff panel renders (existing model=opus vs attempted sonnet).
         await expect(page.getByTestId('modal-diff-list')).toBeVisible();
 
-        // "View existing job" is a Link to /jobs?selected=<id>.
+        // "View existing job" is a Link to /activity?tab=jobs&selected=<id>
+        // (sidebar-shell Phase A: /jobs deep links target the Activity tab).
         await page.getByTestId('modal-view-existing').click();
         await page.waitForURL(
-            new RegExp(`/jobs\\?selected=${EXISTING_JOB_ID}`), { timeout: 15_000 },
+            new RegExp(`/activity\\?tab=jobs&selected=${EXISTING_JOB_ID}`), { timeout: 15_000 },
         );
         expect(page.url()).toContain(`selected=${EXISTING_JOB_ID}`);
     });

@@ -153,6 +153,28 @@ async function stubBackend(page: Page, opts: StubOpts) {
         return json(r, opts.cache ?? null);
     });
 
+    // U20-9: the READER now loads via the structure-first bootstrap endpoint
+    // — mirror the cache stub (initial_page = first page's content) so the
+    // wiki renders exactly as it did with the full payload.
+    await page.route('**/api/wiki/bootstrap**', (r) => {
+        const c = (opts.cache ?? null) as Record<string, any> | null; // eslint-disable-line @typescript-eslint/no-explicit-any
+        if (!c || !c.wiki_structure) return json(r, null);
+        const pages = (c.wiki_structure.pages ?? []) as Array<Record<string, any>>; // eslint-disable-line @typescript-eslint/no-explicit-any
+        const first = pages[0];
+        const gen = (c.generated_pages ?? {}) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+        return json(r, {
+            ...c,
+            generated_pages: undefined,
+            is_complete: pages.length > 0 && pages.every((p) => gen[p.id]),
+            revision: '2026-07-13T00:00:00Z',
+            repo_key: 'github__octo__demo__b-deadbeefcafebabe__en',
+            initial_page: first && gen[first.id]
+                ? { id: first.id, content: gen[first.id].content ?? '' }
+                : null,
+        });
+    });
+
+
     await page.route('**/api/jobs**', (r) => {
         if (opts.counters) opts.counters.jobsCalls++;
         return json(r, opts.jobs ?? []);
@@ -189,7 +211,10 @@ function repoURL(query: Record<string, string>): string {
 }
 
 const errorBox = (p: Page) =>
-    p.locator('p.text-\\[var\\(--foreground\\)\\]', {
+    // Anchored by testid, NOT by styling classes: the old class-coupled
+    // selector (p.text-[var(--foreground)]) silently broke when the D4 token
+    // migration renamed the class (caught 2026-07-13, first unmasked run).
+    p.getByTestId('page-error-text').filter({
         hasText: 'This wiki was generated from branch',
     });
 

@@ -26,6 +26,9 @@ test.describe('e2e harness smoke', () => {
         await page.goto(`${stack.frontendURL}/jobs`);
         // The page renders something — exact content covered by the
         // jobs_page spec. Here we just assert the dev server didn't 500.
-        await expect(page).toHaveURL(/\/jobs/);
+        // /jobs is a compatibility REDIRECT to /activity?tab=jobs, so the
+        // URL legitimately ends on either side of that redirect (the bare
+        // /jobs assertion raced the redirect and flaked under load).
+        await expect(page).toHaveURL(/\/jobs|\/activity\?tab=jobs/);
     });
 });

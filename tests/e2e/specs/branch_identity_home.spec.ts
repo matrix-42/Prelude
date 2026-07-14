@@ -1,21 +1,26 @@
 /**
- * E2E for the home page's branch-as-identity affordances.
+ * E2E for the /new onboarding form's branch-as-identity affordances
+ * (Step L, 2026-07-13: the legacy home probe/fork/pivot UI is retired — this
+ * file MIGRATES those contracts onto the in-pane /new flow).
  *
- * Covers the regression set surfaced May 2026:
- *  1. Same-repo-existing-wiki detection: typing a URL whose
- *     (repo, default-branch) pair already has a wiki must show a
- *     notice under the input AND grey out the Generate button.
- *  2. Clean-slate URL must leave the button enabled.
- *  3. The notice is branch-aware: an existing wiki for the
- *     `main` branch must NOT block onboarding `release/7.6`
- *     of the same repo (the user can switch in the regen modal).
+ * Contracts:
+ *  1. Existing (repo, default-branch) wiki → the stage-1 probe offers
+ *     "Open it" (the collision affordance); opening never POSTs.
+ *  2. Clean slate → Continue → Generate POSTs exactly ONCE and navigates to
+ *     the canonical URL WITHOUT ?onboard=1.
+ *  3. Branch-awareness (the old "pivot"): an existing default-branch wiki
+ *     does NOT block onboarding another branch.
+ *  4. Exact-scope completeness: a COMPLETE wiki blocks with "already exists"
+ *     (no POST); PARTIAL artifacts do NOT count as a collision.
+ *  5. Canonical resolve failure surfaces an inline error; no navigation.
  *
- * The home page chains two real backend calls
- * (/api/branch/canonical → /api/wiki_cache?branch=…). Both are
- * route-stubbed here so the test is deterministic and doesn't
- * depend on a real git remote being reachable.
+ * /api/branch/canonical and /api/wiki/bootstrap are route-stubbed so the test
+ * is deterministic and needs no reachable git remote. (Perf canary, U14e:
+ * the form's existence/completeness probes consume the structure-first
+ * bootstrap endpoint — is_complete is the server verdict — instead of
+ * downloading the full wiki_cache payload.)
  */
-import { test, expect, type Route } from '@playwright/test';
+import { test, expect, type Route, type Page } from '@playwright/test';
 import { startStack, type Stack } from '../fixtures/server';
 
 let stack: Stack;
@@ -27,21 +32,58 @@ test.afterAll(async () => {
     if (stack) await stack.stop();
 });
 
+type StubState = { generateBodies: Array<Record<string, unknown>> };
 
 type Probe = {
     canonical: { branch: string; repo_key: string } | { detail: string; _status?: number };
-    wikiCacheExists: boolean;
+    /** null = no wiki; 'partial' = manifest declares more than disk holds
+     *  (is_complete=false); 'complete' = is_complete=true. */
+    wikiCache: null | 'partial' | 'complete';
 };
 
-/** Install route stubs simulating both probe responses the home
- *  page's existence-detection chains. */
-async function installStubs(page: import('@playwright/test').Page, probe: Probe) {
-    // /api/branch/canonical: success or error.
+/** GET /api/wiki/bootstrap shape — structure WITHOUT page bodies; the form
+ *  only consults is_complete. */
+function cacheBody(complete: boolean): string {
+    return JSON.stringify({
+        wiki_structure: {
+            id: 'w', title: 'T', description: 'd',
+            pages: [{ id: 'p', title: 'P', importance: 'high', content: '' }],
+            sections: [], rootSections: [],
+        },
+        is_complete: complete,
+        revision: '2026-07-13T00:00:00Z',
+        completed_page_ids: ['p'],
+        initial_page: complete ? { id: 'p', content: '# P' } : null,
+        repo_key: 'github__octo__demo__b-deadbeefcafebabe__en',
+        repo: { owner: 'octo', repo: 'demo', type: 'github', localPath: null, repoUrl: null },
+        git: { branch: 'main' },
+        language: 'en',
+        provider: 'claude-code-subscription',
+        model: 'sonnet',
+    });
+}
+
+async function installCommonStubs(page: Page, state: StubState) {
+    await page.route('**/api/jobs**', (r) =>
+        r.fulfill({ status: 200, contentType: 'application/json', body: '[]' }));
+    await page.route('**/api/wiki/generate', async (route: Route) => {
+        state.generateBodies.push(route.request().postDataJSON() as Record<string, unknown>);
+        await route.fulfill({
+            status: 200, contentType: 'application/json',
+            body: JSON.stringify({ job_id: 'job-1', status: 'PENDING' }),
+        });
+    });
+    await page.route('**/api/auth/status', (r) =>
+        r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ enabled: false }) }));
+    await page.route('**/api/lang/config', (r) =>
+        r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ default: 'en', supported_languages: ['en'] }) }));
+}
+
+async function installStubs(page: Page, probe: Probe, state: StubState) {
     await page.route('**/api/branch/canonical', async (route: Route) => {
         if ('repo_key' in probe.canonical) {
             await route.fulfill({
-                status: 200,
-                contentType: 'application/json',
+                status: 200, contentType: 'application/json',
                 body: JSON.stringify(probe.canonical),
             });
         } else {
@@ -52,165 +94,148 @@ async function installStubs(page: import('@playwright/test').Page, probe: Probe)
             });
         }
     });
-    // /api/wiki_cache?owner=…&branch=…: returns either the wiki body
-    // (existence detected) or null (no wiki).
-    await page.route('**/api/wiki_cache?**', async (route: Route) => {
-        if (probe.wikiCacheExists) {
-            await route.fulfill({
-                status: 200,
-                contentType: 'application/json',
-                body: JSON.stringify({
-                    wiki_structure: { id: 'w', title: 'T', description: 'd', pages: [] },
-                    generated_pages: { p: { id: 'p', title: 'P', content: '#' } },
-                    repo: { owner: 'octo', repo: 'demo', type: 'github', localPath: null, repoUrl: null },
-                    language: 'en',
-                    provider: 'claude-code-subscription',
-                    model: 'sonnet',
-                }),
-            });
-        } else {
-            await route.fulfill({
-                status: 200,
-                contentType: 'application/json',
-                body: 'null',
-            });
+    await page.route('**/api/wiki/bootstrap?**', async (route: Route) => {
+        if (probe.wikiCache === null) {
+            await route.fulfill({ status: 200, contentType: 'application/json', body: 'null' });
+            return;
         }
-    });
-    // Other backend calls the home page may fire — return empty so
-    // they don't pollute the test (auth, processed-projects, etc.).
-    await page.route('**/api/auth/status', async (route: Route) => {
         await route.fulfill({
             status: 200, contentType: 'application/json',
-            body: JSON.stringify({ enabled: false }),
+            body: cacheBody(probe.wikiCache === 'complete'),
         });
     });
-    await page.route('**/api/processed_projects', async (route: Route) => {
-        await route.fulfill({
-            status: 200, contentType: 'application/json', body: '[]',
-        });
-    });
-    await page.route('**/api/lang/config', async (route: Route) => {
-        await route.fulfill({
-            status: 200, contentType: 'application/json',
-            body: JSON.stringify({ default: 'en', supported_languages: ['en'] }),
-        });
-    });
+    await installCommonStubs(page, state);
 }
 
+const REPO_URL = 'https://github.com/octo/demo';
 
-test('home page: existing wiki → collision-fork shows two action buttons', async ({ page }) => {
-    await installStubs(page, {
-        canonical: { branch: 'main', repo_key: 'github__octo__demo__b-deadbeefcafebabe__en' },
-        wikiCacheExists: true,
-    });
-    await page.goto(stack.frontendURL);
-
-    const input = page.locator('input[type="text"]').first();
-
-    // Type a URL that simulates an already-onboarded repo. The
-    // existence probe runs after a 400ms debounce.
-    await input.fill('https://github.com/octo/demo');
-
-    // Wait for the collision fork (notice + two action buttons).
-    const fork = page.locator('text=/already onboarded/i');
-    await expect(fork).toBeVisible({ timeout: 5000 });
-    // Copy updated by the subfolder-scoped-wiki feature: subfolders joined
-    // branches as identity dimensions ("Branches and subfolders are
-    // separate wikis."). Pre-existing spec drift, repaired 2026-07-09.
-    await expect(fork).toContainText(/branches and subfolders are separate wikis/i);
-
-    // Both actions present.
-    const viewBtn = page.getByRole('button', { name: /open existing wiki/i });
-    const onboardBtn = page.getByRole('button', { name: /onboard another branch/i });
-    await expect(viewBtn).toBeVisible();
-    await expect(onboardBtn).toBeVisible();
-
-    // "Onboard another branch" no longer navigates with
-    // intent=generate + focus=branch: the committed pivot-mode redesign
-    // (present at HEAD) reveals an INLINE branch input on the home page
-    // instead (setPivotMode(true) → #home-pivot-branch, Enter submits via
-    // handleGenerateWiki with the typed branch). Pre-existing spec drift,
-    // repaired 2026-07-09. The full pivot NAVIGATION is not pinned here —
-    // it needs a branch-aware canonical/wiki_cache stub (this spec's stub
-    // always returns the same repo_key + cache hit, which re-collides).
-    await onboardBtn.click();
-    const pivotInput = page.locator('#home-pivot-branch');
-    await expect(pivotInput).toBeVisible();
-    await expect(pivotInput).toBeFocused();          // autoFocus contract
-    await expect(page.locator('text=/new branch name/i')).toBeVisible();
-    // Still on the home page — pivot mode is inline, not a navigation.
-    expect(page.url()).not.toContain('/octo/demo');
+test('U16 contract: /new is DELETED (404, no alias) — home owns onboarding', async ({ page }) => {
+    const resp = await page.goto(`${stack.frontendURL}/new`);
+    expect(resp?.status()).toBe(404);
 });
 
-
-test('home page: brand-new repo → no collision fork + Generate enabled', async ({ page }) => {
-    await installStubs(page, {
-        canonical: { branch: 'main', repo_key: 'github__octo__newone__b-deadbeefcafebabe__en' },
-        wikiCacheExists: false,
-    });
-    await page.goto(stack.frontendURL);
-
-    const input = page.locator('input[type="text"]').first();
-    const btn = page.getByRole('button', { name: /^generate/i }).first();
-
-    await input.fill('https://github.com/octo/newone');
-    // Wait long enough for the debounce + probe.
-    await page.waitForTimeout(900);
-    // No collision fork.
-    await expect(page.locator('text=/already onboarded/i')).toHaveCount(0);
-    // Button enabled (never disabled by collision fork now).
-    await expect(btn).toBeEnabled();
-});
-
-
-test('home page: clicking Generate when wiki exists surfaces the fork (no auto-nav)', async ({ page }) => {
-    // Real bug: even with the debounced typing-time detection,
-    // clicking Generate (e.g. before debounce settled, or after the
-    // probe silently bailed on a private remote) used to navigate
-    // straight to the existing wiki. The hard guard inside
-    // handleGenerateWiki re-checks existence and surfaces the fork
-    // affordance instead.
+test('home add-form: existing default-branch wiki → stage-1 offers "Open it" (no POST)', async ({ page }) => {
+    const state: StubState = { generateBodies: [] };
     await installStubs(page, {
         canonical: { branch: 'main', repo_key: 'github__octo__demo__b-deadbeefcafebabe__en' },
-        wikiCacheExists: true,
+        wikiCache: 'complete',
+    }, state);
+
+    await page.goto(`${stack.frontendURL}/`);
+    await page.getByTestId('add-context-repo-input').fill(REPO_URL);
+    await expect(page.getByTestId('add-context-open-existing')).toBeVisible({ timeout: 10_000 });
+    await page.getByTestId('add-context-open-existing').click();
+    await page.waitForURL(/\/octo\/demo\?.*branch=main/, { timeout: 15_000 });
+    expect(page.url()).not.toContain('onboard=1');
+    expect(state.generateBodies).toHaveLength(0);
+});
+
+test('home add-form: clean slate → one click, ONE generate POST, canonical navigation', async ({ page }) => {
+    const state: StubState = { generateBodies: [] };
+    await installStubs(page, {
+        canonical: { branch: 'main', repo_key: 'github__octo__demo__b-deadbeefcafebabe__en' },
+        wikiCache: null,
+    }, state);
+
+    await page.goto(`${stack.frontendURL}/`);
+    await page.getByTestId('add-context-repo-input').fill(REPO_URL);
+    await page.getByTestId('add-context-continue').click();
+    await expect(page.getByTestId('add-context-generate')).toBeVisible();
+    await Promise.all([
+        page.waitForURL(/\/octo\/demo\?.*branch=main/, { timeout: 15_000 }),
+        page.getByTestId('add-context-generate').click(),
+    ]);
+    expect(page.url()).not.toContain('onboard=1');
+    expect(state.generateBodies).toHaveLength(1);
+    expect(state.generateBodies[0]).toMatchObject({
+        owner: 'octo', repo: 'demo', repo_type: 'github', branch: 'main',
     });
-    await page.route('**/api/secrets/token', async (route: Route) => {
+});
+
+test('home add-form: existing default wiki does NOT block another branch (pivot)', async ({ page }) => {
+    const state: StubState = { generateBodies: [] };
+    // Branch-aware stubs: canonical echoes the requested branch; the cache is
+    // complete ONLY for main, so the pivot branch is a clean slate.
+    await page.route('**/api/branch/canonical', async (route: Route) => {
+        const body = route.request().postDataJSON() as { branch?: string | null };
+        const branch = (body.branch ?? '').trim() || 'main';
         await route.fulfill({
             status: 200, contentType: 'application/json',
-            body: JSON.stringify({ stored: true }),
+            body: JSON.stringify({
+                branch,
+                repo_key: `github__octo__demo__b-${branch === 'main' ? 'deadbeef' : 'feedface'}__en`,
+            }),
         });
     });
-    await page.goto(stack.frontendURL);
+    await page.route('**/api/wiki/bootstrap?**', async (route: Route) => {
+        const url = new URL(route.request().url());
+        const isMain = url.searchParams.get('branch') === 'main';
+        await route.fulfill({
+            status: 200, contentType: 'application/json',
+            body: isMain ? cacheBody(true) : 'null',
+        });
+    });
+    await installCommonStubs(page, state);
 
-    const input = page.locator('input[type="text"]').first();
-    const btn = page.getByRole('button', { name: /^generate/i }).first();
-    await input.fill('https://github.com/octo/demo');
-
-    const urlBefore = page.url();
-    await btn.click();
-    // Fork should appear (re-hydrated by the submit-time guard) and
-    // no navigation occurred.
-    await expect(page.locator('text=/already onboarded/i')).toBeVisible({ timeout: 5000 });
-    expect(page.url()).toBe(urlBefore);
+    await page.goto(`${stack.frontendURL}/`);
+    await page.getByTestId('add-context-repo-input').fill(REPO_URL);
+    // The probe notice appears, but Continue is NOT blocked.
+    await expect(page.getByTestId('add-context-open-existing')).toBeVisible({ timeout: 10_000 });
+    await page.getByTestId('add-context-continue').click();
+    await page.getByTestId('add-context-branch').fill('release/7.6');
+    await Promise.all([
+        page.waitForURL(/\/octo\/demo\?.*branch=release/, { timeout: 15_000 }),
+        page.getByTestId('add-context-generate').click(),
+    ]);
+    expect(state.generateBodies).toHaveLength(1);
+    expect(state.generateBodies[0]).toMatchObject({ branch: 'release/7.6' });
 });
 
+test('home add-form: COMPLETE exact-scope wiki blocks with "already exists" (no POST)', async ({ page }) => {
+    const state: StubState = { generateBodies: [] };
+    await installStubs(page, {
+        canonical: { branch: 'main', repo_key: 'github__octo__demo__b-deadbeefcafebabe__en' },
+        wikiCache: 'complete',
+    }, state);
 
-test('home page: canonical resolve fails (private repo, no token) → no notice, button enabled', async ({ page }) => {
-    // When canonical resolve returns non-ok (e.g., private remote
-    // without auth), the existence-detection effect bails out
-    // silently — the user can still click Generate and provide
-    // a token / branch downstream.
+    await page.goto(`${stack.frontendURL}/`);
+    await page.getByTestId('add-context-repo-input').fill(REPO_URL);
+    await page.getByTestId('add-context-continue').click();
+    await page.getByTestId('add-context-generate').click();
+    await expect(page.getByTestId('add-context-exact-existing')).toBeVisible({ timeout: 10_000 });
+    expect(state.generateBodies).toHaveLength(0);
+});
+
+test('home add-form: PARTIAL artifacts are NOT a completed collision — generate proceeds', async ({ page }) => {
+    const state: StubState = { generateBodies: [] };
+    await installStubs(page, {
+        canonical: { branch: 'main', repo_key: 'github__octo__demo__b-deadbeefcafebabe__en' },
+        wikiCache: 'partial',
+    }, state);
+
+    await page.goto(`${stack.frontendURL}/`);
+    await page.getByTestId('add-context-repo-input').fill(REPO_URL);
+    await page.getByTestId('add-context-continue').click();
+    await Promise.all([
+        page.waitForURL(/\/octo\/demo\?/, { timeout: 15_000 }),
+        page.getByTestId('add-context-generate').click(),
+    ]);
+    expect(state.generateBodies).toHaveLength(1);
+});
+
+test('home add-form: canonical resolve failure → inline error, no navigation, no POST', async ({ page }) => {
+    const state: StubState = { generateBodies: [] };
     await installStubs(page, {
         canonical: { detail: 'auth required', _status: 400 },
-        wikiCacheExists: false,
-    });
-    await page.goto(stack.frontendURL);
+        wikiCache: null,
+    }, state);
 
-    const input = page.locator('input[type="text"]').first();
-    const btn = page.getByRole('button', { name: /generate/i }).first();
-
-    await input.fill('https://private.example.com/x/y');
-    await page.waitForTimeout(900);
-    await expect(page.locator('text=/already exists/i')).toHaveCount(0);
-    await expect(btn).toBeEnabled();
+    await page.goto(`${stack.frontendURL}/`);
+    await page.getByTestId('add-context-repo-input').fill('https://private.example.com/x/y');
+    await page.getByTestId('add-context-continue').click();
+    await page.getByTestId('add-context-generate').click();
+    await expect(page.getByTestId('add-context-error')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('add-context-error')).toContainText(/auth required/i);
+    expect(new URL(page.url()).pathname).toBe('/');
+    expect(state.generateBodies).toHaveLength(0);
 });

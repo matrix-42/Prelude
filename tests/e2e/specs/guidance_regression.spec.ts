@@ -16,9 +16,10 @@
  *      clicking the modal's Generate/Regenerate button first POSTs the
  *      text to /api/wiki/guidance (whole-repo legacy body: no branch /
  *      subfolder keys), then POSTs /api/wiki/generate. The generate body
- *      ALSO carries custom_guidance + custom_guidance_save (the page's
- *      click-time closure still sees the pre-save dirty state — pinned
- *      as current behavior).
+ *      carries custom_guidance as the one-run override but NEVER
+ *      custom_guidance_save at regen (U15-5: the auto-save is the sole
+ *      persistence; the in-run save would write a second, branch-scoped
+ *      file that shadows the branch-agnostic one).
  *  (b) Explicit "Save to file" (rendered only when isRegen) POSTs the
  *      guidance text and does NOT trigger /api/wiki/generate; the modal
  *      stays open, the button disables (no longer dirty) and the status
@@ -127,6 +128,28 @@ async function stubBackend(page: Page, opts: {
 
     await page.route('**/api/auth/status', (r) => json(r, { auth_required: false }));
     await page.route('**/api/wiki_cache**', (r) => json(r, opts.cache ?? null));
+
+    // U20-9: the READER now loads via the structure-first bootstrap endpoint
+    // — mirror the cache stub (initial_page = first page's content) so the
+    // wiki renders exactly as it did with the full payload.
+    await page.route('**/api/wiki/bootstrap**', (r) => {
+        const c = (opts.cache ?? null) as Record<string, any> | null; // eslint-disable-line @typescript-eslint/no-explicit-any
+        if (!c || !c.wiki_structure) return json(r, null);
+        const pages = (c.wiki_structure.pages ?? []) as Array<Record<string, any>>; // eslint-disable-line @typescript-eslint/no-explicit-any
+        const first = pages[0];
+        const gen = (c.generated_pages ?? {}) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+        return json(r, {
+            ...c,
+            generated_pages: undefined,
+            is_complete: pages.length > 0 && pages.every((p) => gen[p.id]),
+            revision: '2026-07-13T00:00:00Z',
+            repo_key: REPO_KEY,
+            initial_page: first && gen[first.id]
+                ? { id: first.id, content: gen[first.id].content ?? '' }
+                : null,
+        });
+    });
+
     await page.route('**/api/jobs**', (r) => json(r, []));
     await page.route('**/api/wiki/status/**', (r) =>
         json(r, {
@@ -247,10 +270,13 @@ test.describe('Guidance (a) — auto-save dirty guidance on Generate confirm', (
             .poll(() => state.generateBodies.length, { timeout: 10_000 })
             .toBeGreaterThan(0);
         const gen = state.generateBodies[0];
-        // Current behavior (pinned): the click-time closure still sees the
-        // pre-save dirty state, so the one-run override channel fires too.
+        // U15-5: the pre-generate auto-save (step 1 above) is the SOLE
+        // persistence at regen; custom_guidance stays as the one-run
+        // override, but custom_guidance_save must be ABSENT — with it the
+        // generator would write a second, branch-scoped guidance file that
+        // shadows the branch-agnostic one (U14L-002 class).
         expect(gen.custom_guidance).toBe(TYPED);
-        expect(gen.custom_guidance_save).toBe(true);
+        expect(gen.custom_guidance_save ?? undefined).toBeUndefined();
 
         // 3. The modal closed (confirm path completed).
         await expect(page.getByTestId('generation-modal')).toHaveCount(0);
@@ -317,53 +343,44 @@ test.describe('Guidance (c) — home onboarding guidance is a one-run override',
 
         await page.goto(stack.frontendURL);
 
-        const input = page.locator('input[type="text"]').first();
-        await input.fill(REPO_URL);
+        // Step L flow: composer -> /new -> stage 2 -> type guidance ->
+        // Generate. The form POSTs first and navigates on acceptance.
+        // U17: the home form is ALWAYS open — fill it directly (no /new).
+        await page.getByTestId('add-context-repo-input').fill(REPO_URL);
+        await page.getByTestId('add-context-continue').click();
+        await page.getByTestId('add-context-guidance').fill(TYPED);
         await Promise.all([
             page.waitForURL(/\/octo\/demo\?.*/, { timeout: 15_000 }),
-            page.getByRole('button', { name: /generate/i }).first().click(),
+            page.getByTestId('add-context-generate').click(),
         ]);
 
-        // Guidance never travels in the URL.
+        // Guidance never travels in the URL; the onboard=1 bridge is GONE.
         const navigated = page.url();
-        expect(navigated).toContain('onboard=1');
+        expect(navigated).not.toContain('onboard=1');
         expect(navigated).not.toMatch(/guidance/i);
 
-        // Fresh onboard (?onboard=1, no branch) auto-opens the modal.
-        await expect(page.getByTestId('generation-modal')).toBeVisible({ timeout: 15_000 });
+        // No auto-opened modal in the new flow.
+        await expect(page.getByTestId('generation-modal')).toHaveCount(0);
 
-        // The home->repo flow itself never touched the guidance-save endpoint.
-        expect(state.guidancePosts).toHaveLength(0);
-
-        // Fresh onboard modal: "Save to file" is hidden (isRegen=false).
-        await expect(page.getByTestId('guidance-save-button')).toHaveCount(0);
-
-        // The LIVE way to enter onboarding guidance today: type it into the
-        // auto-opened modal (the home ConfigurationModal is dead code).
-        await guidanceTextarea(page).fill(TYPED);
-
-        // Clicking Generate: CURRENT behavior (pinned) — the modal's
-        // handleGenerate auto-saves dirty guidance even on a fresh onboard
-        // (the auto-save is not gated on isRegen), then generation starts
-        // (navigate-to-canonical-branch first, then POST /api/wiki/generate).
-        await page.getByTestId('generation-confirm').click();
-
+        // NEW contract: guidance is persisted at ACCEPT TIME via ONE
+        // whole-repo (branch-agnostic) save POST, AND rides the generate
+        // body as the one-run override.
         await expect
-            .poll(() => state.guidancePosts.length, { timeout: 10_000 })
-            .toBeGreaterThan(0);
+            .poll(() => state.guidancePosts.length, { timeout: 15_000 })
+            .toBe(1);
         expect(state.guidancePosts[0]).toMatchObject({
             owner: OWNER, repo: REPO, repo_type: 'github', text: TYPED,
         });
-
+        expect(state.guidancePosts[0].subfolder ?? undefined).toBeUndefined();
         await expect
             .poll(() => state.generateBodies.length, { timeout: 15_000 })
             .toBeGreaterThan(0);
-        // NOT asserted: whether the generate body carries custom_guidance on
-        // this path. The onboard confirm navigates to the canonical branch
-        // first, and the post-navigation generate call sees the already-saved
-        // (clean) guidance state — an implementation-timing detail, not a
-        // contract. The durable contract is: the text was persisted (POST
-        // above) and generation started.
+        expect(state.generateBodies[0]).toMatchObject({
+            custom_guidance: TYPED,
+        });
+        // U14L-002: the standalone save is the SOLE persistence path — the
+        // body must NOT also ask the generator to persist (double scope).
+        expect(state.generateBodies[0].custom_guidance_save ?? undefined).toBeUndefined();
     });
 
     test('(c2) legacy pending-guidance sessionStorage key is ignored (channel removed)', async ({
@@ -382,23 +399,23 @@ test.describe('Guidance (c) — home onboarding guidance is a one-run override',
             [PENDING_KEY, PENDING] as const,
         );
 
-        const input = page.locator('input[type="text"]').first();
-        await input.fill(REPO_URL);
+        // U17: the home form is ALWAYS open — fill it directly (no /new).
+        await page.getByTestId('add-context-repo-input').fill(REPO_URL);
+        await page.getByTestId('add-context-continue').click();
+
+        // Channel removed: its text never reaches the /new editor ...
+        await expect(page.getByTestId('add-context-guidance')).toHaveValue('');
+
         await Promise.all([
             page.waitForURL(/\/octo\/demo\?.*/, { timeout: 15_000 }),
-            page.getByRole('button', { name: /generate/i }).first().click(),
+            page.getByTestId('add-context-generate').click(),
         ]);
 
-        await expect(page.getByTestId('generation-modal')).toBeVisible({ timeout: 15_000 });
-
-        // Channel removed: the key is NOT consumed (no reader exists) ...
+        // ... the key is NOT consumed (no reader exists) ...
         const leftover = await page.evaluate(
             (k) => sessionStorage.getItem(k), PENDING_KEY,
         );
         expect(leftover).toBe(PENDING);
-
-        // ... its text never reaches the editor ...
-        await expect(guidanceTextarea(page)).toHaveValue('');
 
         // ... and nothing persists guidance on this path.
         expect(state.guidancePosts).toHaveLength(0);
@@ -426,16 +443,13 @@ test.describe('Guidance (c) — home onboarding guidance is a one-run override',
 
 /** Drive the home page onboarding submit → land on /octo/demo?onboard=1 with
  *  the auto-opened Generate Context modal visible. */
+/** Step L flow: home composer -> /new -> stage 2 open (nothing submitted). */
 async function homeOnboard(page: Page) {
     await page.goto(stack.frontendURL);
-    const input = page.locator('input[type="text"]').first();
-    await input.fill(REPO_URL);
-    await Promise.all([
-        page.waitForURL(/\/octo\/demo\?.*/, { timeout: 15_000 }),
-        page.getByRole('button', { name: /generate/i }).first().click(),
-    ]);
-    expect(page.url()).toContain('onboard=1');
-    await expect(page.getByTestId('generation-modal')).toBeVisible({ timeout: 15_000 });
+    // U17: the home form is ALWAYS open — fill it directly (no /new).
+        await page.getByTestId('add-context-repo-input').fill(REPO_URL);
+    await page.getByTestId('add-context-continue').click();
+    await expect(page.getByTestId('add-context-generate')).toBeVisible({ timeout: 10_000 });
 }
 
 /** Assert the Generation Context modal is absent NOW and stays absent for the
@@ -460,31 +474,26 @@ test.describe('Guidance (d) — fresh-onboard modal-reopen & scoped guidance', (
 
         await homeOnboard(page);
 
-        // Fresh onboard modal: no "Save to file" (isRegen=false).
-        await expect(page.getByTestId('guidance-save-button')).toHaveCount(0);
+        await page.getByTestId('add-context-guidance').fill(TYPED);
+        await Promise.all([
+            page.waitForURL(/\/octo\/demo\?.*/, { timeout: 15_000 }),
+            page.getByTestId('add-context-generate').click(),
+        ]);
 
-        await guidanceTextarea(page).fill(TYPED);
-        await page.getByTestId('generation-confirm').click();
-
-        // Generation fired (post-navigation) ...
+        // Step L contract: exactly ONE generate POST carrying the guidance as
+        // a one-run override (custom_guidance + custom_guidance_save); the
+        // standalone guidance endpoint is untouched; and NO modal ever opens
+        // on the landed repo page (the auto-open bridge is retired).
         await expect
             .poll(() => state.generateBodies.length, { timeout: 15_000 })
             .toBeGreaterThan(0);
-
-        // ... and the modal that Generate closed NEVER re-opens. This is the
-        // modal-reopen regression pin: the guidance save recreates
-        // startBackendGeneration → re-fires the loader effect while ?onboard=1
-        // is still in the URL, and without autoOpenedOnboardModalRef the
-        // isFreshOnboard arm would re-open the modal here.
         await assertGenModalStaysHidden(page);
-
-        // Exactly one auto-save POST (whole-repo legacy body) and exactly one
-        // generate POST — no duplicate submits from the re-fire chain.
+        // Accept-time persistence: exactly one save POST + one generate.
         expect(state.guidancePosts).toHaveLength(1);
-        expect(state.guidancePosts[0]).toMatchObject({
-            owner: OWNER, repo: REPO, repo_type: 'github', text: TYPED,
-        });
+        expect(state.guidancePosts[0]).toMatchObject({ text: TYPED });
         expect(state.generateBodies).toHaveLength(1);
+        expect(state.generateBodies[0]).toMatchObject({ custom_guidance: TYPED });
+        expect(state.generateBodies[0].custom_guidance_save ?? undefined).toBeUndefined();
     });
 
     test('(a2) filters-only edit + Generate: one generate, modal never re-opens (bug 1)', async ({
@@ -500,8 +509,11 @@ test.describe('Guidance (d) — fresh-onboard modal-reopen & scoped guidance', (
         await homeOnboard(page);
 
         // Edit a file filter only — leave guidance untouched (not dirty).
-        await page.getByTestId('generation-modal').locator('#gen-excl-dirs').fill(EXCL);
-        await page.getByTestId('generation-confirm').click();
+        await page.getByTestId('add-context-excluded-dirs').fill(EXCL);
+        await Promise.all([
+            page.waitForURL(/\/octo\/demo\?.*/, { timeout: 15_000 }),
+            page.getByTestId('add-context-generate').click(),
+        ]);
 
         await expect
             .poll(() => state.generateBodies.length, { timeout: 15_000 })
@@ -524,13 +536,13 @@ test.describe('Guidance (d) — fresh-onboard modal-reopen & scoped guidance', (
 
         await homeOnboard(page);
 
-        // No edits needed — the Generate click alone resolves the canonical
-        // branch, navigates, and must scrub onboard= from the URL.
-        await page.getByTestId('generation-confirm').click();
-
-        // Navigation commits the canonical branch ...
-        await page.waitForURL(/[?&]branch=main/, { timeout: 15_000 });
-        // ... and onboard= is gone from that URL (its job is done).
+        // Step L: the retired ?onboard= bridge must never appear anywhere in
+        // the flow — /new POSTs first, then navigates with the canonical URL.
+        expect(page.url()).not.toContain('onboard=');
+        await Promise.all([
+            page.waitForURL(/[?&]branch=main/, { timeout: 15_000 }),
+            page.getByTestId('add-context-generate').click(),
+        ]);
         expect(page.url()).not.toContain('onboard=');
     });
 
@@ -545,9 +557,9 @@ test.describe('Guidance (d) — fresh-onboard modal-reopen & scoped guidance', (
         await homeOnboard(page);
 
         // Fill BOTH the subfolder (identity) and guidance, then Generate.
-        await page.getByTestId('gen-subfolder').fill(SUB);
-        await guidanceTextarea(page).fill(TYPED);
-        await page.getByTestId('generation-confirm').click();
+        await page.getByTestId('add-context-subfolder').fill(SUB);
+        await page.getByTestId('add-context-guidance').fill(TYPED);
+        await page.getByTestId('add-context-generate').click();
 
         // Bug 2: the scoped fresh-onboard save must NOT surface an error — it
         // silently skips and the guidance rides the generate body instead.
@@ -555,8 +567,7 @@ test.describe('Guidance (d) — fresh-onboard modal-reopen & scoped guidance', (
             page.getByText(/Cannot save subfolder-scoped guidance/i),
         ).toHaveCount(0);
 
-        // The flow navigates FIRST (writes ?branch= + ?subfolder=), then
-        // generates under the resolved scope.
+        // Step L: /new POSTs first, then navigates with ?branch= + ?subfolder=.
         await page.waitForURL(
             (u) =>
                 u.searchParams.get('branch') === 'main' &&
@@ -574,10 +585,14 @@ test.describe('Guidance (d) — fresh-onboard modal-reopen & scoped guidance', (
         // backend persists under the resolved identity).
         expect(gen.subfolder).toBe(SUB);
         expect(gen.custom_guidance).toBe(TYPED);
-        expect(gen.custom_guidance_save).toBe(true);
+        expect(gen.custom_guidance_save ?? undefined).toBeUndefined();
 
-        // The scoped auto-save was skipped → zero standalone guidance POSTs.
-        expect(state.guidancePosts).toHaveLength(0);
+        // NEW contract: the scoped save now HAPPENS (canonical branch is
+        // known before saving) — one guidance POST keyed by branch+subfolder.
+        expect(state.guidancePosts).toHaveLength(1);
+        expect(state.guidancePosts[0]).toMatchObject({
+            text: TYPED, branch: 'main', subfolder: SUB,
+        });
     });
 });
 
@@ -592,7 +607,10 @@ test.describe('Guidance (e) — late load never clobbers concurrent typing', () 
     }) => {
         const TYPED = 'Golden guidance typed mid-load.';
         const state = freshState();
-        await stubBackend(page, { state, cache: null });
+        // The guidance editor (and its clobber guard) lives in the repo-page
+        // Configure modal — reach it via an EXISTING wiki (Step L: fresh
+        // onboarding no longer opens this modal).
+        await stubBackend(page, { state, cache: cachePayload('main') });
 
         // Promise-gated override for the guidance GET, registered AFTER
         // stubBackend so it wins the route match; POSTs fall through to the
@@ -615,7 +633,9 @@ test.describe('Guidance (e) — late load never clobbers concurrent typing', () 
             });
         });
 
-        await homeOnboard(page);
+        await page.goto(repoURL());
+        await page.getByTestId('generation-modal-button').click();
+        await expect(page.getByTestId('generation-modal')).toBeVisible({ timeout: 15_000 });
 
         // The GET is in flight (held by the gate) — now the user types.
         await expect.poll(() => getPending, { timeout: 10_000 }).toBe(true);

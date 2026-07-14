@@ -125,6 +125,25 @@ async function stubBackend(page: Page, opts: {
         json(r, { guidance: '', guidance_path: null }),
     );
     await page.route('**/api/wiki_cache**', (r) => json(r, opts.cache ?? null));
+    // /new probes consume the structure-first bootstrap endpoint (perf
+    // canary) — mirror the cache's presence as an is_complete verdict.
+    await page.route('**/api/wiki/bootstrap**', (r) => {
+        const c = (opts.cache ?? null) as Record<string, any> | null; // eslint-disable-line @typescript-eslint/no-explicit-any
+        if (!c || !c.wiki_structure) return json(r, null);
+        const pages = (c.wiki_structure.pages ?? []) as Array<Record<string, any>>; // eslint-disable-line @typescript-eslint/no-explicit-any
+        const first = pages[0];
+        const gen = (c.generated_pages ?? {}) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+        return json(r, {
+            ...c,
+            generated_pages: undefined,
+            is_complete: pages.length > 0 && pages.every((pg) => gen[pg.id]),
+            revision: '2026-07-13T00:00:00Z',
+            repo_key: 'github__octo__demo__b-deadbeefcafebabe__en',
+            initial_page: first && gen[first.id]
+                ? { id: first.id, content: gen[first.id].content ?? '' }
+                : null,
+        });
+    });
     await page.route('**/api/jobs**', (r) => json(r, opts.jobs ?? []));
     await page.route('**/api/wiki/status/**', (r) =>
         json(r, opts.status ?? {
@@ -208,13 +227,13 @@ test.describe('Phase 2 (a) — home form keeps token out of URL + browser storag
 
         await page.goto(stack.frontendURL);
 
-        // Type a repo URL the home page can parse, then submit.
-        const input = page.locator('input[type="text"]').first();
-        await input.fill(REPO_URL);
-        await Promise.all([
-            page.waitForURL(/\/octo\/demo\?.*/, { timeout: 15_000 }),
-            page.getByRole('button', { name: /generate/i }).first().click(),
-        ]);
+        // Step L: home composer hands off to /new; the stage-1 probe finds
+        // the stubbed existing cache and offers "Open it" — the navigation
+        // path whose URL must stay token-free.
+        // U17: the home form is ALWAYS open — fill it directly (no /new).
+        await page.getByTestId('add-context-repo-input').fill(REPO_URL);
+        await page.getByTestId('add-context-open-existing').click();
+        await page.waitForURL(/\/octo\/demo\?.*/, { timeout: 15_000 });
 
         // Hard invariant: no `token=` query param in the navigated URL.
         const navigated = page.url();

@@ -146,6 +146,28 @@ async function stubBackend(page: Page, opts: {
 
     await page.route('**/api/auth/status', (r) => json(r, { auth_required: false }));
     await page.route('**/api/wiki_cache**', (r) => json(r, opts.cache ?? null));
+
+    // U20-9: the READER now loads via the structure-first bootstrap endpoint
+    // — mirror the cache stub (initial_page = first page's content) so the
+    // wiki renders exactly as it did with the full payload.
+    await page.route('**/api/wiki/bootstrap**', (r) => {
+        const c = (opts.cache ?? null) as Record<string, any> | null; // eslint-disable-line @typescript-eslint/no-explicit-any
+        if (!c || !c.wiki_structure) return json(r, null);
+        const pages = (c.wiki_structure.pages ?? []) as Array<Record<string, any>>; // eslint-disable-line @typescript-eslint/no-explicit-any
+        const first = pages[0];
+        const gen = (c.generated_pages ?? {}) as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+        return json(r, {
+            ...c,
+            generated_pages: undefined,
+            is_complete: pages.length > 0 && pages.every((p) => gen[p.id]),
+            revision: '2026-07-13T00:00:00Z',
+            repo_key: REPO_KEY,
+            initial_page: first && gen[first.id]
+                ? { id: first.id, content: gen[first.id].content ?? '' }
+                : null,
+        });
+    });
+
     await page.route('**/api/jobs**', (r) => json(r, []));
     await page.route('**/api/wiki/status/**', (r) =>
         json(r, {
@@ -234,10 +256,9 @@ test.describe('Token expiry (a) — D5 save-token section placement', () => {
         await expect(page.getByTestId('token-save-section')).toHaveCount(0);
         await expect(page.getByTestId('generation-modal')).toHaveCount(0);
 
-        // Typing a parseable repo URL (the last home-page interaction before
-        // navigation) still renders no save-token UI.
-        const input = page.locator('input[type="text"]').first();
-        await input.fill(REPO_URL);
+        // Typing a parseable repo URL into the home's always-open add form
+        // (U17) still renders no save-token UI.
+        await page.getByTestId('add-context-repo-input').fill(REPO_URL);
         await expect(page.getByTestId('token-save-section')).toHaveCount(0);
     });
 });
@@ -266,8 +287,10 @@ test.describe('Token expiry (b) — repo page banner', () => {
         await expect(banner).toBeVisible();
         await expect(banner).toContainText('expires 2026-07-20');
         await expect(banner).toContainText('5 days left');
-        // Amber styling for the not-yet-dead warning tier.
-        await expect(banner).toHaveClass(/amber/);
+        // Warning (amber) tier for the not-yet-dead state. The reskin
+        // (B6) moved color to semantic design tokens, so the tier is now
+        // asserted via data-tier rather than a literal Tailwind class.
+        await expect(banner).toHaveAttribute('data-tier', 'warning');
 
         // The banner's Update button opens the generation modal, where the
         // standalone save-token section is available.
@@ -298,9 +321,9 @@ test.describe('Token expiry (b) — repo page banner', () => {
         // 2026-07-10) — it stays in the API payload for diagnostics.
         await expect(banner).not.toContainText('3\u00d7');
         await expect(banner).toContainText('likely expired or revoked');
-        // Not the amber tier — auth_failing renders like expired (rose).
-        await expect(banner).not.toHaveClass(/amber/);
-        await expect(banner).toHaveClass(/rose/);
+        // Danger tier — auth_failing renders like expired (not warning).
+        // Tier is semantic (data-tier) after the B6 token reskin.
+        await expect(banner).toHaveAttribute('data-tier', 'danger');
     });
 });
 
