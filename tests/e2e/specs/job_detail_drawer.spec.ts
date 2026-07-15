@@ -32,12 +32,20 @@ async function seedJob(backendURL: string, repo = 'd-test'): Promise<string> {
 test.describe('JobDetailDrawer — Phase A E2E', () => {
     test('E-A13: drawer opens with full job_id visible', async ({ page }) => {
         const jobId = await seedJob(stack.backendURL, 'd-13');
+        await expect.poll(async () => {
+            const res = await fetch(`${stack.backendURL}/api/jobs/${jobId}/events`);
+            expect(res.ok).toBeTruthy();
+            return (await res.json()).length;
+        }, { timeout: 10_000 }).toBeGreaterThan(0);
         await page.goto(`${stack.frontendURL}/jobs`);
         await page.getByTestId('job-row').first().waitFor({ timeout: 10_000 });
         await page.getByTestId('job-row').first().click();
 
         const drawer = page.getByTestId('job-detail-drawer');
         await expect(drawer).toBeVisible();
+        const timeline = page.getByTestId('event-timeline');
+        await expect(timeline).toBeVisible();
+        await expect(timeline.getByTestId('event-row').first()).toBeVisible();
         // Full job_id (UUID) must be visible somewhere in the drawer —
         // truncation in the table header is fine, but the source of
         // truth lives inside.

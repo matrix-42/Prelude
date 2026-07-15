@@ -340,7 +340,16 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         await page.locator('#gen-incl-files').fill(v2Filters.included_files);
         await guidanceBox.fill('Golden guidance v2');
         const completedBefore = await countJobs('GENERATE_WIKI', 'COMPLETED');
+        // Prove the Regenerate button truly FORCE-REBUILDS: its POST carries
+        // force_rebuild=true, which drives the backend _purge_repo_artifacts wipe of
+        // the existing pages/storage before regenerating (that purge itself is covered
+        // by test_generate_wiki::test_purge_repo_artifacts_* and
+        // test_generate_endpoint_branch::test_trigger_stale_update_force_rebuild_purges_only_scoped_dir).
+        const regenRequest = page.waitForRequest((req) =>
+            req.method() === 'POST'
+            && new URL(req.url()).pathname === '/api/wiki/generate');
         await page.getByTestId('generation-confirm').click();
+        expect((await regenRequest).postDataJSON()?.force_rebuild).toBe(true);
         await expect(page.getByTestId('generation-modal')).toHaveCount(0, { timeout: 30_000 });
 
         await expect.poll(async () => countJobs('GENERATE_WIKI', 'COMPLETED'), {
