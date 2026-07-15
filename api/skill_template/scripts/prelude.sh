@@ -87,6 +87,65 @@ err()  { printf '[prelude] ERROR: %s\n' "$*" >&2; }
 have_python() { command -v python3 >/dev/null 2>&1; }
 have_curl()   { command -v curl >/dev/null 2>&1; }
 
+# normalize_links <dir> — rewrite intra-wiki cross-module markdown links from the
+# server's NATIVE layout ((./|../)*modules/<m>/pages/<p>.md, correct under the
+# server's modules/<m>/pages/ tree) to targets that resolve in the FLAT synced
+# layout <dir>/<m>/<p>.md. ORIGIN-AWARE: the correct relative target depends on
+# the depth of the file the link lives in, so it is computed per file with
+# os.path.relpath. A link to modules/<m>/pages/index.md (a per-module mechanical
+# index that is NOT downloaded into the flat layout) is redirected to the root
+# atlas index.md with a #<m> anchor. Fragment/query/title suffixes are preserved;
+# links inside fenced code blocks are left untouched. Idempotent (a rewritten
+# link no longer matches) and fail-closed (nonzero exit aborts the caller before
+# promotion). Local, text-only, ~ms.
+normalize_links() {
+    have_python || { err "normalize_links: python3 required"; return 1; }
+    python3 - "$1" <<'PY'
+import os, re, sys
+root = os.path.abspath(sys.argv[1])
+LINK = re.compile(r'\]\(\s*((?:\.{1,2}/)*)modules/([^/()\s]+)/pages/([^/()\s#?"]+\.md)([^)]*)\)')
+def rel(target, srcdir):
+    return os.path.relpath(target, srcdir).replace(os.sep, '/')
+for dp, _dirs, files in os.walk(root):
+    for fn in files:
+        if not fn.endswith('.md'):
+            continue
+        fp = os.path.join(dp, fn)
+        try:
+            original = open(fp, encoding='utf-8').read()
+        except Exception as e:
+            sys.stderr.write('normalize_links: read failed %s: %s\n' % (fp, e))
+            sys.exit(1)
+        srcdir = os.path.dirname(fp)
+        def repl(m, srcdir=srcdir):
+            mod, page, suffix = m.group(2), m.group(3), m.group(4)
+            if page == 'index.md':
+                return '](' + rel(os.path.join(root, 'index.md'), srcdir) + '#' + mod + suffix + ')'
+            return '](' + rel(os.path.join(root, mod, page), srcdir) + suffix + ')'
+        out, fenced = [], False
+        for line in original.split('\n'):
+            s = line.lstrip()
+            if s.startswith('```') or s.startswith('~~~'):
+                fenced = not fenced
+                out.append(line); continue
+            out.append(line if fenced else LINK.sub(repl, line))
+        newtext = '\n'.join(out)
+        if newtext != original:
+            tmp = fp + '.rw'
+            try:
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    f.write(newtext)
+                os.replace(tmp, fp)
+            except Exception as e:
+                sys.stderr.write('normalize_links: write failed %s: %s\n' % (fp, e))
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                sys.exit(1)
+PY
+}
+
 telemetry_enabled() {
     [ "$PRELUDE_ANALYTICS_ENABLED" != "0" ] && have_python && have_curl
 }
@@ -1139,6 +1198,7 @@ pull_file_source() {
     # Same-wiki guard: for file:// the identity IS the source path — a mtime:size
     # signature can collide across two different wikis.
     if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && [ "$last_source" = "$PRELUDE_SOURCE" ] && have_usable_cache; then
+        normalize_links "$LOCAL_PAGES" || warn "cache link-normalization skipped (non-fatal)"
         log "up to date (source unchanged: $src_sig)"
         SYNC_OUTCOME="no_change"
         # Recency touch: LRU eviction keys on state-file mtime, and a
@@ -1263,6 +1323,12 @@ print(m.get('revision') or m.get('generated_at') or '')
     # install rebinding to another wiki must refresh even when both wikis
     # happen to share a signature (codex generic-skill review, finding 2).
     if [ -n "$last_sig" ] && [ "$src_sig" = "$last_sig" ] && [ "$last_key" = "$key" ] && have_usable_cache; then
+        # Durable migration: normalize the EXISTING cache even on the no_change
+        # fast path, so a cache written by an older client (native, un-rewritten
+        # links) self-heals on its next sync without waiting for a revision bump.
+        # Idempotent → a no-op on an already-normalized cache. Best-effort: a
+        # normalization hiccup must not fail an otherwise-valid no_change sync.
+        normalize_links "$LOCAL_PAGES" || warn "cache link-normalization skipped (non-fatal)"
         log "up to date (sync signature (revision) unchanged: $src_sig)"
         SYNC_OUTCOME="no_change"
         # Recency touch: LRU eviction keys on state-file mtime, and a
@@ -1312,6 +1378,13 @@ print(1 if m.get("multi_module") else 0)
     fi
     [ $failed -gt 0 ] && warn "$failed page(s) failed to download; continuing with the $fetched we got"
     rm -f "$staging/manifest.json"
+    # Rewrite intra-wiki links to resolve in the flat layout (origin-aware; see
+    # normalize_links). Fail-closed: a normalization error must NOT promote a
+    # half-rewritten staging tree over a good cache.
+    normalize_links "$staging" || {
+        fallback_or_fail "link normalization failed; keeping previous cache"
+        return $?
+    }
     if [ -d "$LOCAL_PAGES" ]; then
         mv "$LOCAL_PAGES" "$LOCAL_PAGES.old.$$" 2>/dev/null || rm -rf "$LOCAL_PAGES"
     fi
@@ -1328,8 +1401,19 @@ print(1 if m.get("multi_module") else 0)
     staging=""
     SYNC_PAGES=$fetched
     SYNC_PAGES_FAILED=$failed
+    # Partial-download guard (sufficient version): if any page failed with a
+    # TRANSIENT error, do NOT record the server signature — leave it empty so the
+    # NEXT sync re-downloads instead of taking the no_change fast path and leaving
+    # the gap (and every link into it) permanent. A 404 (not_found) is a
+    # manifest-vs-served inconsistency retrying cannot fix, so it is only warned.
+    local recorded_sig="$src_sig"
+    if [ "$failed" -gt 0 ]; then
+        recorded_sig=""
+        warn "incomplete sync ($failed transient failure(s)); next sync will retry"
+    fi
+    [ "$not_found" -gt 0 ] && warn "$not_found manifest page(s) not served (404); links into them may be broken"
     write_sync_state "  \"default_key\": \"$key\",
-  \"source_sig\": \"$src_sig\",
+  \"source_sig\": \"$recorded_sig\",
   \"multi_module\": $is_multi,
   \"mode\": \"api\","
     log "synced $fetched page(s) via API from $base (key=$key)"
@@ -1536,10 +1620,12 @@ inject_faq_banner() {
     [ -f "$faq_idx" ] || return 0
     { printf '%s\n' \
         '<!-- prelude-faq-first -->' \
-        '> **STOP — FAQ first.** Before using this atlas, read' \
-        '> [`prelude-faq/index.md`](./prelude-faq/index.md): previously' \
-        '> asked questions with source-verified answers. Only walk the' \
-        '> atlas below when no FAQ entry matches the question.' \
+        '> **Read the FAQ AND this atlas together — before any source.** Read' \
+        '> [`prelude-faq/index.md`](./prelude-faq/index.md) (previously asked' \
+        '> questions with source-verified answers) together with this atlas, then' \
+        '> open the relevant module pages it links. Skip the module pages only if a' \
+        '> single FAQ page fully answers. Always verify concrete claims against the' \
+        '> source files before answering.' \
         '<!-- /prelude-faq-first -->' \
         ''
       cat "$idx"; } > "$idx.tmp" && mv "$idx.tmp" "$idx"

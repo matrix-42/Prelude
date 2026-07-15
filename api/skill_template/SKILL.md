@@ -168,32 +168,57 @@ skipped. Semantics:
 On exit 0, proceed to step 3 (`pages/<wiki-key>/index.md` will exist —
 remember: all `pages/...` paths below are relative to that key directory).
 
-### 3. FAQ index FIRST, then the atlas
+### 3. Orientation — read FAQ pages AND module pages TOGETHER, before any source
 
-**3a — MANDATORY FIRST READ.** Your FIRST Read of any wiki page MUST be
-`pages/prelude-faq/index.md` (when it exists — if absent, go to 3b). It
-lists real questions previously asked about this repo with source-verified
-answers; answering from a matching FAQ page is dramatically cheaper than an
-atlas walk, so this check is never optional. Match the user's question
-against BOTH the Question column and the Also-asked column (alternate
-phrasings of the same question). On a match, open that FAQ page
-(`pages/prelude-faq/<slug>.md`), then VERIFY its `file:line` citations
-directly against the source before answering — FAQ answers cite source
-files only, never wiki pages. Report the page as `prelude-faq__<slug>` in
-step 4 like any other page. Only when nothing matches, continue to 3b.
+This is ONE mandatory orientation step, done **before any source read**. Precedence,
+stated once: always inspect the FAQ index AND the atlas; open every plausibly-relevant
+FAQ page and the relevant module pages the atlas links. The ONE exception: if a single
+FAQ page **fully** answers the question, the module pages become optional. Source
+verification (step 4) is always required, whichever path you took.
 
-**3b — atlas walk (only after 3a missed or is absent).** `pages/index.md`
-is the cross-module atlas — scan it to identify the relevant module(s).
-`pages/architecture-overview.md` gives the how-things-relate story and a
-Mermaid module-dependency diagram. Each module has its own
-`pages/<module>/index.md` with a page list and file-tree.
+**3a — FAQ.** Read `pages/prelude-faq/index.md` (when it exists). It lists real
+questions previously asked about this repo with source-verified answers. Match the
+user's question against BOTH the Question column and the Also-asked column (alternate
+phrasings), and OPEN every FAQ page (`pages/prelude-faq/<slug>.md`) whose topic
+plausibly relates — not only an exact match. FAQ answers cite source `file:line`
+only, never wiki pages. Report each as `prelude-faq__<slug>`.
 
-Open each matched page with the Read tool
-(`pages/<module>/<page-id>.md`; repo-level pages sit directly under `pages/`).
-Each content page includes a **Depends on / Used by** banner, a **Cross-Module
-Dependencies** table, a **Reverse References** section, and
-**`Sources: file:line`** citations — for impact analysis the Cross-Module
-Dependencies + Reverse References sections are the highest-value parts.
+**3b — Atlas + module pages (SAME step as 3a, NOT a fallback).** In the SAME pass,
+read `index.md` (the cross-module atlas) and `architecture-overview.md`. **The atlas
+`index.md` is the authoritative page list** — it names every module and links to each
+of its pages by their real flat paths (`<module>/<page-id>.md`). Pick pages from those
+links. There is **NO per-module index page — do NOT try to read `<module>/index.md`.**
+For each relevant module, **open EVERY page the atlas links that relates to the
+question, not just one** (a question spanning a mechanism — e.g. an install/convert
+pipeline — usually needs several of a module's pages). Each content page has a
+**Depends on / Used by** banner, a **Cross-Module Dependencies** table, a **Reverse
+References** section, and **`Sources: file:line`** citations — the highest-value
+parts, and they point you at the EXACT source files to check in step 4.
+
+**Exact paths — never guess.** The pages live in THIS skill's own `pages/<wiki-key>/`
+directory — i.e. alongside this SKILL.md, under `pages/`. The `<wiki-key>` is
+`PRELUDE_DEFAULT_KEY` from `config.env` (or, if unset, the single directory under
+`pages/` — `ls` it). There is **no `path` (or other) subcommand for this — just read
+the files.** Open the literal paths the atlas links; **never invent page numbers.**
+The layout is FLAT:
+
+```
+<wiki-key-dir>/index.md                     ← atlas (the ONLY page list)
+<wiki-key-dir>/architecture-overview.md
+<wiki-key-dir>/<module>/<page-id>.md        ← e.g. webservice/page-28.md
+<wiki-key-dir>/prelude-faq/<slug>.md
+```
+
+There is **NO `<module>/index.md`, NO `pages/` directory inside a module, and NO
+`modules/` prefix** — a content page is exactly `<wiki-key-dir>/<module>/<page-id>.md`.
+Do NOT construct `.../<module>/index.md`, `.../<module>/pages/...`, or
+`.../modules/<module>/...`; they do not exist.
+
+**Anti-pattern — DO NOT do this:** treating a FAQ miss, or a FAQ that only *partially*
+answers, as a cue to jump straight to source. A partial FAQ means: read the relevant
+module pages (3b) first, THEN source. Never go FAQ-index → source. (The only time you
+skip module pages is the full-FAQ-answer exception stated above — and even then you
+still source-verify.)
 
 **Report the pages you ACTUALLY read** (batched, once per question — not per
 file). A page id is `<module>__<page>` (double underscore) — e.g. the file

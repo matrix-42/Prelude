@@ -22,7 +22,6 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
   FaBitbucket,
-  FaBookOpen,
   FaFolder,
   FaGitAlt,
   FaGithub,
@@ -356,15 +355,6 @@ function HomeInner() {
               </ul>
             )}
           </section>
-        )}
-
-        {/* First-run empty state: the form above is already open; give it a
-            welcoming context instead of empty sections. */}
-        {contexts.length === 0 && (
-          <p className="mt-2 flex items-center gap-2 text-sm text-muted-foreground">
-            <FaBookOpen className="text-[color:var(--accent-fg)]" aria-hidden />
-            Point Prelude at your first repository — it becomes documentation your AI can trust.
-          </p>
         )}
       </div>
     </div>
