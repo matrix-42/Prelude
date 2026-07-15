@@ -14,11 +14,12 @@ vi.mock('@/hooks/useJobs', () => ({
 }));
 
 import { AutoUpdateCard } from '@/components/jobs/AutoUpdateCard';
+import { updateSchedule } from '@/hooks/useSchedules';
 
 const KEY = 'local__alice__myrepo__b-abc123__en';
 
 afterEach(cleanup);
-beforeEach(() => { state.schedules = []; state.jobs = []; });
+beforeEach(() => { state.schedules = []; state.jobs = []; vi.clearAllMocks(); });
 
 // The sidebar auto-update control redesign (2026-07-10): collapsed behind a
 // single trigger, status carried by the clock's colour (no separate dot), and
@@ -78,5 +79,69 @@ describe('AutoUpdateCard — expand + modal', () => {
     expect(screen.getByTestId('schedule-editor')).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText('Close'));
     expect(screen.queryByTestId('schedule-editor')).not.toBeInTheDocument();
+  });
+});
+
+// Modal prefill + discard semantics — absorbed from the deleted
+// schedule_modal.golden.spec.ts (edit reopens PREFILLED; Cancel/Escape/backdrop
+// close WITHOUT persisting; Save persists). Server-side persistence itself is
+// owned by the golden_flow schedule step + the API schedule CRUD tests.
+describe('AutoUpdateCard — modal prefill + discard semantics', () => {
+  const ACTIVE = [{ job_type: 'STALE_UPDATE', repo_key: KEY, cron: '40 12 * * *', enabled: true }];
+
+  function openEditor() {
+    fireEvent.click(screen.getByTestId('auto-update-toggle'));
+    fireEvent.click(screen.getByTestId('edit-schedule'));
+    return screen.getByTestId('schedule-editor');
+  }
+
+  it('Edit reopens the modal PREFILLED from the saved cron (40 12 * * * -> 12:40)', () => {
+    state.schedules = ACTIVE;
+    render(<AutoUpdateCard repoKey={KEY} />);
+    openEditor();
+    expect(screen.getByTestId('daily-time')).toHaveValue('12:40');
+  });
+
+  it('Cancel/close discards — closes and never calls updateSchedule', () => {
+    state.schedules = ACTIVE;
+    render(<AutoUpdateCard repoKey={KEY} />);
+    openEditor();
+    fireEvent.change(screen.getByTestId('daily-time'), { target: { value: '09:15' } });
+    fireEvent.click(screen.getByLabelText('Close'));
+    expect(screen.queryByTestId('schedule-editor')).not.toBeInTheDocument();
+    expect(updateSchedule).not.toHaveBeenCalled();
+  });
+
+  it('Escape discards — closes and never calls updateSchedule', () => {
+    state.schedules = ACTIVE;
+    render(<AutoUpdateCard repoKey={KEY} />);
+    openEditor();
+    fireEvent.change(screen.getByTestId('daily-time'), { target: { value: '09:15' } });
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('schedule-editor')).not.toBeInTheDocument();
+    expect(updateSchedule).not.toHaveBeenCalled();
+  });
+
+  it('backdrop click discards — closes and never calls updateSchedule', () => {
+    state.schedules = ACTIVE;
+    render(<AutoUpdateCard repoKey={KEY} />);
+    openEditor();
+    fireEvent.change(screen.getByTestId('daily-time'), { target: { value: '09:15' } });
+    fireEvent.click(screen.getByRole('dialog').parentElement!);
+    expect(screen.queryByTestId('schedule-editor')).not.toBeInTheDocument();
+    expect(updateSchedule).not.toHaveBeenCalled();
+  });
+
+  it('Save persists — calls updateSchedule with the edited daily cron', async () => {
+    state.schedules = ACTIVE;
+    render(<AutoUpdateCard repoKey={KEY} />);
+    openEditor();
+    fireEvent.change(screen.getByTestId('daily-time'), { target: { value: '09:15' } });
+    fireEvent.click(screen.getByTestId('schedule-save'));
+    await vi.waitFor(() => expect(updateSchedule).toHaveBeenCalled());
+    expect(updateSchedule).toHaveBeenCalledWith(
+      'STALE_UPDATE', KEY,
+      expect.objectContaining({ cron: '15 9 * * *', enabled: true }),
+    );
   });
 });
