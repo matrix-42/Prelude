@@ -139,6 +139,7 @@ def store(db_path):
     return JobStore(db_path=str(db_path))
 
 
+@pytest.mark.slow  # ~10.7s: full skill+analytics story over a real subprocess boundary
 async def test_full_skill_and_prelude_story(env, store, llm_stub, monkeypatch):
     from api import wiki_storage
     from api.job_model import JobType, JobStatus, Priority, TriggerType

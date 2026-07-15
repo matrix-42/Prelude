@@ -353,6 +353,7 @@ def test_pull_dirty_tree_returns_skipped(tmp_path, bare_origin, cloned_repo):
     assert result == PullStatus.SKIPPED
 
 
+@pytest.mark.slow  # ~8.4s: real git pull against an unreachable remote (time-bounded safety wait)
 def test_pull_network_error_returns_failed_and_is_time_bounded(tmp_path):
     """A blackhole remote (RFC 5737 TEST-NET) makes the fetch hang. pull() must
     return FAILED *and* honour its timeout — this is the regression guard for

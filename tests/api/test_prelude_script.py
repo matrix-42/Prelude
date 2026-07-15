@@ -277,6 +277,7 @@ def _events_of(stub_server, etype):
     return out
 
 
+@pytest.mark.slow  # ~4.3s: drives the real prelude.sh skill against a stub server
 def test_sync_refreshed_then_no_change(skill, stub_server):
     _config(skill, stub_server.server_address[1])
     _arm_wiki(stub_server)

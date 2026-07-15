@@ -19,6 +19,7 @@ from api.wiki_llm import call_llm
 pytestmark = pytest.mark.real_llm
 
 
+@pytest.mark.slow  # ~6.1s: real LLM subprocess canary (already real_llm via module pytestmark)
 async def test_merge_no_tools_cannot_read_canary_file():
     secret = f"CANARY-{uuid.uuid4().hex}"
     scratch = tempfile.mkdtemp(prefix="prelude-faq-canary-")

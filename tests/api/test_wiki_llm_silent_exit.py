@@ -140,6 +140,7 @@ async def test_claude_cli_hit_your_limit_text_classified(monkeypatch):
         )
 
 
+@pytest.mark.slow  # ~5.0s: real wiki_llm subprocess exercising the non-silent-failure path
 async def test_non_silent_unknown_failure_still_runtime_error(monkeypatch):
     """A real diagnostic error (not silent, not rate-limit) should still
     raise RuntimeError after retries — we don't want to mask actual bugs

@@ -485,17 +485,23 @@ async def test_reconcile_treats_clean_shutdown_as_resume(store):
     assert out.priority == Priority.URGENT
 
 
-async def test_reconcile_rescues_running_after_unclean_shutdown(store):
+async def test_reconcile_rescues_running_after_unclean_shutdown(store, db_path):
     """Even without mark_clean_shutdown (hard crash, kill -9, OOM, panic),
     RUNNING jobs are rescued to PENDING URGENT — not failed. The handler's
     disk-authoritative resume picks up where it left off.
     Replaces the old "crash → FAILED" contract per user requirement:
-    rescue should handle all unexpected cancel/kill/api fault."""
+    rescue should handle all unexpected cancel/kill/api fault.
+
+    Reconcile runs from a FRESH JobStore reading the same DB file — the realistic
+    new-process-after-crash path. (Absorbs the identical test formerly duplicated
+    in test_job_executor.py, which exercised store reconciliation, not the executor;
+    test-arch P3 duplicate consolidation.)"""
     job = await _new_job(store)
     await store.transition(job.job_id, JobStatus.RUNNING)
     # No mark_clean_shutdown → next startup sees shutdown_clean=0.
-    await store.reconcile_on_startup()
-    out = await store.get_job(job.job_id)
+    fresh = JobStore(db_path=str(db_path))
+    await fresh.reconcile_on_startup()
+    out = await fresh.get_job(job.job_id)
     assert out.status == JobStatus.PENDING
     assert out.priority == Priority.URGENT
     assert out.requeue_count == 1

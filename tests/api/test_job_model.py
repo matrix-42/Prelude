@@ -77,9 +77,10 @@ def test_parse_repo_key_rejects_malformed():
         parse_repo_key("only__three__parts")
 
 
-def test_parse_repo_key_rejects_legacy_4part():
-    with pytest.raises(ValueError):
-        parse_repo_key("local__alice__myrepo__en")
+# NOTE: parse_repo_key's legacy-4-part rejection is owned by
+# test_repo_key_branch_aware.py::test_parse_repo_key_rejects_legacy_4part, now
+# parameterized over BOTH the local + github poles (test-arch P3 duplicate
+# consolidation). Removed the single-pole copy here; no pole lost.
 
 
 # ---------------------------------------------------------------------------

@@ -83,11 +83,17 @@ def test_parse_repo_key_handles_5part():
     assert parse_repo_key(key) == ("github", "alice", "myrepo", "en")
 
 
-def test_parse_repo_key_rejects_legacy_4part():
+@pytest.mark.parametrize("key", [
+    "github__alice__myrepo__en",  # github pole
+    "local__alice__myrepo__en",   # local pole (absorbed from test_job_model.py)
+])
+def test_parse_repo_key_rejects_legacy_4part(key):
     """A 4-part branchless key is no longer accepted — it raises so it can
-    never silently alias to a branchless storage path."""
+    never silently alias to a branchless storage path. Both repo-type poles
+    (github + local) are covered here (test-arch P3 duplicate consolidation:
+    absorbs the identical test formerly in test_job_model.py)."""
     with pytest.raises(ValueError):
-        parse_repo_key("github__alice__myrepo__en")
+        parse_repo_key(key)
 
 
 def test_parse_repo_key_malformed_raises():

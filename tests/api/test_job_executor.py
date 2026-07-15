@@ -417,27 +417,11 @@ async def test_shutdown_timeout_still_rescues_inflight(
     assert refreshed.priority == Priority.URGENT
 
 
-async def test_reconcile_rescues_running_after_unclean_shutdown(
-    executor, store, reset_handlers, db_path,
-):
-    """If the previous server died WITHOUT calling shutdown() (kill -9,
-    OOM, panic), shutdown_clean stays false but RUNNING jobs are STILL
-    rescued by reconcile_on_startup — not marked FAILED. The handler's
-    disk-authoritative resume covers the rest."""
-    job = await _new_pending(store)
-    await store.transition(job.job_id, JobStatus.RUNNING)
-
-    # Don't call executor.shutdown() — simulate a hard crash.
-    # shutdown_clean stays false in the DB.
-
-    fresh_store = JobStore(db_path=str(db_path))
-    await fresh_store.reconcile_on_startup()
-    refreshed = await fresh_store.get_job(job.job_id)
-    assert refreshed.status == JobStatus.PENDING
-    assert refreshed.priority == Priority.URGENT
-    assert refreshed.requeue_count == 1
-    # No spurious crash_recovery error string.
-    assert refreshed.error is None
+# NOTE: test_reconcile_rescues_running_after_unclean_shutdown lived here too but
+# only exercised STORE reconciliation via a fresh JobStore (no executor) — the
+# authoritative copy is test_job_store.py::test_reconcile_rescues_running_after_unclean_shutdown
+# (now reconciling from a fresh store on disk). Removed here per test-arch P3
+# duplicate consolidation; no assertion pole lost.
 
 
 async def test_reconcile_poison_pill_after_too_many_resumes(

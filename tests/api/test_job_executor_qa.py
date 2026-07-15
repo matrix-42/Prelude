@@ -455,6 +455,7 @@ async def test_run_survives_dequeue_exception(executor, store, reset_handlers,
 # Gap 8: mixed-drain shutdown returns drained=False.
 # ---------------------------------------------------------------------------
 
+@pytest.mark.slow  # ~5.1s: executor partial-drain shutdown with a real drain-timeout wait
 async def test_shutdown_partial_drain_returns_false(executor, store,
                                                     reset_handlers):
     """One fast + one slow handler ⇒ drained=False (all-or-nothing).
