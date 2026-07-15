@@ -92,6 +92,18 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
     const pageId = `${repo}__page-1`;
     const pageContent =
         '# Golden Architecture\n\nThe service reads from the ORDERS queue.\n';
+    const v1Filters = {
+        excluded_dirs: 'node_modules\ndist',
+        excluded_files: '*.test.ts\n*.snap',
+        included_dirs: 'src\napi',
+        included_files: '',
+    };
+    const v2Filters = {
+        excluded_dirs: 'node_modules\nbuild',
+        excluded_files: '*.spec.ts',
+        included_dirs: 'src',
+        included_files: '*.py',
+    };
 
     const repoViewURL = () =>
         `${stack.frontendURL}/${owner}/${repo}` +
@@ -109,6 +121,15 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
     async function countJobs(jobType: string, status: string): Promise<number> {
         return (await listJobs())
             .filter((j) => j.job_type === jobType && j.status === status).length;
+    }
+
+    async function serverFileFilters(): Promise<Record<string, string | null> | null> {
+        const r = await fetch(
+            `${stack.backendURL}/api/wiki_cache?owner=${owner}&repo=${repo}` +
+            `&repo_type=local&language=${language}&branch=${branchName}`,
+        );
+        expect(r.ok).toBe(true);
+        return (await r.json())?.file_filters ?? null;
     }
 
     /**
@@ -201,8 +222,12 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         await expect(page.getByTestId('add-context-branch')).toBeEnabled();
         await expect(page.getByTestId('add-context-subfolder')).toBeEnabled();
 
-        // Fill excluded dirs + guidance, then generate.
-        await page.getByTestId('add-context-excluded-dirs').fill('node_modules');
+        // Fill all four filters, deliberately leaving included_files empty,
+        // plus guidance, then generate.
+        await page.getByTestId('add-context-excluded-dirs').fill(v1Filters.excluded_dirs);
+        await page.getByTestId('add-context-excluded-files').fill(v1Filters.excluded_files);
+        await page.getByTestId('add-context-included-dirs').fill(v1Filters.included_dirs);
+        await page.getByTestId('add-context-included-files').fill(v1Filters.included_files);
         await page.getByTestId('add-context-guidance').fill('Golden guidance v1');
         await page.getByTestId('add-context-generate').click();
 
@@ -254,6 +279,7 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         // product's own storage writer, then reload the repo page (URL
         // without onboard=1; the canonicalize effect re-adds ?branch=).
         await seedWikiPages();
+        expect(await serverFileFilters()).toEqual(v1Filters);
         await page.goto(repoViewURL());
         // U1 (2026-07-13): on a repo page the sidebar is in CONTEXT MODE and
         // the top-nav is squeezed out — assert the shell via the sidebar root.
@@ -279,7 +305,7 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         await expect(genRow).toBeVisible({ timeout: 15_000 });
         await expect(genRow).toContainText(/completed/i);
 
-        // Reopen the modal: guidance + excluded dirs persisted; branch and
+        // Reopen the modal: guidance + all four filters persisted; branch and
         // subfolder are now DISABLED (isRegen identity lock).
         await page.goto(repoViewURL());
         await page.waitForURL(/[?&]branch=/, { timeout: 30_000 });
@@ -292,7 +318,10 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         // section no longer touches this modal since the /new rewrite).
         const guidanceBox = page.getByPlaceholder(/Describe this repo for the LLM/);
         await expect(guidanceBox).toHaveValue('Golden guidance v1');
-        await expect(page.locator('#gen-excl-dirs')).toHaveValue('node_modules');
+        await expect(page.locator('#gen-excl-dirs')).toHaveValue(v1Filters.excluded_dirs);
+        await expect(page.locator('#gen-excl-files')).toHaveValue(v1Filters.excluded_files);
+        await expect(page.locator('#gen-incl-dirs')).toHaveValue(v1Filters.included_dirs);
+        await expect(page.locator('#gen-incl-files')).toHaveValue('');
         await expect(page.locator('#gen-branch')).toBeDisabled();
         await expect(page.locator('#gen-branch')).toHaveValue(branchName);
         await expect(page.getByTestId('gen-subfolder')).toBeDisabled();
@@ -300,10 +329,15 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         // ================================================================
         // ---- 2. REGENERATE (golden flow #2)
         // ================================================================
-        // In the reopened modal: new guidance, confirm (label Regenerate).
+        // In the reopened modal: edit every filter and guidance, then confirm
+        // (label Regenerate). included_files covers the empty -> set pole.
         // The regen path force-rebuilds (purges the wiki dir) and creates a
         // SECOND GENERATE_WIKI job.
         await expect(page.getByTestId('generation-confirm')).toHaveText('Regenerate');
+        await page.locator('#gen-excl-dirs').fill(v2Filters.excluded_dirs);
+        await page.locator('#gen-excl-files').fill(v2Filters.excluded_files);
+        await page.locator('#gen-incl-dirs').fill(v2Filters.included_dirs);
+        await page.locator('#gen-incl-files').fill(v2Filters.included_files);
         await guidanceBox.fill('Golden guidance v2');
         const completedBefore = await countJobs('GENERATE_WIKI', 'COMPLETED');
         await page.getByTestId('generation-confirm').click();
@@ -333,6 +367,11 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         await page.getByTestId('generation-modal-button').click();
         await expect(page.getByTestId('generation-modal')).toBeVisible();
         await expect(guidanceBox).toHaveValue('Golden guidance v2');
+        await expect(page.locator('#gen-excl-dirs')).toHaveValue(v2Filters.excluded_dirs);
+        await expect(page.locator('#gen-excl-files')).toHaveValue(v2Filters.excluded_files);
+        await expect(page.locator('#gen-incl-dirs')).toHaveValue(v2Filters.included_dirs);
+        await expect(page.locator('#gen-incl-files')).toHaveValue(v2Filters.included_files);
+        expect(await serverFileFilters()).toEqual(v2Filters);
         await page.getByRole('button', { name: 'Cancel' }).click();
         await expect(page.getByTestId('generation-modal')).toHaveCount(0);
 

@@ -771,15 +771,28 @@ async def test_file_filters_round_trip_branch_aware(stack, tmp_path):
     client = stack["client"]
     repo = _make_two_branch_repo(tmp_path)
 
-    # Generate + save distinct filters for each branch.
-    for branch, dirs in [("main", "vendor\nnode_modules"),
-                         ("release/7.6", "build\n.next")]:
+    # Generate + save distinct filters for each branch.  Main deliberately
+    # leaves included_files empty to cover the empty-string round-trip pole.
+    filters_by_branch = {
+        "main": {
+            "excluded_dirs": "node_modules\ndist",
+            "excluded_files": "*.test.ts\n*.snap",
+            "included_dirs": "src\napi",
+            "included_files": "",
+        },
+        "release/7.6": {
+            "excluded_dirs": "node_modules\nbuild",
+            "excluded_files": "*.spec.ts",
+            "included_dirs": "src",
+            "included_files": "*.py",
+        },
+    }
+    for branch, filters in filters_by_branch.items():
         r = await client.post("/api/wiki/generate", json={
             "owner": "alice", "repo": "fixture-repo", "repo_type": "local",
             "language": "en", "provider": "claude-code-subscription",
             "local_path": str(repo), "branch": branch,
-            "excluded_dirs": dirs,
-            "excluded_files": "*.log",
+            **filters,
         })
         assert r.status_code == 200, r.text
         await _wait_status(client, r.json()["job_id"], {"completed"})
@@ -799,8 +812,10 @@ async def test_file_filters_round_trip_branch_aware(stack, tmp_path):
     assert body_main is not None and body_76 is not None
     ff_main = body_main.get("file_filters") or {}
     ff_76 = body_76.get("file_filters") or {}
-    assert ff_main.get("excluded_dirs") == "vendor\nnode_modules", ff_main
-    assert ff_76.get("excluded_dirs") == "build\n.next", ff_76
+    assert ff_main == filters_by_branch["main"], ff_main
+    assert ff_76 == filters_by_branch["release/7.6"], ff_76
+    assert "included_files" in ff_main
+    assert ff_main["included_files"] == ""
     # Cross-leak guard: main's filters are NOT 7.6's.
     assert ff_main.get("excluded_dirs") != ff_76.get("excluded_dirs")
 

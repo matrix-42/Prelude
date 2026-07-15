@@ -141,6 +141,24 @@ describe('GenerationModal — token save section (D5)', () => {
 
 // ─── (c) handleGenerate: flush filters + submit the DOM token value ──────────
 describe('GenerationModal — handleGenerate', () => {
+  it('prefills all four filter inputs from props, including an empty value', () => {
+    render(
+      <GenerationModal
+        {...makeProps({
+          excludedDirs: 'node_modules\ndist',
+          excludedFiles: '*.test.ts\n*.snap',
+          includedDirs: 'src\napi',
+          includedFiles: '',
+        })}
+      />,
+    );
+
+    expect(document.querySelector('#gen-excl-dirs')).toHaveValue('node_modules\ndist');
+    expect(document.querySelector('#gen-excl-files')).toHaveValue('*.test.ts\n*.snap');
+    expect(document.querySelector('#gen-incl-dirs')).toHaveValue('src\napi');
+    expect(document.querySelector('#gen-incl-files')).toHaveValue('');
+  });
+
   it('calls onGenerate with the typed (uncontrolled) token and the flushed filters', async () => {
     const onGenerate = vi.fn();
     const user = userEvent.setup();
@@ -163,6 +181,42 @@ describe('GenerationModal — handleGenerate', () => {
     expect(filters).toEqual({
       excludedDirs: 'node_modules', excludedFiles: '*.test.ts',
       includedDirs: 'src', includedFiles: '*.ts',
+    });
+  });
+
+  it('flushes all four edited filters, including empty-to-set and set-to-empty changes', async () => {
+    const onGenerate = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <GenerationModal
+        {...makeProps({
+          onGenerate,
+          excludedDirs: 'node_modules\ndist',
+          excludedFiles: '*.test.ts\n*.snap',
+          includedDirs: 'src\napi',
+          includedFiles: '',
+        })}
+      />,
+    );
+
+    const excludedDirs = document.querySelector('#gen-excl-dirs') as HTMLTextAreaElement;
+    const excludedFiles = document.querySelector('#gen-excl-files') as HTMLTextAreaElement;
+    const includedDirs = document.querySelector('#gen-incl-dirs') as HTMLTextAreaElement;
+    const includedFiles = document.querySelector('#gen-incl-files') as HTMLTextAreaElement;
+    await user.clear(excludedDirs);
+    await user.type(excludedDirs, 'node_modules\nbuild');
+    await user.clear(excludedFiles); // set -> empty
+    await user.clear(includedDirs);
+    await user.type(includedDirs, 'src');
+    await user.type(includedFiles, '*.py'); // empty -> set
+    await user.click(screen.getByTestId('generation-confirm'));
+
+    expect(onGenerate).toHaveBeenCalledTimes(1);
+    expect(onGenerate).toHaveBeenCalledWith(undefined, {
+      excludedDirs: 'node_modules\nbuild',
+      excludedFiles: '',
+      includedDirs: 'src',
+      includedFiles: '*.py',
     });
   });
 
