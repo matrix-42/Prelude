@@ -14,9 +14,10 @@
  * request no handler claimed reaches the catch-all:
  *   - GET/HEAD/OPTIONS fall through to the shared backend (harmless + idempotent;
  *     some specs deliberately let reads like /api/auth/status hit the backend).
- *   - a MUTATING call (POST/PUT/DELETE/PATCH) is RECORDED and fails the test at
- *     teardown — it means a new backend call slipped past the in-browser stubs
- *     and would silently mutate shared state.
+ *   - a MUTATING call (POST/PUT/DELETE/PATCH) is ABORTED (truly fail-closed — the
+ *     write never reaches the shared backend, so it can't pollute state for a
+ *     later test in the same worker) AND recorded, so the test also fails at
+ *     teardown pointing at the offending call.
  *
  * A spec that INTENTIONALLY exercises a real non-GET endpoint that does not
  * mutate persistent state (e.g. POST /api/branch/canonical — a pure branch
@@ -48,7 +49,13 @@ export const test = base.extend<{ allowFallthrough: Array<{ method: string; path
             const path = new URL(req.url()).pathname;
             const mutating = m !== 'GET' && m !== 'HEAD' && m !== 'OPTIONS';
             const allowed = allowFallthrough.some((a) => a.method === m && a.path === path);
-            if (mutating && !allowed) unexpected.push(`${m} ${path}`);
+            if (mutating && !allowed) {
+                // Fail CLOSED: block the write so it can't mutate the shared
+                // backend, and record it so teardown fails naming the call.
+                unexpected.push(`${m} ${path}`);
+                await route.abort();
+                return;
+            }
             await route.fallback();
         });
         await run(page);

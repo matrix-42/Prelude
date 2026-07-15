@@ -27,7 +27,12 @@ export default defineConfig<object, { stackConfig: StackConfig }>({
     workers: 3,
     reporter: [['list'], ['html', { open: 'never', outputFolder: '../playwright-report' }]],
     use: {
-        baseURL: process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:3000',
+        // NO default baseURL. Specs navigate to their own `stack.frontendURL`
+        // (an ephemeral per-project port); a stray relative `page.goto('/x')`
+        // must FAIL LOUDLY rather than silently resolve against a developer's
+        // :3000 dev stack (test-arch: the gate must never touch dev-owned ports).
+        // Set PLAYWRIGHT_BASE_URL explicitly only for ad-hoc manual runs.
+        baseURL: process.env.PLAYWRIGHT_BASE_URL || undefined,
         trace: 'retain-on-failure',
         video: 'retain-on-failure',
     },

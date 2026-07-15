@@ -60,16 +60,16 @@ cd api && uv run pytest ../tests/api/test_job_store.py::test_name -x
 cd api && uv run pytest -m unit          # filter by marker
 ```
 
-Test markers (`pytest.ini`): `unit` (pure functions), `api` (in-process FastAPI), `integration` (executor + store + scheduler), `real_llm` (opt out of the disarmed-LLM autouse fixture to run real `wiki_llm.call_llm` against a stubbed `subprocess.Popen`). By default LLM calls are disarmed in tests — opt in explicitly with `real_llm`. Test files ending `_qa.py` are the higher-level scenario suites; the conftest under `tests/api/` holds shared fixtures.
+Test markers: `unit` (pure functions), `api` (in-process FastAPI), `integration` (executor + store + scheduler), `real_llm` (opt out of the disarmed-LLM autouse fixture to run real `wiki_llm.call_llm` against a stubbed `subprocess.Popen`), `slow` (crosses a real subprocess/git/shell/timeout boundary, >~4s — triage only, NOT excluded from the gate). By default LLM calls are disarmed in tests — opt in explicitly with `real_llm`. Note `unit`/`api`/`integration` are descriptive, **not** mutually-exclusive execution tiers (some tests carry both `unit`+`api`). The pytest config lives in BOTH `pytest.ini` (root-dir runs) and `api/pyproject.toml` (the gate runs from `api/`); they are kept equivalent and a drift guard (`tests/api/test_pytest_config_sync.py`) fails if they diverge. Test files ending `_qa.py` are the higher-level scenario suites; the conftest under `tests/api/` holds shared fixtures.
 
 ## Testing tiers — when to run what
 
-Five tiers, cheap → expensive. Playwright specs split by filename: `*.golden.spec.ts` = golden tier (real backend spawned per spec via `tests/e2e/fixtures/server.ts`, LLM replaced by the `PRELUDE_TEST_HANDLER=instant_complete` stub — golden runs never consume LLM quota); everything else = fast tier (every backend route intercepted in-browser, fully deterministic).
+Five tiers, cheap → expensive. Playwright specs split by filename: `*.golden.spec.ts` = golden tier (real backend spawned via `tests/e2e/fixtures/server.ts`, LLM replaced by the `PRELUDE_TEST_HANDLER=instant_complete` stub — golden never consumes LLM quota); everything else = fast tier. The fast tier is partitioned by backend behavior into worker-scoped **projects** (`fast-instant`, `fast-idempotency`, `fast-drawer`, `fast-stats`, `fast-quota`) that each start ONE shared stack (not one per spec, via `tests/e2e/fixtures/test.ts`); the six fully route-intercepted specs share `fast-instant` (+ a fail-closed API guard in `fixtures/routed.ts`), the rest run against a real stubbed backend. Each project pins `workers:1` and the global cap is `workers:3`, so the projects run concurrently on distinct ephemeral ports + tmp HOMEs — the gate never touches a developer's `:3000`.
 
 1. **pytest unit** (`-m unit`, seconds) — pure functions.
-2. **pytest full** (`make test-api`, ~3.5 min) — whole backend: in-process API contracts + executor/store/scheduler integration.
-3. **Playwright fast** (`make test-e2e-fast`) — UI contracts: modals, request bodies, banners, error rendering.
-4. **Playwright golden** (`make test-e2e-golden`) — the five golden flows end-to-end on a real backend: onboard via home form + Generate Context modal, regenerate, STALE_UPDATE from a real commit, conflict report + reconcile, skill package; plus delete-cascade cleanup.
+2. **pytest full** (`make test-api`, ~60–65s with `-n4 --dist loadgroup` + a pinned serial group) — whole backend: in-process API contracts + executor/store/scheduler integration.
+3. **Playwright fast** (`make test-e2e-fast` → `--project='fast-*'`, ~106s) — UI contracts (modals, request bodies, banners, error rendering) across the 5 worker-scoped projects.
+4. **Playwright golden** (`make test-e2e-golden`, ~30s) — ONE authoritative end-to-end journey (`golden_flow.golden.spec.ts`) on a real backend: onboard via home form + Generate Context modal, regenerate (force_rebuild), STALE_UPDATE from a real commit, conflict report + reconcile, skill package, and the filter+guidance edit/persist/regenerate round-trip; plus delete-cascade cleanup.
 5. **Container e2e** (Jenkins-built image, deployed container) — release path only; catches packaging/clean-checkout/proxy/volume issues no local tier can.
 
 When to run (applies on any machine):
