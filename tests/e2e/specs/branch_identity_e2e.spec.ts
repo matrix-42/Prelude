@@ -31,9 +31,9 @@ import { type Stack } from '../fixtures/server';
 let stack: Stack;
 
 // This spec exercises the REAL POST /api/branch/canonical (a pure branch
-// resolve — no persistent writes) rather than stubbing it, so exempt it from
-// the fail-closed mutation guard.
-test.use({ allowFallthrough: ['/api/branch/canonical'] });
+// resolve — no persistent writes) rather than stubbing it, so exempt exactly
+// that method+path from the fail-closed mutation guard.
+test.use({ allowFallthrough: [{ method: 'POST', path: '/api/branch/canonical' }] });
 
 test.beforeAll(async ({ stack: s }) => {
     stack = s;

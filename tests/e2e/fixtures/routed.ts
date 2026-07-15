@@ -20,8 +20,10 @@
  *
  * A spec that INTENTIONALLY exercises a real non-GET endpoint that does not
  * mutate persistent state (e.g. POST /api/branch/canonical — a pure branch
- * resolve) declares it via `test.use({ allowFallthrough: ['/api/branch/canonical'] })`;
- * matched paths are exempt from the mutation assertion.
+ * resolve) declares it via
+ * `test.use({ allowFallthrough: [{ method: 'POST', path: '/api/branch/canonical' }] })`.
+ * Exemptions match on EXACT method + EXACT pathname (not a substring), so a future
+ * `POST /api/branch/canonical/cache` or `DELETE /api/branch/canonical` is still caught.
  *
  * Specs must use `route.fallback()` (not `route.continue()`) for request shapes
  * they don't explicitly handle, so those reach this guard instead of bypassing
@@ -30,9 +32,10 @@
 import { test as base, expect } from './test';
 import type { Route } from '@playwright/test';
 
-export const test = base.extend<{ allowFallthrough: string[] }>({
-    // Path substrings whose non-GET fallthrough is a known-safe resolve, not a
-    // state mutation. Override per spec with test.use({ allowFallthrough: [...] }).
+export const test = base.extend<{ allowFallthrough: Array<{ method: string; path: string }> }>({
+    // Exact {method, pathname} pairs whose non-GET fallthrough is a known-safe
+    // resolve, not a state mutation. Override per spec with
+    // test.use({ allowFallthrough: [{ method: 'POST', path: '/api/...' }] }).
     allowFallthrough: [[], { option: true }],
 
     // `run` is Playwright's fixture-use callback (passed positionally); it is
@@ -44,7 +47,7 @@ export const test = base.extend<{ allowFallthrough: string[] }>({
             const m = req.method();
             const path = new URL(req.url()).pathname;
             const mutating = m !== 'GET' && m !== 'HEAD' && m !== 'OPTIONS';
-            const allowed = allowFallthrough.some((p) => path.includes(p));
+            const allowed = allowFallthrough.some((a) => a.method === m && a.path === path);
             if (mutating && !allowed) unexpected.push(`${m} ${path}`);
             await route.fallback();
         });
