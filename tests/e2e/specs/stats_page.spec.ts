@@ -8,9 +8,9 @@
  * Seeds two interactions through the REAL intake API, then walks every tab,
  * the interaction drawer, and URL tab persistence.
  */
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../fixtures/test';
 import { randomUUID } from 'crypto';
-import { startStack, type Stack } from '../fixtures/server';
+import { type Stack } from '../fixtures/server';
 
 let stack: Stack;
 
@@ -69,15 +69,14 @@ async function seedInteraction(base: string, question: string,
     return iid;
 }
 
-test.beforeAll(async () => {
-    stack = await startStack({ env: { PRELUDE_DIAG_TOKEN: 'e2estats' } });
+// Dedicated worker stack (fast-stats project) with PRELUDE_DIAG_TOKEN; asserts
+// EXACTLY two seeded interactions, so it must own a fresh backend (not shared).
+test.beforeAll(async ({ stack: s }) => {
+    stack = s;
     await seedInteraction(stack.backendURL, Q1, 'completed',
         'Tax comes from the TaxService rate table.');
     await seedInteraction(stack.backendURL, Q2, 'conflict_found',
         'RefundService, but the wiki disagrees with source.');
-});
-test.afterAll(async () => {
-    if (stack) await stack.stop();
 });
 
 test.describe('/stats — statistics dashboard', () => {

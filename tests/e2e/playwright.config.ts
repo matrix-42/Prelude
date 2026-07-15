@@ -37,10 +37,16 @@ export default defineConfig<object, { stackConfig: StackConfig }>({
     //                   import the base fixtures/test and share the SAME worker
     //                   `stack` (routed extends test). One cold `next dev` compile
     //                   for the whole group.
-    //   - fast-legacy:  the not-yet-migrated fast specs (idempotency_modal,
-    //                   job_detail_drawer, quota_banner, stats_page) — still the
-    //                   per-spec beforeAll/startStack model. Migrated to their own
-    //                   behavior-specific worker stacks in step 4.
+    //   - fast-idempotency / fast-drawer: one spec each on a dedicated
+    //                   slow_running worker stack (they need an ACTIVE long job and
+    //                   accumulate job state, so they are never shared).
+    //   - fast-stats:   stats_page on its own stack (PRELUDE_DIAG_TOKEN env, asserts
+    //                   exactly two seeded interactions → needs a fresh backend).
+    //   - fast-quota:   quota_banner only — still the per-spec startStack model (it
+    //                   drives quota_state directly + uses two stubs across its two
+    //                   describe blocks, so it keeps its own stacks). Splitting it is
+    //                   a later optimization (docs/DEAD_CODE_TO_CLEAN.md).
+    //   Separate projects (each workers:1) let the global cap run them CONCURRENTLY.
     //   - golden:       *.golden.spec.ts only (full-lifecycle, real backend + LLM
     //                   stub; `make test-e2e-golden`).
     projects: [
@@ -67,20 +73,41 @@ export default defineConfig<object, { stackConfig: StackConfig }>({
             },
         },
         {
-            name: 'fast-legacy',
+            name: 'fast-idempotency',
             workers: 1,
-            testIgnore: [
-                '**/*.golden.spec.ts',
-                '**/branch_identity_e2e.spec.ts',
-                '**/branch_identity_home.spec.ts',
-                '**/branch_identity_phase0.spec.ts',
-                '**/branch_identity_phase2.spec.ts',
-                '**/guidance_regression.spec.ts',
-                '**/token_expiry_ui.spec.ts',
-                '**/_smoke.spec.ts',
-                '**/jobs_page.spec.ts',
-                '**/settings_toggle.spec.ts',
-            ],
+            testMatch: '**/idempotency_modal.spec.ts',
+            use: {
+                ...devices['Desktop Chrome'],
+                stackConfig: { opts: { stub: 'slow_running' }, distKey: 'fast-idempotency' },
+            },
+        },
+        {
+            name: 'fast-drawer',
+            workers: 1,
+            testMatch: '**/job_detail_drawer.spec.ts',
+            use: {
+                ...devices['Desktop Chrome'],
+                stackConfig: { opts: { stub: 'slow_running' }, distKey: 'fast-drawer' },
+            },
+        },
+        {
+            name: 'fast-stats',
+            workers: 1,
+            testMatch: '**/stats_page.spec.ts',
+            use: {
+                ...devices['Desktop Chrome'],
+                stackConfig: {
+                    opts: { env: { PRELUDE_DIAG_TOKEN: 'e2estats' } },
+                    distKey: 'fast-stats',
+                },
+            },
+        },
+        {
+            // quota_banner still uses per-spec startStack (two stubs across its two
+            // describe blocks); it does not consume stackConfig.
+            name: 'fast-quota',
+            workers: 1,
+            testMatch: '**/quota_banner.spec.ts',
             use: { ...devices['Desktop Chrome'] },
         },
         {

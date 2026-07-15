@@ -12,16 +12,16 @@
  * tests/api/test_idempotency_http_qa.py. This spec adds the
  * UI-side contract: the modal renders with correct testids when shown.
  */
-import { test, expect, type Page, type Route } from '@playwright/test';
-import { startStack, type Stack } from '../fixtures/server';
+import { type Page, type Route } from '@playwright/test';
+import { test, expect } from '../fixtures/test';
+import { type Stack } from '../fixtures/server';
 
+// Dedicated slow_running worker stack (fast-idempotency project): its real-backend
+// tests need an active long job, so it is NOT shared with other specs.
 let stack: Stack;
 
-test.beforeAll(async () => {
-    stack = await startStack({ stub: 'slow_running' });
-});
-test.afterAll(async () => {
-    if (stack) await stack.stop();
+test.beforeAll(async ({ stack: s }) => {
+    stack = s;
 });
 
 const PARAMS = {

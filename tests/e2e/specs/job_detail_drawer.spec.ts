@@ -4,16 +4,15 @@
  * Stack: backend (PRELUDE_TEST_HANDLER=slow_running so jobs stay RUNNING
  * long enough to inspect) + Next.js dev.
  */
-import { test, expect } from '@playwright/test';
-import { startStack, type Stack } from '../fixtures/server';
+import { test, expect } from '../fixtures/test';
+import { type Stack } from '../fixtures/server';
 
+// Dedicated slow_running worker stack (fast-drawer project): accumulates active
+// slow jobs + uses .first()/action state, so it is NOT shared with other specs.
 let stack: Stack;
 
-test.beforeAll(async () => {
-    stack = await startStack({ stub: 'slow_running' });
-});
-test.afterAll(async () => {
-    if (stack) await stack.stop();
+test.beforeAll(async ({ stack: s }) => {
+    stack = s;
 });
 
 async function seedJob(backendURL: string, repo = 'd-test'): Promise<string> {
