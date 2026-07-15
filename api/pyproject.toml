@@ -32,6 +32,13 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["api"]
 
+# AUTHORITATIVE pytest config for the release gate: the gate + Makefile run
+# `cd api && uv run pytest`, so pytest reads THIS file (rootdir=api/, testpaths
+# relative to it). The repo-root ../pytest.ini is kept BYTE-FOR-BYTE equivalent
+# for root-dir runs (pytest's `testpaths` is only honoured when cwd==rootdir, so
+# neither file can serve both dirs alone). test-arch Phase 3 P2: keep the two in
+# sync — same markers, same --strict-markers — a drift guard test enforces it
+# (tests/api/test_pytest_config_sync.py).
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["../tests/api"]
