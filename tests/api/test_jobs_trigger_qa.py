@@ -71,6 +71,49 @@ async def lifespan_client(monkeypatch):
     jobs_pkg.JOB_HANDLERS.update(snapshot)
 
 
+@pytest.fixture
+async def noexec(app):
+    """(client, store) with app.state.store wired but NO lifespan/executor.
+
+    The trigger endpoint derives params + create_job's them synchronously and
+    touches only the store (no executor). Running the live executor (as
+    `lifespan_client` does) makes it RACE the manually-seeded "history" jobs —
+    it dequeues the PENDING seed and either runs its handler (param race) or
+    collides with the test's own PENDING->RUNNING transition
+    (`InvalidTransitionError: RUNNING -> RUNNING`). That race is why these two
+    param-derivation tests were skipped. Without the executor the seed stays
+    inert data and we assert the TRIGGERED job's derived params straight from
+    the store — deterministic, and the same params the executor would have run.
+    """
+    import httpx
+    from api import jobs as jobs_pkg
+    from api.job_store import JobStore
+
+    # The trigger endpoint 400s unless a handler is REGISTERED for the job type
+    # (JOB_HANDLERS is populated by import side-effects, which a sibling
+    # lifespan_client test's snapshot/restore can leave depleted — the re-import
+    # in the endpoint is a cached no-op and won't re-register). Register inert
+    # no-op handlers ourselves so the check passes; no executor ever runs them.
+    # Snapshot + restore so we don't pollute other tests.
+    snapshot = dict(jobs_pkg.JOB_HANDLERS)
+
+    async def _noop(_job, _store):
+        return
+    jobs_pkg.JOB_HANDLERS[JobType.STALE_UPDATE] = _noop
+    jobs_pkg.JOB_HANDLERS[JobType.GENERATE_WIKI] = _noop
+
+    store = JobStore()  # per-test tmp PRELUDE_DB_PATH (conftest _isolate_env)
+    app.state.store = store
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport,
+                                     base_url="http://testserver") as c:
+            yield {"client": c, "store": store}
+    finally:
+        jobs_pkg.JOB_HANDLERS.clear()
+        jobs_pkg.JOB_HANDLERS.update(snapshot)
+
+
 def _install(app, fn):
     from api import jobs as jobs_pkg
     jobs_pkg.JOB_HANDLERS[JobType.GENERATE_WIKI] = fn
@@ -130,37 +173,22 @@ async def test_body_params_override_saved_schedule_params(lifespan_client):
 # Schedule > history (middle of precedence).
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skip(
-    reason="hangs in the lifespan teardown — needs IMPL repro to "
-           "determine if the test setup is racing or the precedence "
-           "implementation is iffy at this tier"
-)
-async def test_schedule_params_override_history(lifespan_client):
+async def test_schedule_params_override_history(noexec):
     """History has custom_guidance="from-history"; a schedule has
     custom_guidance="from-schedule". Trigger with no body params →
     schedule should win over history.
     """
-    client = lifespan_client["client"]
-    app = lifespan_client["app"]
-    store = app.state.store
+    store = noexec["store"]
+    client = noexec["client"]
 
-    captured: dict = {}
-    proceed = asyncio.Event()
-
-    async def stub(_job, _store):
-        captured["params"] = _job.params_dict()
-        await proceed.wait()
-    _install(app, stub)
-
-    # Seed history first.
+    # Seed history (a prior GENERATE_WIKI job) — inert data for derivation.
     await store.create_job(
         job_type=JobType.GENERATE_WIKI, repo_key=REPO_KEY,
         trigger=TriggerType.MANUAL, priority=Priority.HIGH,
         provider=PROVIDER,
         params={**PARAMS_BASE, "custom_guidance": "from-history"},
     )
-
-    # Then seed schedule with different custom_guidance.
+    # Then seed a schedule with different custom_guidance.
     await store.upsert_schedule(
         job_type=JobType.STALE_UPDATE, repo_key=REPO_KEY,
         cron="0 2 * * *",
@@ -171,13 +199,13 @@ async def test_schedule_params_override_history(lifespan_client):
     resp = await client.post(
         "/api/jobs/trigger/STALE_UPDATE", json={"repo_key": REPO_KEY},
     )
-    assert resp.status_code == 200
+    assert resp.status_code == 200, resp.text
 
-    await _wait_captured(captured)
-    assert captured["params"]["custom_guidance"] == "from-schedule", (
-        f"history leaked through schedule; got {captured['params']}"
+    # The triggered job carries the DERIVED params; schedule must win.
+    job = await store.get_job(resp.json()["job_id"])
+    assert job.params_dict()["custom_guidance"] == "from-schedule", (
+        f"history leaked through schedule; got {job.params_dict()}"
     )
-    proceed.set()
 
 
 # ---------------------------------------------------------------------------
@@ -276,30 +304,18 @@ async def test_no_history_no_schedule_only_repo_key_still_runs(lifespan_client):
 # FAILED history is still usable.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.skip(reason=(
-    "Pre-existing cross-test state-leak flake (`InvalidTransitionError: "
-    "RUNNING -> RUNNING`). Confirmed by Phase 2 subagent — happens in full-"
-    "suite ordering regardless of Phase 2/3 changes. Re-enable after fixing "
-    "the lifespan_client fixture's cross-test isolation (separate ticket)."
-))
-async def test_failed_history_still_used_for_param_derivation(lifespan_client):
+async def test_failed_history_still_used_for_param_derivation(noexec):
     """A previous run that ended in FAILED is still the most-recent
     record of "what the user wanted to run with". The trigger should
     use its params for the next attempt — otherwise repeated Run-now
     after a failure regresses to defaults.
     """
-    client = lifespan_client["client"]
-    app = lifespan_client["app"]
-    store = app.state.store
+    store = noexec["store"]
+    client = noexec["client"]
 
-    captured: dict = {}
-    proceed = asyncio.Event()
-
-    async def stub(_job, _store):
-        captured["params"] = _job.params_dict()
-        await proceed.wait()
-    _install(app, stub)
-
+    # Seed a prior run that ended FAILED. No executor is running, so the
+    # PENDING->RUNNING->FAILED transitions are deterministic (nothing races the
+    # RUNNING claim — the original flake).
     failed = await store.create_job(
         job_type=JobType.GENERATE_WIKI, repo_key=REPO_KEY,
         trigger=TriggerType.MANUAL, priority=Priority.HIGH,
@@ -313,11 +329,11 @@ async def test_failed_history_still_used_for_param_derivation(lifespan_client):
     resp = await client.post(
         "/api/jobs/trigger/STALE_UPDATE", json={"repo_key": REPO_KEY},
     )
-    assert resp.status_code == 200
+    assert resp.status_code == 200, resp.text
 
-    await _wait_captured(captured)
-    assert captured["params"]["custom_guidance"] == "from-failed-job", (
+    # The FAILED run's params must still flow into the newly triggered job.
+    job = await store.get_job(resp.json()["job_id"])
+    assert job.params_dict()["custom_guidance"] == "from-failed-job", (
         "FAILED history was skipped for param derivation; users would "
         "lose their custom_guidance after one failure"
     )
-    proceed.set()

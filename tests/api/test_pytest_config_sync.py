@@ -9,7 +9,7 @@ hazard the review flagged. Keep them equivalent instead of relying on memory.
 """
 import configparser
 import os
-import re
+import shlex
 import tomllib
 
 import pytest
@@ -29,10 +29,15 @@ def _root_config():
     cp.read(_PYTEST_INI)
     sect = cp["pytest"]
     markers = [m for m in sect.get("markers", "").splitlines() if m.strip()]
+    # testpaths in an .ini is whitespace/newline-separated; resolve each to an
+    # absolute path relative to the config's dir (repo root).
+    tp = [os.path.normpath(os.path.join(_REPO_ROOT, p))
+          for p in sect.get("testpaths", "").split()]
     return {
         "asyncio_mode": sect.get("asyncio_mode", ""),
-        "strict_markers": "--strict-markers" in sect.get("addopts", ""),
+        "addopts": sorted(shlex.split(sect.get("addopts", ""))),
         "markers": _marker_names(markers),
+        "testpaths": sorted(tp),
     }
 
 
@@ -40,15 +45,28 @@ def _api_config():
     with open(_API_PYPROJECT, "rb") as fh:
         data = tomllib.load(fh)
     opts = data["tool"]["pytest"]["ini_options"]
+    raw_tp = opts.get("testpaths", [])
+    assert isinstance(raw_tp, list) and raw_tp, (
+        f"api/pyproject.toml testpaths must be a non-empty list, got {raw_tp!r}"
+    )
+    # Each entry is relative to api/pyproject.toml's dir (the api/ dir).
+    tp = [os.path.normpath(os.path.join(_REPO_ROOT, "api", p)) for p in raw_tp]
+    addopts = opts.get("addopts", "")
     return {
         "asyncio_mode": opts.get("asyncio_mode", ""),
-        "strict_markers": "--strict-markers" in opts.get("addopts", ""),
+        "addopts": sorted(shlex.split(addopts if isinstance(addopts, str)
+                                      else " ".join(addopts))),
         "markers": _marker_names(opts.get("markers", [])),
+        "testpaths": sorted(tp),
     }
 
 
 @pytest.mark.unit
 def test_pytest_configs_are_equivalent():
+    """Every selection-/behaviour-affecting field must match between the two
+    configs, so editing one without the other can't diverge the gate (api/) run
+    from a root-dir run. Compares the FULL addopts token list and ALL testpaths,
+    not just --strict-markers / the first path."""
     root, api = _root_config(), _api_config()
     assert root["markers"] == api["markers"], (
         "pytest.ini and api/pyproject.toml declare different markers — keep them "
@@ -57,23 +75,14 @@ def test_pytest_configs_are_equivalent():
     assert root["asyncio_mode"] == api["asyncio_mode"], (
         "asyncio_mode differs between pytest.ini and api/pyproject.toml"
     )
-    assert root["strict_markers"] and api["strict_markers"], (
-        "both configs must enable --strict-markers so a marker typo fails "
-        f"collection (root={root['strict_markers']}, api={api['strict_markers']})"
+    assert root["addopts"] == api["addopts"], (
+        "addopts differ between the two configs — any behaviour-changing option "
+        f"must be in BOTH.\n  root: {root['addopts']}\n  api:  {api['addopts']}"
     )
-
-
-@pytest.mark.unit
-def test_api_pyproject_has_no_testpaths_drift():
-    """testpaths must point both configs at the same tests/api tree."""
-    cp = configparser.ConfigParser()
-    cp.read(_PYTEST_INI)
-    root_tp = cp["pytest"].get("testpaths", "").strip()
-    with open(_API_PYPROJECT, "rb") as fh:
-        api_tp = tomllib.load(fh)["tool"]["pytest"]["ini_options"].get("testpaths", [])
-    # root "tests/api" (relative to repo root) == api "../tests/api" (relative to api/).
-    root_abs = os.path.normpath(os.path.join(_REPO_ROOT, root_tp))
-    api_abs = os.path.normpath(os.path.join(_REPO_ROOT, "api", api_tp[0]))
-    assert root_abs == api_abs, (
-        f"testpaths resolve to different dirs: root={root_abs} api={api_abs}"
+    assert "--strict-markers" in root["addopts"], (
+        "both configs must enable --strict-markers so a marker typo fails collection"
+    )
+    assert root["testpaths"] == api["testpaths"], (
+        "testpaths resolve to different dir sets — root-dir and api/ runs would "
+        f"select different tests.\n  root: {root['testpaths']}\n  api:  {api['testpaths']}"
     )
