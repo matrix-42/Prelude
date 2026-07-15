@@ -24,7 +24,7 @@
  *     });
  */
 import { spawn, type ChildProcess } from 'child_process';
-import { mkdtempSync } from 'fs';
+import { mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -90,6 +90,25 @@ async function waitForHTTP(url: string, timeoutMs = 30_000): Promise<void> {
 }
 
 /**
+ * Terminate a child AND its whole process group (the child is spawned
+ * `detached`, so it leads its own group). Kills grandchildren too — e.g.
+ * `next dev`'s turbopack workers — so nothing is orphaned/reparented to PID 1.
+ * TERM the group, then KILL it after a grace window. Resolves when the direct
+ * child exits (or immediately if it is already gone). Safe to call twice.
+ */
+function killGroup(p: ChildProcess): Promise<void> {
+    return new Promise((resolve) => {
+        if (!p.pid || p.killed || p.exitCode !== null) return resolve();
+        const pgid = -p.pid; // negative PID = the whole process group
+        p.once('exit', () => resolve());
+        try { process.kill(pgid, 'SIGTERM'); } catch { return resolve(); }
+        setTimeout(() => {
+            try { if (p.exitCode === null) process.kill(pgid, 'SIGKILL'); } catch { /* gone */ }
+        }, 3000);
+    });
+}
+
+/**
  * Spawn backend + frontend on ephemeral ports. Backend runs against a tmp
  * SQLite DB and a tmp wiki cache root so tests don't collide with the
  * developer's real ~/.prelude.
@@ -126,12 +145,19 @@ export async function startStack(opts: StackOpts = {}): Promise<Stack> {
     const backend = spawn(
         'api/.venv/bin/python',
         ['-m', 'api.main', '--port', String(backendPort)],
-        { cwd: REPO_ROOT, env: backendEnv, stdio: ['ignore', 'pipe', 'pipe'] }
+        { cwd: REPO_ROOT, env: backendEnv, stdio: ['ignore', 'pipe', 'pipe'], detached: true }
     );
     backend.stdout?.on('data', (d) => process.stdout.write(`[bk] ${d}`));
     backend.stderr?.on('data', (d) => process.stderr.write(`[bk] ${d}`));
 
-    await waitForHTTP(`http://localhost:${backendPort}/health`, 30_000);
+    try {
+        await waitForHTTP(`http://localhost:${backendPort}/health`, 30_000);
+    } catch (e) {
+        // Startup rollback: don't leak the backend (or the tmp HOME) if health never came up.
+        await killGroup(backend);
+        try { rmSync(tmpHome, { recursive: true, force: true }); } catch { /* best effort */ }
+        throw e;
+    }
 
     // Isolated build dir (see next.config.ts `distDir`): a test's Next dev
     // server must NOT share the developer's `.next` cache, or its random
@@ -151,25 +177,34 @@ export async function startStack(opts: StackOpts = {}): Promise<Stack> {
     const frontend = spawn(
         'npx',
         ['next', 'dev', '--turbopack', '--port', String(frontendPort)],
-        { cwd: REPO_ROOT, env: frontendEnv, stdio: ['ignore', 'pipe', 'pipe'] }
+        { cwd: REPO_ROOT, env: frontendEnv, stdio: ['ignore', 'pipe', 'pipe'], detached: true }
     );
     frontend.stdout?.on('data', (d) => process.stdout.write(`[fe] ${d}`));
     frontend.stderr?.on('data', (d) => process.stderr.write(`[fe] ${d}`));
 
     // Isolated dir = cold turbopack compile on first run; allow generous time.
-    await waitForHTTP(`http://localhost:${frontendPort}`, 120_000);
+    try {
+        await waitForHTTP(`http://localhost:${frontendPort}`, 120_000);
+    } catch (e) {
+        // Startup rollback: tear down BOTH process groups + the tmp HOME so a
+        // frontend that never compiled doesn't leak the backend or the dir.
+        await Promise.all([killGroup(frontend), killGroup(backend)]);
+        try { rmSync(tmpHome, { recursive: true, force: true }); } catch { /* best effort */ }
+        throw e;
+    }
 
+    let stopped = false;
     const stop = async () => {
-        const kill = (p: ChildProcess) =>
-            new Promise<void>((resolve) => {
-                if (p.killed || p.exitCode !== null) return resolve();
-                p.once('exit', () => resolve());
-                p.kill('SIGTERM');
-                setTimeout(() => {
-                    if (p.exitCode === null) p.kill('SIGKILL');
-                }, 3000);
-            });
-        await Promise.all([kill(frontend), kill(backend)]);
+        if (stopped) return; // idempotent: a worker fixture's finally + a spec's afterAll may both call it
+        stopped = true;
+        // Kill whole process GROUPS (turbopack workers, uvicorn children) — not
+        // just the direct npx/python PIDs — so nothing reparents to PID 1.
+        await Promise.all([killGroup(frontend), killGroup(backend)]);
+        // Remove the tmp HOME now the processes holding it are gone — fixes the
+        // accumulating prelude-e2e-* leak (the review found ~1378 left behind).
+        // (Specs that start MULTIPLE stacks in one file but only stop() the last
+        // still leak the earlier ones until they migrate to the worker fixture.)
+        try { rmSync(tmpHome, { recursive: true, force: true }); } catch { /* best effort */ }
     };
 
     return {
