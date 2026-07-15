@@ -553,6 +553,22 @@ test.describe('golden flow: a wiki whole life (onboard -> regen -> stale-update 
         expect(zipBytes.length).toBeGreaterThan(200);
         expect(zipBytes.subarray(0, 2).toString('latin1')).toBe('PK');
 
+        // UI origin-prefill (absorbed from skill_download_origin.spec.ts, which
+        // used the ambient :3000 server — removed). Single-ingress S4: the repo
+        // skill modal prefills the FRONTEND ORIGIN the browser actually reached
+        // and the download href embeds it, so the packaged config.env points
+        // agents back through THIS ingress (never a build-time backend port).
+        const skillOrigin = stack.frontendURL.replace(/\/$/, '');
+        await page.goto(repoViewURL());
+        await page.waitForURL(/[?&]branch=/, { timeout: 30_000 });
+        const skillBtn = page.getByRole('button', { name: /Download Bound Skill/i });
+        await skillBtn.waitFor({ timeout: 20_000 });
+        await skillBtn.click();
+        await expect(page.locator('input[value^="http"]').first()).toHaveValue(skillOrigin);
+        const skillHref = await page.locator('a[href*="skill-package"]').first()
+            .getAttribute('href');
+        expect(skillHref).toContain(encodeURIComponent(skillOrigin));
+
         // ================================================================
         // ---- 6. DELETE + CASCADE (cleanup as a tested feature)
         // ================================================================
