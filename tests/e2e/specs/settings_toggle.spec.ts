@@ -6,23 +6,36 @@
  * and flips aria-checked, and the change persists when the menu is reopened
  * (i.e. the GET reflects the new value). See docs/CONFLICT_FEEDBACK_DESIGN.md.
  */
-import { test, expect } from '@playwright/test';
-import { startStack, type Stack } from '../fixtures/server';
+import { test, expect } from '../fixtures/test';
+import { type Stack } from '../fixtures/server';
 
 test.describe('Auto Correction settings toggle', () => {
+    // Shared instant_complete worker stack (fast-instant project). Real-backend
+    // spec (no route interception) → base fixtures/test (no API guard).
     let stack: Stack;
-    test.beforeAll(async () => {
-        // startStack uses an isolated distDir (.next-e2e-<port>), so the first
-        // run cold-compiles via turbopack — give the hook room beyond the 60s
-        // default or it flakes on a cold cache.
-        test.setTimeout(180_000);
-        stack = await startStack({ stub: 'instant_complete' });
+    test.beforeAll(async ({ stack: s }) => {
+        stack = s;
     });
-    test.afterAll(async () => {
-        if (stack) await stack.stop();
+
+    // The toggle mutates a GLOBAL backend setting; on a shared stack we must
+    // restore it so a later spec never inherits the flipped value.
+    let original: boolean | null = null;
+    test.afterEach(async () => {
+        if (original !== null) {
+            await fetch(`${stack.backendURL}/api/settings/auto-correction`, {
+                method: 'PUT',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ enabled: original }),
+            });
+            original = null;
+        }
     });
 
     test('gear opens panel, toggle PUTs + flips + persists', async ({ page }) => {
+        // Capture the pre-test value so afterEach can restore it.
+        original = (await (await fetch(
+            `${stack.backendURL}/api/settings/auto-correction`)).json()).enabled;
+
         await page.goto(stack.frontendURL);
 
         const gear = page.getByRole('button', { name: 'Settings' });

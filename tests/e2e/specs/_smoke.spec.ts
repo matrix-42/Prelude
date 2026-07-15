@@ -3,16 +3,15 @@
  * frontend, reach both, and stop cleanly. If this fails, no other E2E
  * spec will run — fix it first.
  */
-import { test, expect } from '@playwright/test';
-import { startStack, type Stack } from '../fixtures/server';
+import { test, expect } from '../fixtures/test';
+import { type Stack } from '../fixtures/server';
 
 test.describe('e2e harness smoke', () => {
+    // Shared instant_complete worker stack (fast-instant project). Real-backend
+    // spec, no route interception → base fixtures/test (no API guard).
     let stack: Stack;
-    test.beforeAll(async () => {
-        stack = await startStack({ stub: 'instant_complete' });
-    });
-    test.afterAll(async () => {
-        if (stack) await stack.stop();
+    test.beforeAll(async ({ stack: s }) => {
+        stack = s;
     });
 
     test('backend /health returns 200', async () => {

@@ -30,18 +30,22 @@ export default defineConfig<object, { stackConfig: StackConfig }>({
     // compiles → a handful). Projects PARTITION the fast spec set; `golden` is
     // the separate real-backend journey tier. A bare `npx playwright test` runs
     // every spec exactly once across all projects.
-    //   - fast-routed:  the six FULLY route-intercepted specs. They stub every
-    //                   asserted call in-browser and share one instant_complete
-    //                   backend (needed only for SSR); import from fixtures/routed
-    //                   (adds the fail-closed unexpected-mutation guard).
-    //   - fast-legacy:  every other fast spec — still the per-spec beforeAll/
-    //                   startStack model, migrated to worker stacks in later 2e
-    //                   steps. Kept isolated so Step 2 changes nothing for them.
+    //   - fast-instant: every spec that runs against one shared instant_complete
+    //                   backend. The six FULLY route-intercepted specs import
+    //                   fixtures/routed (fail-closed mutation guard); the
+    //                   real-backend specs (_smoke, jobs_page, settings_toggle)
+    //                   import the base fixtures/test and share the SAME worker
+    //                   `stack` (routed extends test). One cold `next dev` compile
+    //                   for the whole group.
+    //   - fast-legacy:  the not-yet-migrated fast specs (idempotency_modal,
+    //                   job_detail_drawer, quota_banner, stats_page) — still the
+    //                   per-spec beforeAll/startStack model. Migrated to their own
+    //                   behavior-specific worker stacks in step 4.
     //   - golden:       *.golden.spec.ts only (full-lifecycle, real backend + LLM
     //                   stub; `make test-e2e-golden`).
     projects: [
         {
-            name: 'fast-routed',
+            name: 'fast-instant',
             workers: 1,
             testMatch: [
                 '**/branch_identity_e2e.spec.ts',
@@ -50,12 +54,15 @@ export default defineConfig<object, { stackConfig: StackConfig }>({
                 '**/branch_identity_phase2.spec.ts',
                 '**/guidance_regression.spec.ts',
                 '**/token_expiry_ui.spec.ts',
+                '**/_smoke.spec.ts',
+                '**/jobs_page.spec.ts',
+                '**/settings_toggle.spec.ts',
             ],
             use: {
                 ...devices['Desktop Chrome'],
                 stackConfig: {
                     opts: { stub: 'instant_complete' },
-                    distKey: 'fast-routed',
+                    distKey: 'fast-instant',
                 },
             },
         },
@@ -70,6 +77,9 @@ export default defineConfig<object, { stackConfig: StackConfig }>({
                 '**/branch_identity_phase2.spec.ts',
                 '**/guidance_regression.spec.ts',
                 '**/token_expiry_ui.spec.ts',
+                '**/_smoke.spec.ts',
+                '**/jobs_page.spec.ts',
+                '**/settings_toggle.spec.ts',
             ],
             use: { ...devices['Desktop Chrome'] },
         },

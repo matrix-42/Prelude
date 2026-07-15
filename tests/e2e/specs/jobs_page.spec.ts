@@ -5,16 +5,17 @@
  * Each test seeds via `POST /api/wiki/generate` so the executor produces real
  * jobs the page can render.
  */
-import { test, expect } from '@playwright/test';
-import { startStack, type Stack } from '../fixtures/server';
+import { test, expect } from '../fixtures/test';
+import { type Stack } from '../fixtures/server';
 
+// Shared instant_complete worker stack (fast-instant project). Real-backend spec:
+// seeds real jobs via POST /api/wiki/generate; assertions use >= counts + returned
+// IDs so accumulation on the shared backend is tolerated. The empty-state test
+// intercepts /api/jobs -> [] (the shared backend may hold jobs from earlier tests).
 let stack: Stack;
 
-test.beforeAll(async () => {
-    stack = await startStack({ stub: 'instant_complete' });
-});
-test.afterAll(async () => {
-    if (stack) await stack.stop();
+test.beforeAll(async ({ stack: s }) => {
+    stack = s;
 });
 
 async function seedJob(backendURL: string, owner = 'alice', repo = 'r1'): Promise<string> {
@@ -32,17 +33,19 @@ async function seedJob(backendURL: string, owner = 'alice', repo = 'r1'): Promis
 
 test.describe('/jobs — Phase A E2E', () => {
     test('E-A1: empty state when no jobs', async ({ page }) => {
-        // Fresh stack — no seeds. Should land on empty-state.
+        // Deterministic empty state: intercept /api/jobs -> [] in-browser so the
+        // test is independent of what the SHARED backend holds (this spec's own
+        // earlier tests seed real jobs). Cover the list, events, and detail shapes.
+        await page.route('**/api/jobs**', (route) => {
+            const url = new URL(route.request().url());
+            const body = url.pathname.endsWith('/api/jobs') ? [] : {};
+            return route.fulfill({
+                status: 200, contentType: 'application/json',
+                body: JSON.stringify(body),
+            });
+        });
         await page.goto(`${stack.frontendURL}/jobs`);
-        // Empty state appears when the fetch resolves with [].
-        // (Other tests in this file may have seeded; first-run only.)
-        const empty = page.getByTestId('jobs-empty-state');
-        const anyRow = page.getByTestId('job-row');
-        // Tolerate either: empty state OR existing rows from prior tests.
-        await Promise.race([
-            empty.waitFor({ timeout: 10_000 }),
-            anyRow.first().waitFor({ timeout: 10_000 }),
-        ]);
+        await expect(page.getByTestId('jobs-empty-state')).toBeVisible({ timeout: 10_000 });
     });
 
     test('E-A3: populated table renders one row per seeded job', async ({ page }) => {
