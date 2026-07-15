@@ -31,10 +31,16 @@
   "include": [
     "**/*.ts",
     "**/*.tsx",
+    "next-env.d.ts",
     ".next/dev/types/**/*.ts",
     ".next/types/**/*.ts",
-    "next-env.d.ts",
-    ".next-e2e/types/**/*.ts"
+    ".next-e2e/types/**/*.ts",
+    ".next-e2e/fast-instant/types/**/*.ts",
+    ".next-e2e/fast-idempotency/types/**/*.ts",
+    ".next-e2e/fast-drawer/types/**/*.ts",
+    ".next-e2e/fast-stats/types/**/*.ts",
+    ".next-e2e/fast-quota/types/**/*.ts",
+    ".next-e2e/fast-quota-rl/types/**/*.ts"
   ],
   "exclude": [
     "node_modules"

@@ -108,7 +108,11 @@ test.describe('QuotaBanner — with rate-limit stub', () => {
         // instead of rate_limit_then_complete (retry_at in past, flapping).
         // The persistent stub keeps the provider unavailable so the
         // banner stays visible long enough to observe.
-        rlStack = await startStack({ stub: 'rate_limit_persistent', distDir: '.next-e2e/fast-quota' });
+        // DISTINCT dist dir from the outer describe's stack: the outer beforeAll
+        // stack is still alive here (its afterAll runs only after ALL nested
+        // describes finish), so sharing '.next-e2e/fast-quota' would put two live
+        // Next servers on one dist dir (codex CR-001).
+        rlStack = await startStack({ stub: 'rate_limit_persistent', distDir: '.next-e2e/fast-quota-rl' });
     });
     test.afterAll(async () => {
         if (rlStack) await rlStack.stop();

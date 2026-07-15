@@ -18,23 +18,31 @@ test.describe('Auto Correction settings toggle', () => {
     });
 
     // The toggle mutates a GLOBAL backend setting; on a shared stack we must
-    // restore it so a later spec never inherits the flipped value.
+    // restore it so a later spec never inherits the flipped value. fetch does
+    // NOT throw on 4xx/5xx, so validate explicitly and FAIL CLOSED — keep
+    // `original` set until a restore actually succeeds (codex CR-003).
     let original: boolean | null = null;
     test.afterEach(async () => {
-        if (original !== null) {
-            await fetch(`${stack.backendURL}/api/settings/auto-correction`, {
-                method: 'PUT',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ enabled: original }),
-            });
-            original = null;
-        }
+        if (original === null) return;
+        const res = await fetch(`${stack.backendURL}/api/settings/auto-correction`, {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ enabled: original }),
+        });
+        expect(res.ok, `restore of auto-correction failed (HTTP ${res.status})`).toBeTruthy();
+        const body = await res.json();
+        expect(body.enabled).toBe(original);
+        original = null;
     });
 
     test('gear opens panel, toggle PUTs + flips + persists', async ({ page }) => {
-        // Capture the pre-test value so afterEach can restore it.
-        original = (await (await fetch(
-            `${stack.backendURL}/api/settings/auto-correction`)).json()).enabled;
+        // Capture the pre-test value so afterEach can restore it — validate the
+        // GET so a bad capture can't silently disable the restore.
+        const getRes = await fetch(`${stack.backendURL}/api/settings/auto-correction`);
+        expect(getRes.ok, `initial GET failed (HTTP ${getRes.status})`).toBeTruthy();
+        const cur = (await getRes.json()).enabled;
+        expect(typeof cur).toBe('boolean');
+        original = cur;
 
         await page.goto(stack.frontendURL);
 
