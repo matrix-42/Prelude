@@ -46,16 +46,16 @@
  *      standalone Save path is unreachable from the current UI and is
  *      deliberately not pinned here.
  */
-import { test, expect, type Page, type Route } from '@playwright/test';
-import { startStack, type Stack } from '../fixtures/server';
+import { type Page, type Route } from '@playwright/test';
+import { test, expect } from '../fixtures/routed';
+import { type Stack } from '../fixtures/server';
 
+// Shared instant_complete stack (fast-routed project); the fail-closed guard in
+// fixtures/routed catches any unexpected mutating call reaching the backend.
 let stack: Stack;
 
-test.beforeAll(async () => {
-    stack = await startStack({ stub: 'instant_complete' });
-});
-test.afterAll(async () => {
-    if (stack) await stack.stop();
+test.beforeAll(async ({ stack: s }) => {
+    stack = s;
 });
 
 const OWNER = 'octo';
@@ -164,7 +164,7 @@ async function stubBackend(page: Page, opts: {
         if (method === 'GET') return json(route, { stored: false });
         if (method === 'PUT') return json(route, { stored: true });
         if (method === 'DELETE') return json(route, { deleted: true });
-        return route.continue();
+        return route.fallback();
     });
     // Deterministic canonical-branch resolve (the real endpoint would try
     // git ls-remote against a nonexistent repo).
@@ -193,7 +193,7 @@ async function stubBackend(page: Page, opts: {
                 path: '/e2e/guidance/github__octo__demo.md',
             });
         }
-        return route.continue();
+        return route.fallback();
     });
 
     await page.route('**/api/wiki/generate', async (route) => {

@@ -1,0 +1,59 @@
+/**
+ * Fully-route-intercepted fast specs: the worker-stack fixture PLUS a
+ * fail-closed API guard.
+ *
+ * These specs stub every backend call they assert on with `page.route`, and
+ * share ONE `instant_complete` backend (the `fast-routed` project). A warm
+ * backend is still required because Next SSR fetches run server-side and are
+ * NOT interceptable by `page.route`; the browser-side calls are what the specs
+ * stub.
+ *
+ * The guard registers a catch-all route matching every /api/ path in the `page` fixture
+ * (BEFORE the test body), so it runs LAST in Playwright's reverse-registration
+ * order — a spec's specific handlers, registered later, take precedence. Any
+ * request no handler claimed reaches the catch-all:
+ *   - GET/HEAD/OPTIONS fall through to the shared backend (harmless + idempotent;
+ *     some specs deliberately let reads like /api/auth/status hit the backend).
+ *   - a MUTATING call (POST/PUT/DELETE/PATCH) is RECORDED and fails the test at
+ *     teardown — it means a new backend call slipped past the in-browser stubs
+ *     and would silently mutate shared state.
+ *
+ * A spec that INTENTIONALLY exercises a real non-GET endpoint that does not
+ * mutate persistent state (e.g. POST /api/branch/canonical — a pure branch
+ * resolve) declares it via `test.use({ allowFallthrough: ['/api/branch/canonical'] })`;
+ * matched paths are exempt from the mutation assertion.
+ *
+ * Specs must use `route.fallback()` (not `route.continue()`) for request shapes
+ * they don't explicitly handle, so those reach this guard instead of bypassing
+ * it straight to the network.
+ */
+import { test as base, expect } from './test';
+import type { Route } from '@playwright/test';
+
+export const test = base.extend<{ allowFallthrough: string[] }>({
+    // Path substrings whose non-GET fallthrough is a known-safe resolve, not a
+    // state mutation. Override per spec with test.use({ allowFallthrough: [...] }).
+    allowFallthrough: [[], { option: true }],
+
+    // `run` is Playwright's fixture-use callback (passed positionally); it is
+    // NOT React's use() — named `run` to dodge the react-hooks lint rule.
+    page: async ({ page, allowFallthrough }, run) => {
+        const unexpected: string[] = [];
+        await page.route('**/api/**', async (route: Route) => {
+            const req = route.request();
+            const m = req.method();
+            const path = new URL(req.url()).pathname;
+            const mutating = m !== 'GET' && m !== 'HEAD' && m !== 'OPTIONS';
+            const allowed = allowFallthrough.some((p) => path.includes(p));
+            if (mutating && !allowed) unexpected.push(`${m} ${path}`);
+            await route.fallback();
+        });
+        await run(page);
+        expect(
+            unexpected,
+            'unexpected mutating API call(s) reached the shared backend — add an in-browser stub for these',
+        ).toEqual([]);
+    },
+});
+
+export { expect };

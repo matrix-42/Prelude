@@ -24,16 +24,17 @@
  *  (d) D11 — a FAILED job whose error is the stale_update AUTH message
  *      renders that message in the JobDetailDrawer.
  */
-import { test, expect, type Page, type Route } from '@playwright/test';
-import { startStack, type Stack } from '../fixtures/server';
+import { type Page, type Route } from '@playwright/test';
+import { test, expect } from '../fixtures/routed';
+import { type Stack } from '../fixtures/server';
 
+// Shared instant_complete stack (fast-routed project). Every backend call this
+// spec asserts on is stubbed in-browser; the fail-closed guard in fixtures/routed
+// catches any unexpected mutating call reaching the shared backend.
 let stack: Stack;
 
-test.beforeAll(async () => {
-    stack = await startStack({ stub: 'instant_complete' });
-});
-test.afterAll(async () => {
-    if (stack) await stack.stop();
+test.beforeAll(async ({ stack: s }) => {
+    stack = s;
 });
 
 const OWNER = 'octo';
@@ -199,7 +200,7 @@ async function stubBackend(page: Page, opts: {
         if (req.method() === 'DELETE') {
             return json(route, { deleted: true });
         }
-        return route.continue();
+        return route.fallback();
     });
 
     await page.route('**/api/wiki/generate', (r) =>

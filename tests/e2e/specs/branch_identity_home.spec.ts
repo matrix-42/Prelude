@@ -20,16 +20,16 @@
  * bootstrap endpoint — is_complete is the server verdict — instead of
  * downloading the full wiki_cache payload.)
  */
-import { test, expect, type Route, type Page } from '@playwright/test';
-import { startStack, type Stack } from '../fixtures/server';
+import { type Route, type Page } from '@playwright/test';
+import { test, expect } from '../fixtures/routed';
+import { type Stack } from '../fixtures/server';
 
+// Shared instant_complete stack (fast-routed project); the fail-closed guard in
+// fixtures/routed catches any unexpected mutating call reaching the backend.
 let stack: Stack;
 
-test.beforeAll(async () => {
-    stack = await startStack({ stub: 'instant_complete' });
-});
-test.afterAll(async () => {
-    if (stack) await stack.stop();
+test.beforeAll(async ({ stack: s }) => {
+    stack = s;
 });
 
 type StubState = { generateBodies: Array<Record<string, unknown>> };

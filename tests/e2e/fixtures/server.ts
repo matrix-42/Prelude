@@ -25,7 +25,7 @@
  */
 import { spawn, type ChildProcess } from 'child_process';
 import { mkdtempSync, rmSync } from 'fs';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 
 const REPO_ROOT = join(__dirname, '..', '..', '..');
@@ -42,6 +42,11 @@ export interface StackOpts {
     stub?: StubName;
     /** Extra env vars passed to both backend and frontend. */
     env?: Record<string, string>;
+    /** Next build dir for this frontend's `next dev` (NEXT_DIST_DIR). Give each
+     *  concurrently-live frontend a DISTINCT dir (e.g. `.next-e2e/fast-instant`)
+     *  so parallel projects never write the same dist; defaults to the shared
+     *  `.next-e2e` for the legacy per-spec (serial) callers. */
+    distDir?: string;
 }
 
 export interface Stack {
@@ -98,13 +103,27 @@ async function waitForHTTP(url: string, timeoutMs = 30_000): Promise<void> {
  */
 function killGroup(p: ChildProcess): Promise<void> {
     return new Promise((resolve) => {
-        if (!p.pid || p.killed || p.exitCode !== null) return resolve();
+        if (!p.pid) return resolve();
         const pgid = -p.pid; // negative PID = the whole process group
-        p.once('exit', () => resolve());
+        // True once NO process remains in the group. Signal 0 = existence
+        // probe; ESRCH means the group is empty. This is what lets the caller
+        // rmSync tmpHome safely: a grandchild still handling SIGTERM (a dying
+        // turbopack worker) can write $HOME/Library/Preferences/nextjs-nodejs
+        // AFTER an early rmSync, recreating the dir — so we must wait until the
+        // whole group is reaped, not just until the direct child exits.
+        const groupDead = () => {
+            try { process.kill(pgid, 0); return false; } catch { return true; }
+        };
         try { process.kill(pgid, 'SIGTERM'); } catch { return resolve(); }
-        setTimeout(() => {
-            try { if (p.exitCode === null) process.kill(pgid, 'SIGKILL'); } catch { /* gone */ }
-        }, 3000);
+        // Escalate to SIGKILL shortly after TERM (tests don't need graceful
+        // uvicorn shutdown), then poll until the group is provably empty.
+        setTimeout(() => { try { process.kill(pgid, 'SIGKILL'); } catch { /* gone */ } }, 500);
+        const started = Date.now();
+        const tick = () => {
+            if (groupDead() || Date.now() - started > 8000) return resolve();
+            setTimeout(tick, 50);
+        };
+        setTimeout(tick, 50);
     });
 }
 
@@ -123,8 +142,10 @@ export async function startStack(opts: StackOpts = {}): Promise<Stack> {
     const sharedEnv = {
         ...process.env,
         ...opts.env,
-        // Test isolation: tmp HOME redirects ~/.prelude.
+        // Test isolation: tmp HOME redirects the BACKEND's ~/.prelude. (The
+        // frontend overrides HOME back to the real home below — see frontendEnv.)
         HOME: tmpHome,
+        NEXT_TELEMETRY_DISABLED: '1',
         PRELUDE_DB_PATH: dbPath,
         PRELUDE_TIMEZONE: 'UTC',
         PRELUDE_SHUTDOWN_GRACE_SECONDS: '5',
@@ -167,10 +188,18 @@ export async function startStack(opts: StackOpts = {}): Promise<Stack> {
     // stable `.next-e2e/types` entry to tsconfig rather than one per port.
     const frontendEnv = {
         ...sharedEnv,
+        // The frontend reads nothing from ~/.prelude (only the backend does), so
+        // give it the REAL home. This keeps Next's telemetry write
+        // ($HOME/Library/Preferences/nextjs-nodejs/config.json) out of tmpHome —
+        // that write is done by a DETACHED session process that outlives the
+        // stack and would otherwise recreate tmpHome/Library right after
+        // stop()'s rmSync, leaking a 4K dir per stack. Pointed at the real home
+        // it lands in the same file dev's `next dev` already uses (harmless).
+        HOME: homedir(),
         PORT: String(frontendPort),
         FRONT_PORT: String(frontendPort),
         NEXT_PUBLIC_BACKEND_PORT: String(backendPort),
-        NEXT_DIST_DIR: '.next-e2e',
+        NEXT_DIST_DIR: opts.distDir ?? '.next-e2e',
     };
 
     // Use Next.js dev server so we can hit pages directly without a build step.

@@ -20,20 +20,23 @@
  * `git ls-remote`, no real cloning, no LLM. The stack (`startStack`)
  * serves the Next.js page but never sees an `/api/**` request reach it.
  */
-import { test, expect, type Page, type Route } from '@playwright/test';
-import { startStack, type Stack } from '../fixtures/server';
+import { type Page, type Route } from '@playwright/test';
+import { test, expect } from '../fixtures/routed';
+import { type Stack } from '../fixtures/server';
 
+// Shared instant_complete stack (fast-routed project). The stub replaces the
+// real GENERATE_WIKI handler with a no-op so any non-intercepted call still
+// returns a sane completed job (defensive); the fail-closed guard in
+// fixtures/routed catches any unexpected MUTATING call reaching the backend.
 let stack: Stack;
 
-test.beforeAll(async () => {
-    // PRELUDE_TEST_HANDLER=instant_complete replaces the real GENERATE_WIKI
-    // handler with a no-op stub on the backend. Even though we intercept
-    // routes here, the env is set so any non-intercepted call still
-    // returns a sane completed job (defensive).
-    stack = await startStack({ stub: 'instant_complete' });
-});
-test.afterAll(async () => {
-    if (stack) await stack.stop();
+// This spec exercises the REAL POST /api/branch/canonical (a pure branch
+// resolve — no persistent writes) rather than stubbing it, so exempt it from
+// the fail-closed mutation guard.
+test.use({ allowFallthrough: ['/api/branch/canonical'] });
+
+test.beforeAll(async ({ stack: s }) => {
+    stack = s;
 });
 
 const OWNER = 'octocat';
@@ -215,7 +218,7 @@ async function stubBackend(page: Page, state: State) {
             state.tokenStored = false;
             return json(route, { deleted: true });
         }
-        return route.continue();
+        return route.fallback();
     });
 }
 

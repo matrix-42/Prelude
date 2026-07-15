@@ -25,16 +25,16 @@
  *      POST /api/wiki/generate body MUST NOT include `token` (backend
  *      will resolve it from the secret store at clone time).
  */
-import { test, expect, type Page, type Route } from '@playwright/test';
-import { startStack, type Stack } from '../fixtures/server';
+import { type Page, type Route } from '@playwright/test';
+import { test, expect } from '../fixtures/routed';
+import { type Stack } from '../fixtures/server';
 
+// Shared instant_complete stack (fast-routed project); the fail-closed guard in
+// fixtures/routed catches any unexpected mutating call reaching the backend.
 let stack: Stack;
 
-test.beforeAll(async () => {
-    stack = await startStack({ stub: 'instant_complete' });
-});
-test.afterAll(async () => {
-    if (stack) await stack.stop();
+test.beforeAll(async ({ stack: s }) => {
+    stack = s;
 });
 
 const OWNER = 'octo';
@@ -194,7 +194,7 @@ async function stubBackend(page: Page, opts: {
             opts.state.stored = false;
             return json(route, { deleted: true });
         }
-        return route.continue();
+        return route.fallback();
     });
 
     // Capture POST /api/wiki/generate bodies for (e).
