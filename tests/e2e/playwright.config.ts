@@ -17,7 +17,14 @@ export default defineConfig<object, { stackConfig: StackConfig }>({
     expect: { timeout: 10_000 },
     retries: 0,
     fullyParallel: false,
-    workers: 1,
+    // Global worker cap = how many PROJECTS run concurrently (each project pins
+    // workers:1, so it never splits its own specs across workers → one shared
+    // stack per project). Safe to exceed 1 now that every project has a distinct
+    // NEXT_DIST_DIR (`.next-e2e/<distKey>`); the old workers:1 existed only because
+    // all frontends shared one `.next-e2e` and concurrent writers corrupted it.
+    // Measured on 10 cores: 3 is the sweet spot (74 fast tests 208s serial → 106s);
+    // 5 simultaneous cold turbopack compiles over-contend and land slower (120s).
+    workers: 3,
     reporter: [['list'], ['html', { open: 'never', outputFolder: '../playwright-report' }]],
     use: {
         baseURL: process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:3000',

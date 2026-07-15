@@ -14,7 +14,9 @@ import { join } from 'path';
 let stack: Stack;
 
 test.beforeAll(async () => {
-    stack = await startStack({ stub: 'instant_complete' });
+    // Own dist dir (this file still drives its own stacks) so a concurrent
+    // fast-* project's frontend never shares .next-e2e with it.
+    stack = await startStack({ stub: 'instant_complete', distDir: '.next-e2e/fast-quota' });
 });
 test.afterAll(async () => {
     if (stack) await stack.stop();
@@ -106,7 +108,7 @@ test.describe('QuotaBanner — with rate-limit stub', () => {
         // instead of rate_limit_then_complete (retry_at in past, flapping).
         // The persistent stub keeps the provider unavailable so the
         // banner stays visible long enough to observe.
-        rlStack = await startStack({ stub: 'rate_limit_persistent' });
+        rlStack = await startStack({ stub: 'rate_limit_persistent', distDir: '.next-e2e/fast-quota' });
     });
     test.afterAll(async () => {
         if (rlStack) await rlStack.stop();
