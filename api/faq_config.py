@@ -30,9 +30,13 @@ _SANITIZE_RE = re.compile(r"[^a-zA-Z0-9._-]")
 
 
 def faq_config_path(repo_type: str, owner: str, repo: str) -> str:
+    # Route through get_prelude_root() (not a hardcoded ~/.prelude) so the
+    # per-repo FAQ config honours the configurable/isolated root — prod is
+    # unchanged (root == ~/.prelude), tests get a per-test root instead of a
+    # SHARED ~/.prelude/faq_config that races across xdist workers.
+    from api.wiki_storage import get_prelude_root
     base = "__".join(_SANITIZE_RE.sub("_", x) for x in (repo_type, owner, repo))
-    return os.path.join(os.path.expanduser("~/.prelude/faq_config"),
-                        f"{base}.yaml")
+    return os.path.join(get_prelude_root(), "faq_config", f"{base}.yaml")
 
 
 # Keys the YAML may override (flat FaqConfig field names plus the two lists).
@@ -106,7 +110,8 @@ def wiki_artifact_lock(repo_key: str, timeout_note: str = ""):
     """Blocking per-wiki flock in the stable lock root (§3.8). The lock file
     is never deleted (tiny, reused), so the inode cannot be swapped out from
     under a holder."""
-    root = os.path.expanduser("~/.prelude/locks")
+    from api.wiki_storage import get_prelude_root
+    root = os.path.join(get_prelude_root(), "locks")
     os.makedirs(root, exist_ok=True)
     path = os.path.join(root, f"{_SANITIZE_RE.sub('_', repo_key)}.lock")
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)

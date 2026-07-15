@@ -82,7 +82,9 @@ def ensure_dev_key_persisted() -> Optional[str]:
         return None
     # No env, no pre-mounted file → generate one under ~/.prelude.
     try:
-        prelude_dir = os.path.join(os.path.expanduser("~"), ".prelude")
+        from api.wiki_storage import get_prelude_root
+
+        prelude_dir = get_prelude_root()
         os.makedirs(prelude_dir, exist_ok=True)
         dev_path = os.path.join(prelude_dir, "secret.key")
         if not os.path.isfile(dev_path):

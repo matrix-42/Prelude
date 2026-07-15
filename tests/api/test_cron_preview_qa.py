@@ -122,14 +122,8 @@ async def test_empty_cron_returns_200_with_error(client):
     assert resp.json()["valid"] is False
 
 
-# ---------------------------------------------------------------------------
-# Missing required `cron` query param → 422 (FastAPI's default — that's
-# fine because it indicates a programmer error, not a user typing).
-# ---------------------------------------------------------------------------
-
-async def test_missing_cron_query_param_returns_422(client):
-    resp = await client.get("/api/cron/preview")
-    assert resp.status_code == 422
+# The missing-`cron`-param → 422 contract lives authoritatively in
+# test_cron_preview.py::test_missing_cron_query_param_returns_422 (dedup, test-arch).
 
 
 # ---------------------------------------------------------------------------

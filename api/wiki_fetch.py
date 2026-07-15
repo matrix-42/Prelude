@@ -42,7 +42,9 @@ SUPPORTED_REPO_TYPES = ("github", "gitlab", "bitbucket")
 
 
 def _clone_root() -> Path:
-    return Path.home() / ".prelude" / "clones"
+    from api.wiki_storage import get_prelude_root
+
+    return Path(get_prelude_root()) / "clones"
 
 
 def clone_dir_for(

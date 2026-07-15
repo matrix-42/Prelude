@@ -51,7 +51,10 @@ def _sanitize(s: str) -> str:
 
 
 def guidance_root() -> Path:
-    return Path(os.path.expanduser("~/.prelude/guidance"))
+    # Honour the configurable/isolated prelude root (prod == ~/.prelude); a
+    # hardcoded ~/.prelude/guidance would be shared across xdist test workers.
+    from api.wiki_storage import get_prelude_root
+    return Path(get_prelude_root()) / "guidance"
 
 
 def guidance_file_path(

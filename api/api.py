@@ -249,7 +249,9 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # Helper function to get the prelude cache root path
 def get_prelude_default_root_path():
-    return os.path.expanduser(os.path.join("~", ".prelude"))
+    import api.wiki_storage as wiki_storage
+
+    return wiki_storage.get_prelude_root()
 
 # --- Pydantic Models ---
 class WikiPage(BaseModel):
@@ -3612,8 +3614,13 @@ async def wiki_skill_package_generic(
 
 from api import wiki_storage
 
-WIKI_CACHE_DIR = os.path.join(get_prelude_default_root_path(), "wikicache")
-os.makedirs(WIKI_CACHE_DIR, exist_ok=True)
+
+def _wikicache_dir() -> str:
+    import api.wiki_storage as _wiki_storage
+
+    cache_dir = os.path.join(_wiki_storage.get_prelude_root(), "wikicache")
+    os.makedirs(cache_dir, exist_ok=True)
+    return cache_dir
 
 
 async def read_wiki_cache(owner: str, repo: str, repo_type: str, language: str,
@@ -4080,8 +4087,8 @@ async def delete_wiki_cache(
                         # w["key"] is the exact 5-part cache dir name — no
                         # identity re-derivation needed (subfolder is baked
                         # into the branch-id hash). Root via wiki_storage,
-                        # NOT the import-time WIKI_CACHE_DIR (which pins the
-                        # default root and diverges under test isolation).
+                        # Resolve the root at call time so test isolation is
+                        # preserved.
                         _gp = os.path.join(wiki_storage.get_prelude_root(),
                                            "wikicache", w["key"],
                                            "generation.yaml")
@@ -4405,10 +4412,12 @@ async def get_processed_projects():
     Scans the new file-based storage layout (one directory per wiki).
     """
     project_entries: List[ProcessedProjectEntry] = []
+    wiki_cache_dir = "wikicache"
 
     try:
-        if not os.path.exists(WIKI_CACHE_DIR):
-            logger.info(f"Cache directory {WIKI_CACHE_DIR} not found. Returning empty list.")
+        wiki_cache_dir = _wikicache_dir()
+        if not os.path.exists(wiki_cache_dir):
+            logger.info(f"Cache directory {wiki_cache_dir} not found. Returning empty list.")
             return []
 
         wikis = await asyncio.to_thread(wiki_storage.list_all_wikis)
@@ -4581,5 +4590,5 @@ async def get_processed_projects():
         return project_entries
 
     except Exception as e:
-        logger.error(f"Error listing processed projects from {WIKI_CACHE_DIR}: {e}", exc_info=True)
+        logger.error(f"Error listing processed projects from {wiki_cache_dir}: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to list processed projects from server cache.")

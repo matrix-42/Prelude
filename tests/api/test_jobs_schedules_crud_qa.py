@@ -176,10 +176,8 @@ async def test_get_job_events_returns_timeline(client, app, store):
                if k == "transition")
 
 
-async def test_get_job_events_unknown_job_returns_404(client, app, store):
-    app.state.store = store
-    resp = await client.get("/api/jobs/does-not-exist/events")
-    assert resp.status_code == 404
+# The unknown-job /events → 404 contract lives authoritatively in
+# test_jobs_events_qa.py::test_events_unknown_job_returns_404 (dedup, test-arch).
 
 
 # ===========================================================================

@@ -15,7 +15,10 @@ import pytest
 
 from api import single_instance as si
 
-pytestmark = pytest.mark.unit
+# xdist_group("serial") pins these to ONE xdist worker: they take an exclusive
+# flock on <prelude_root>/instance.lock, so they must never run concurrently
+# across workers on differently-scheduling CI hardware.
+pytestmark = [pytest.mark.unit, pytest.mark.xdist_group("serial")]
 
 
 @pytest.fixture(autouse=True)

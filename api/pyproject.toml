@@ -22,6 +22,7 @@ dev = [
     "httpx>=0.27",
     "freezegun>=1.5",
     "hypothesis>=6.156.6",
+    "pytest-xdist>=3.8.0",
 ]
 
 [build-system]
@@ -34,10 +35,14 @@ packages = ["api"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["../tests/api"]
+# --strict-markers: an unregistered marker fails collection instead of warning,
+# so a typo can't silently drop a test in or out of a tier (test-arch P2).
+addopts = "--strict-markers"
 markers = [
     "unit: pure-function unit tests",
     "api: in-process API tests against FastAPI app",
     "integration: multi-component tests (executor + store + scheduler)",
     "now_only: covers behavior that the scheduler refactor will replace",
     "blocked: blocked on a design question, see test docstring",
+    "real_llm: opt out of the disarmed-LLM autouse so the real wiki_llm.call_llm runs against a stubbed subprocess.Popen",
 ]
