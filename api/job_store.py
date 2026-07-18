@@ -12,7 +12,7 @@ import os
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -34,7 +34,24 @@ from api.job_model import (
     VALID_TRANSITIONS,
     now_aware,
     params_hash,
+    system_tz,
 )
+
+
+def _utc_iso(dt: datetime) -> str:
+    """Canonical UTC ISO string for retry_at persistence and comparison.
+
+    retry_at is compared LEXICOGRAPHICALLY in SQL (dequeue_next,
+    get_due_retries), which is chronologically correct only when every
+    stored value shares one fixed offset. Producers hand us aware datetimes
+    in mixed zones (parsed provider reset times are UTC, the executor's
+    fallback is system-tz) — normalize every one of them to UTC at this
+    single choke point. A naive datetime (no producer today) is interpreted
+    as system tz rather than guessed as UTC.
+    """
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=system_tz())
+    return dt.astimezone(timezone.utc).isoformat()
 from api.conflict_model import (
     MAX_PENDING_GLOBAL,
     MAX_PENDING_PER_PAGE,
@@ -89,6 +106,11 @@ CREATE INDEX IF NOT EXISTS idx_jobs_retry   ON jobs (retry_at)
     WHERE status IN ('RATE_LIMITED','PENDING') AND retry_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_jobs_active  ON jobs (job_type, repo_key, params_hash)
     WHERE status IN ('PENDING','RUNNING','RATE_LIMITED');
+-- latest_jobs_by_repo (the listing's Generating badge, polled every 20-60s
+-- per open tab): without this the window query full-scans `jobs`, so listing
+-- latency grows with total job history (branch risk review B4).
+CREATE INDEX IF NOT EXISTS idx_jobs_type_repo_created
+    ON jobs (job_type, repo_key, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS job_events (
     id      INTEGER PRIMARY KEY,
@@ -348,6 +370,47 @@ class JobStore:
         with _connect(self._db_path) as conn:
             conn.executescript(SCHEMA)
             self._migrate(conn)
+            self._normalize_legacy_retry_at(conn)
+
+    @staticmethod
+    def _normalize_legacy_retry_at(conn: sqlite3.Connection) -> None:
+        """One-time, idempotent data normalization: rewrite every stored
+        retry_at through _utc_iso.
+
+        retry_at written before 2026-07-17 carries the system-tz offset
+        (e.g. -07:00); new writes are canonical UTC. The two shapes are not
+        lexicographically comparable, and dequeue/get_due_retries compare
+        retry_at as TEXT — a legacy row could be promoted hours early.
+        Already-UTC strings normalize to themselves, so re-running is free.
+        Unparsable values are left untouched (fail-open).
+
+        All rewrites land in ONE transaction (branch risk review M3): the
+        connection is autocommit (isolation_level=None), so the naive loop
+        would fsync per row — a large legacy DB would stretch first startup
+        and churn the WAL. Batched, it is a single commit, and a crash
+        mid-migration leaves all-or-nothing instead of a half-normalized
+        table."""
+        rows = conn.execute(
+            "SELECT job_id, retry_at FROM jobs WHERE retry_at IS NOT NULL"
+        ).fetchall()
+        updates = []
+        for r in rows:
+            try:
+                canon = _utc_iso(datetime.fromisoformat(r["retry_at"]))
+            except (ValueError, TypeError):
+                continue
+            if canon != r["retry_at"]:
+                updates.append((canon, r["job_id"]))
+        if not updates:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.executemany(
+                "UPDATE jobs SET retry_at=? WHERE job_id=?", updates)
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
 
     @staticmethod
     def _migrate(conn: sqlite3.Connection) -> None:
@@ -571,6 +634,13 @@ class JobStore:
                 elif error is not None:
                     sets.append("error = ?")
                     values.append(error)
+                elif effective == JobStatus.COMPLETED:
+                    # A job that recovered from a RATE_LIMITED / retry episode
+                    # and completed must not keep the stale episode's error
+                    # string (e.g. "overloaded") — status is authoritative,
+                    # but a lingering error misleads the UI and operators.
+                    sets.append("error = ?")
+                    values.append(None)
 
                 if started_at is not None:
                     sets.append("started_at = ?")
@@ -587,13 +657,13 @@ class JobStore:
                         sets.append("resume_context = ?")
                         values.append(json.dumps(resume_context))
                     sets.append("retry_at = ?")
-                    values.append(retry_at.isoformat() if retry_at else None)
+                    values.append(_utc_iso(retry_at) if retry_at else None)
                 elif effective == JobStatus.PENDING:
                     # PENDING from RATE_LIMITED clears retry_at if scheduler
                     # promoted (no retry_at supplied); PENDING from RUNNING
                     # (RetryableError) sets a backoff retry_at.
                     sets.append("retry_at = ?")
-                    values.append(retry_at.isoformat() if retry_at else None)
+                    values.append(_utc_iso(retry_at) if retry_at else None)
                     sets.append("requeue_count = ?")
                     values.append(requeue_count)
                     sets.append("retry_count = ?")
@@ -602,6 +672,16 @@ class JobStore:
                     # Clear retry_at when picked up.
                     sets.append("retry_at = ?")
                     values.append(None)
+                elif effective == JobStatus.FAILED and rerouted_reason:
+                    # Cap reroute (poison_pill / retry_max_exceeded): persist
+                    # the bumped counters. The cap check above used the local
+                    # values; without this write the FAILED row keeps its
+                    # pre-reroute counts and an operator inspecting it cannot
+                    # see how many strikes it actually accrued.
+                    sets.append("requeue_count = ?")
+                    values.append(requeue_count)
+                    sets.append("retry_count = ?")
+                    values.append(retry_count)
 
                 values.append(job_id)
                 conn.execute(
@@ -742,6 +822,30 @@ class JobStore:
         return await self._run(self._list_jobs_sync,
                                repo_key, job_type, status, limit)
 
+    async def latest_jobs_by_repo(self, job_type: JobType) -> dict:
+        """Newest job of `job_type` per repo_key, in ONE query.
+
+        Built for the processed-projects listing's Generating badge (codex
+        generating-badge CR-002): a per-card list_jobs() call is a sequential
+        N+1 — each dispatches to a worker thread and opens its own SQLite
+        connection, so listing latency grows linearly with wiki count."""
+        return await self._run(self._latest_jobs_by_repo_sync, job_type)
+
+    def _latest_jobs_by_repo_sync(self, job_type) -> dict:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY repo_key ORDER BY created_at DESC
+                    ) AS rn
+                    FROM jobs WHERE job_type = ?
+                ) WHERE rn = 1
+                """,
+                (job_type.value,),
+            ).fetchall()
+        return {r["repo_key"]: _row_to_job(r) for r in rows}
+
     def _list_jobs_sync(self, repo_key, job_type, status, limit):
         clauses, values = [], []
         if repo_key:
@@ -799,7 +903,7 @@ class JobStore:
                            ) -> Optional[PreludeJob]:
         if not available_providers:
             return None
-        now = now_aware().isoformat()
+        now = _utc_iso(now_aware())
         placeholders = ",".join("?" * len(available_providers))
         provs = list(available_providers)
         with self._conn() as conn:
@@ -982,7 +1086,7 @@ class JobStore:
         return await self._run(self._get_due_retries_sync)
 
     def _get_due_retries_sync(self):
-        now = now_aware().isoformat()
+        now = _utc_iso(now_aware())
         with self._conn() as conn:
             rows = conn.execute(
                 """

@@ -85,6 +85,12 @@ export function JobDetailDrawer({ jobId, onClose, onRetried }: JobDetailDrawerPr
             {job.status === 'RATE_LIMITED' && job.retry_at && (
               <RateLimitBanner retryAt={job.retry_at} />
             )}
+            {/* EXACT match: 'poison_pill' is the rate-limit-requeue cap.
+                'poison_pill_after_resume' is a crash/rescue loop — waiting
+                for a rate-limit reset would be the WRONG advice there. */}
+            {job.status === 'FAILED' && job.error === 'poison_pill' && (
+              <PoisonPillBanner />
+            )}
             <SummarySection job={job} />
             <ActionsSection
               job={job}
@@ -135,6 +141,28 @@ function RateLimitBanner({ retryAt }: { retryAt: string }) {
           duePrefix="now"
         />
         .
+      </span>
+    </div>
+  );
+}
+
+
+/** Recovery hint for a job the poison-pill cap routed to FAILED after
+ * repeated rate-limit interruptions. The failure is NOT data loss: every
+ * completed page is on disk, and Retry resumes from where it left off —
+ * this banner turns that tribal knowledge into UI. */
+function PoisonPillBanner() {
+  return (
+    <div
+      data-testid="poison-pill-banner"
+      role="status"
+      className="mx-4 mt-3 mb-1 px-3 py-2.5 rounded border border-[color:var(--warning)]/30 bg-[color:var(--warning-soft)] text-[color:var(--warning-fg)] text-xs flex items-center gap-2"
+    >
+      <span aria-hidden>⏸️</span>
+      <span className="flex-1">
+        Stopped after repeated rate-limit interruptions. Completed work is
+        safe on disk — once your rate limit resets, click Retry to continue
+        from where it left off.
       </span>
     </div>
   );

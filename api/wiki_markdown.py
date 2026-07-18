@@ -44,11 +44,26 @@ class EditError(ValueError):
 
 
 class HeadingNotFound(EditError):
-    """A heading_path resolved to zero sections."""
+    """A heading_path resolved to zero sections.
+
+    `heading_path` carries the (LLM-supplied) path STRUCTURALLY so consumers
+    that persist diagnostics can redact per element instead of trusting the
+    interpolated message text (analytics allowlist, branch risk review B3
+    round 2)."""
+
+    def __init__(self, msg: str, heading_path: Optional[list] = None):
+        super().__init__(msg)
+        self.heading_path = heading_path
 
 
 class HeadingAmbiguous(EditError):
-    """A heading_path resolved to more than one section."""
+    """A heading_path resolved to more than one section. Carries the
+    structured `heading_path` for the same redaction contract as
+    HeadingNotFound."""
+
+    def __init__(self, msg: str, heading_path: Optional[list] = None):
+        super().__init__(msg)
+        self.heading_path = heading_path
 
 
 class InvalidEditOp(EditError):
@@ -163,6 +178,13 @@ def parse_sections(markdown: str) -> tuple[list[str], list[Section]]:
     return lines, sections
 
 
+def _norm_heading(text: str) -> str:
+    """Normalize a heading for lenient matching: strip inline-code backticks
+    and collapse runs of whitespace. Case is preserved (headings differing
+    only by case are genuinely different)."""
+    return re.sub(r"\s+", " ", text.replace("`", "")).strip()
+
+
 def find_section(
     sections: list[Section], heading_path: list[str],
 ) -> Section:
@@ -179,13 +201,28 @@ def find_section(
     n = len(needle)
     matches = [s for s in sections if s.path[-n:] == needle]
     if not matches:
+        # Normalized retry (prod conflict #16, stuck 3 days, 2026-07-18): a
+        # heading like "Core Component: `NotificationPublisher<T>`" carries
+        # inline-code backticks, but the LLM reliably emits the RENDERED text
+        # (no backticks) — exact comparison then never matches and the edit
+        # dead-ends in HeadingNotFound every run. Compare with backticks
+        # stripped and whitespace collapsed on BOTH sides; exact matches
+        # (above) always win, and the ambiguity guard still applies.
+        norm_needle = tuple(_norm_heading(h) for h in needle)
+        matches = [
+            s for s in sections
+            if tuple(_norm_heading(h) for h in s.path[-n:]) == norm_needle
+        ]
+    if not matches:
         raise HeadingNotFound(
-            f"No section matches heading_path={heading_path!r}"
+            f"No section matches heading_path={heading_path!r}",
+            heading_path=list(heading_path),
         )
     if len(matches) > 1:
         raise HeadingAmbiguous(
             f"heading_path={heading_path!r} matches {len(matches)} sections: "
-            f"{[m.path for m in matches]}. Provide a longer path to disambiguate."
+            f"{[m.path for m in matches]}. Provide a longer path to disambiguate.",
+            heading_path=list(heading_path),
         )
     return matches[0]
 

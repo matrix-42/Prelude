@@ -308,6 +308,11 @@ class ProcessedProjectEntry(BaseModel):
     page_count: Optional[int] = None
     module_count: Optional[int] = None
     faq_count: Optional[int] = None
+    # Live-generation badge (2026-07-18): an active GENERATE_WIKI job exists
+    # for this wiki. Additive/Optional — absent renders exactly as before.
+    generating: Optional[bool] = None
+    generating_pages: Optional[int] = None   # live pages_completed
+    generating_paused: Optional[bool] = None  # job is RATE_LIMITED (auto-resumes)
 
 class RepoInfo(BaseModel):
     owner: str
@@ -4431,6 +4436,16 @@ async def get_processed_projects():
             if s.job_type == _JobType.STALE_UPDATE
         }
 
+        # Generating badge (2026-07-18): ONE grouped query for the newest
+        # GENERATE_WIKI job per repo_key (codex CR-002 — a per-card
+        # list_jobs() would be a sequential N+1). Fail-open.
+        latest_gen_by_key: Dict[str, Any] = {}
+        try:
+            latest_gen_by_key = await _store.latest_jobs_by_repo(
+                _JobType.GENERATE_WIKI)
+        except Exception:  # noqa: BLE001
+            pass
+
         # Token expiry badges (danger zone D9): ONE batched metadata read,
         # indexed by repo_key. Fail-open — a store hiccup must not take
         # down the whole listing.
@@ -4527,6 +4542,24 @@ async def get_processed_projects():
                 # a failure leaves it None and the card omits that chip —
                 # never breaks the listing.
                 page_count_val, module_count_val = _wiki_page_module_counts(storage_dir)
+
+                # Live-generation badge (2026-07-18): is a GENERATE_WIKI job
+                # active for this wiki right now? Newest job decides (from the
+                # ONE grouped query above — codex CR-002: no per-card N+1);
+                # only non-terminal states light the badge.
+                generating_val: Optional[bool] = None
+                generating_pages_val: Optional[int] = None
+                generating_paused_val: Optional[bool] = None
+                _gj = latest_gen_by_key.get(repo_key)
+                if _gj is not None and _gj.status.value in (
+                        "PENDING", "RUNNING", "RATE_LIMITED"):
+                    generating_val = True
+                    generating_paused_val = _gj.status.value == "RATE_LIMITED"
+                    try:
+                        _prog = json.loads(_gj.progress or "{}")
+                        generating_pages_val = _prog.get("pages_completed")
+                    except Exception:  # noqa: BLE001
+                        pass
                 faq_count_val: Optional[int] = None
                 if _faq_store is not None:
                     try:
@@ -4579,6 +4612,9 @@ async def get_processed_projects():
                         page_count=page_count_val,
                         module_count=module_count_val,
                         faq_count=faq_count_val,
+                        generating=generating_val,
+                        generating_pages=generating_pages_val,
+                        generating_paused=generating_paused_val,
                     )
                 )
             except Exception as e:

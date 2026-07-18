@@ -7,6 +7,7 @@ import {
   updateSchedule,
   useSchedules,
 } from '@/hooks/useSchedules';
+import { useContextsOptional } from '@/components/ContextsProvider';
 import { CronInput } from '@/components/jobs/CronInput';
 import { RelativeTime } from '@/components/jobs/RelativeTime';
 
@@ -16,6 +17,10 @@ type EditingState = { id: number; cron: string; valid: boolean } | null;
 
 export default function SchedulesPage() {
   const { data, isLoading, error, refresh } = useSchedules();
+  // Sidebar "Auto: ON/OFF" pill reads the contexts listing — nudge it after
+  // every schedule mutation so the badge updates immediately (user report
+  // 2026-07-18: the green badge never moved without a full reload).
+  const refreshContexts = useContextsOptional()?.refresh;
   const [editing, setEditing] = useState<EditingState>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -28,6 +33,7 @@ export default function SchedulesPage() {
     }
     setEditing(null);
     refresh();
+    void refreshContexts?.({ silent: true });
   };
 
   const handleToggleEnabled = async (s: Schedule, next: boolean) => {
@@ -38,6 +44,7 @@ export default function SchedulesPage() {
       return;
     }
     refresh();
+    void refreshContexts?.({ silent: true });
   };
 
   const handleDelete = async (s: Schedule) => {
@@ -48,6 +55,7 @@ export default function SchedulesPage() {
       return;
     }
     refresh();
+    void refreshContexts?.({ silent: true });
   };
 
   return (

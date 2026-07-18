@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import tempfile
+from typing import Optional
 
 from api import wiki_storage
 from api.conflict_model import ConflictStatus, is_safe_page_id
@@ -33,7 +34,9 @@ from api.job_model import (
     JobProgress, JobType, RateLimitError, RetryableError, parse_repo_key,
 )
 from api.jobs import register
-from api.wiki_markdown import EditError, apply_edits
+from api.wiki_markdown import (
+    HeadingAmbiguous, HeadingNotFound, apply_edits,
+)
 # Reuse the existing JSON parse, shrink guard, and baseline resolver.
 from api.jobs.stale_update import (
     _baseline_commit, _parse_llm_json, _shrink_guard,
@@ -42,6 +45,44 @@ from api.jobs.stale_update import (
 logger = logging.getLogger(__name__)
 
 _MAX_PER_RUN = int(os.environ.get("PRELUDE_CONFLICT_MAX_PER_RUN", "25"))
+
+
+def _safe_verify_error(e: BaseException, page_md: Optional[str] = None) -> str:
+    """Analytics-safe rendering of a verify/fix failure (codex CR-001,
+    branch risk review B3 round 2).
+
+    Principle: never persist LLM-controlled text UNLESS it provably already
+    exists in the wiki page on disk — then it is previously-persisted wiki
+    content and adds zero new exposure. Concretely:
+
+    - HeadingNotFound / HeadingAmbiguous: render the STRUCTURED
+      `heading_path` attribute (never the interpolated message). Each
+      element is kept verbatim only if it occurs as a substring of
+      `page_md`; anything else (hallucinated target, smuggled secret) is
+      replaced by a length placeholder. The mismatch case that matters for
+      diagnosis (prod conflict #16: plain-text vs backticked heading) keeps
+      its text — the plain form is a substring of the backticked heading.
+    - json.JSONDecodeError: message is parser-generated (kind + line/col),
+      safe to keep.
+    - Everything else — including InvalidEditOp, whose messages interpolate
+      whole LLM op fields — persists the exception TYPE ONLY; full text
+      stays in the container log via logger.warning.
+
+    Types are matched EXACTLY (no isinstance): a future subclass must opt
+    in consciously rather than inherit the allowlist."""
+    if type(e) in (HeadingNotFound, HeadingAmbiguous):
+        path = getattr(e, "heading_path", None)
+        if isinstance(path, list) and page_md:
+            shown = [
+                el if isinstance(el, str) and el in page_md
+                else f"<not-in-page len={len(str(el))}>"
+                for el in path
+            ]
+            return f"{type(e).__name__}: heading_path={shown!r}"[:300]
+        return type(e).__name__
+    if type(e) is json.JSONDecodeError:
+        return f"{type(e).__name__}: {e}"[:300]
+    return type(e).__name__
 
 
 async def handle_conflict_reconcile(job, store) -> None:
@@ -203,7 +244,12 @@ async def _handle_conflict_reconcile_impl(job, store) -> None:
             await analytics.record(
                 event_type=analytics.E.CONFLICT_DEFERRED, source="worker",
                 job_id=job.job_id, conflict_id=c.id,
-                detail={"reason": "verify_failed"})
+                # Persist the actual exception (capped): with only the
+                # "verify_failed" tag, prod conflict #16's 3-day stall
+                # (2026-07-18) needed a live local repro to diagnose —
+                # the real error lived solely in container logs.
+                detail={"reason": "verify_failed",
+                        "error": _safe_verify_error(e, page_md=current)})
         await store.update_progress(job.job_id, JobProgress(
             steps_total=1, steps_done=0,
             current_step=f"verified {llm_done} (resolved {resolved})",

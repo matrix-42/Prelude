@@ -144,3 +144,70 @@ def test_crlf_input_does_not_explode():
     # parse_sections must tolerate it.
     _, sections = parse_sections(md)
     assert any(s.title == "A" for s in sections)
+
+
+# ---------------------------------------------------------------------------
+# Backtick-heading normalization (prod conflict #16, stuck 3 days, 2026-07-18)
+# ---------------------------------------------------------------------------
+
+_BACKTICK_DOC = """# Architecture & Core Components
+
+## Core Component: `NotificationPublisher<T>`
+
+intro text
+
+### Public API
+
+old api text
+
+## DTO: ServiceReadinessResult
+
+### State Relationships
+
+old state text
+"""
+
+
+def test_find_section_matches_heading_without_backticks():
+    """The LLM reliably emits the RENDERED heading text (no inline-code
+    backticks); exact match fails, the normalized retry must succeed.
+    This exact shape kept prod conflict #16 pending for 3 days."""
+    _, sections = parse_sections(_BACKTICK_DOC)
+    sec = find_section(
+        sections, ["Core Component: NotificationPublisher<T>", "Public API"])
+    assert sec.path[-1] == "Public API"
+
+
+def test_find_section_exact_match_still_wins():
+    _, sections = parse_sections(_BACKTICK_DOC)
+    sec = find_section(
+        sections, ["Core Component: `NotificationPublisher<T>`", "Public API"])
+    assert sec.path[-1] == "Public API"
+
+
+def test_apply_edits_with_backtickless_heading_path():
+    new = apply_edits(_BACKTICK_DOC, [
+        {"op": "replace_section_body",
+         "heading_path": ["Core Component: NotificationPublisher<T>",
+                          "Public API"],
+         "new_body": "new api text"},
+    ])
+    assert "new api text" in new and "old api text" not in new
+
+
+def test_normalized_match_still_raises_on_ambiguity():
+    doc = "# T\n\n## `X`\n\na\n\n## X\n\nb\n"
+    _, sections = parse_sections(doc)
+    import pytest as _pt
+    from api.wiki_markdown import HeadingAmbiguous, HeadingNotFound
+    # exact match resolves the plain one
+    assert find_section(sections, ["X"]).path[-1] == "X"
+    # a backtickless needle that normalizes onto BOTH must stay ambiguous…
+    # exact tier already matches "X" uniquely, so use a needle matching neither
+    # exactly: "`X`" exact-matches the first — verify no false ambiguity.
+    assert find_section(sections, ["`X`"]).path[-1] == "`X`"
+    # and a needle that exact-matches nothing but normalizes onto both must
+    # raise AMBIGUITY specifically (codex CR-002: accepting HeadingNotFound
+    # too would let the normalized tier regress silently).
+    with _pt.raises(HeadingAmbiguous):
+        find_section(sections, [" X "])

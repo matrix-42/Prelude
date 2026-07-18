@@ -10,6 +10,7 @@ import {
   updateSchedule,
   useSchedules,
 } from '@/hooks/useSchedules';
+import { useContextsOptional } from '@/components/ContextsProvider';
 import { CronInput } from './CronInput';
 import { RelativeTime } from './RelativeTime';
 import { StatusBadge } from './StatusBadge';
@@ -183,6 +184,10 @@ function lastRunSummary(jobs: Job[] | null): React.ReactNode {
 
 export function AutoUpdateCard({ repoKey, disabled = false, open }: AutoUpdateCardProps) {
   const { data: schedules, refresh: refreshSchedules } = useSchedules();
+  // Sidebar Auto pill freshness — see the refreshContexts calls below.
+  // OPTIONAL: this card must keep rendering outside ContextsProvider
+  // (standalone/test mounts) — null there, and the nudges become no-ops.
+  const refreshContexts = useContextsOptional()?.refresh;
   const { data: recentJobs, refresh: refreshJobs } = useJobs({
     repo_key: repoKey, job_type: 'STALE_UPDATE', limit: 5,
   });
@@ -349,6 +354,11 @@ export function AutoUpdateCard({ repoKey, disabled = false, open }: AutoUpdateCa
                       return;
                     }
                     refreshSchedules();
+                    // Sidebar's "Auto: ON/OFF" pill reads the contexts
+                    // listing, which otherwise only repolls on its slow
+                    // timer — nudge it so the toggle shows up immediately
+                    // (user report 2026-07-18: the green badge never moved).
+                    void refreshContexts?.({ silent: true });
                   }}
                   className={drawerBtn}
                 >
@@ -433,6 +443,7 @@ export function AutoUpdateCard({ repoKey, disabled = false, open }: AutoUpdateCa
             }
             setEditing(false);
             refreshSchedules();
+            void refreshContexts?.({ silent: true }); // sidebar Auto pill
           }}
         />
       )}

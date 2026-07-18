@@ -418,3 +418,132 @@ async def test_trigger_merges_saved_schedule_params(lifespan_client):
     assert captured["params"]["repo"] == "myrepo"
 
     proceed.set()
+
+
+async def test_trigger_after_failed_job_preserves_params(lifespan_client):
+    """The UI Retry action (POST /api/jobs/trigger/GENERATE_WIKI {repo_key})
+    on a FAILED job recreates the original params IN THE COMMON CASE: the
+    failed job is the newest history row and no saved schedule exists.
+
+    Scope honesty (codex CR-001): Retry is NOT source-job-specific today —
+    the trigger reconstructs params from the NEWEST job for the repo_key
+    (any type) and a saved schedule's params override history. Retrying an
+    older job, or retrying with a diverged schedule, can produce different
+    params; see test_trigger_schedule_overrides_failed_job_history which
+    pins that precedence. Making Retry source-specific is a tracked
+    follow-up. Permanent form of the 2026-07-16 poison-pill experiment's
+    A5 assertion (subfolder omitted — it re-keys identity; covered by the
+    subfolder e2e suite)."""
+    client = lifespan_client["client"]
+    app = lifespan_client["app"]
+    store = app.state.store
+
+    full_params = {
+        **PARAMS_BASE,
+        "excluded_dirs": "docs",
+        "custom_guidance": "MARKER-A5",
+    }
+
+    # Original job dies (handler raises → executor routes to FAILED).
+    async def failing_stub(job, store):
+        raise RuntimeError("poison_pill")
+    _install_handler(app, failing_stub)
+
+    job = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.HIGH,
+        provider=PROVIDER, params=full_params,
+    )
+    for _ in range(80):
+        await asyncio.sleep(0.05)
+        if (await store.get_job(job.job_id)).status == JobStatus.FAILED:
+            break
+    original = await store.get_job(job.job_id)
+    assert original.status == JobStatus.FAILED
+
+    # Retry: capture the new job's effective params.
+    captured: dict = {}
+    proceed = asyncio.Event()
+
+    async def capturing_stub(j, s):
+        captured["params"] = j.params_dict()
+        captured["job_id"] = j.job_id
+        await proceed.wait()
+    _install_handler(app, capturing_stub)
+
+    resp = await client.post(
+        "/api/jobs/trigger/GENERATE_WIKI", json={"repo_key": REPO},
+    )
+    assert resp.status_code == 200
+    new_job_id = resp.json()["job_id"]
+    assert new_job_id != job.job_id
+
+    for _ in range(80):
+        await asyncio.sleep(0.05)
+        if "params" in captured:
+            break
+    assert captured["job_id"] == new_job_id
+
+    # Param fidelity — the experiment's core claim, field by field.
+    for field in ("branch", "excluded_dirs", "custom_guidance", "local_path",
+                  "language", "repo_type", "owner", "repo"):
+        assert captured["params"].get(field) == full_params.get(field), field
+
+    # The FAILED original is immutable — Retry created a sibling, not a
+    # resurrection.
+    assert (await store.get_job(job.job_id)).status == JobStatus.FAILED
+
+    proceed.set()
+
+
+async def test_trigger_schedule_overrides_failed_job_history(lifespan_client):
+    """Pins CURRENT merge precedence (codex CR-001): a saved schedule's
+    params OVERRIDE the failed job's history params on Retry. This is a
+    known product limitation (Retry is repo-scoped, not source-job-scoped);
+    if Retry is ever made source-specific, this test must be consciously
+    updated — do not silently change the precedence."""
+    client = lifespan_client["client"]
+    app = lifespan_client["app"]
+    store = app.state.store
+
+    async def failing_stub(job, store):
+        raise RuntimeError("boom")
+    _install_handler(app, failing_stub)
+    job = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.HIGH,
+        provider=PROVIDER,
+        params={**PARAMS_BASE, "custom_guidance": "from history"},
+    )
+    for _ in range(80):
+        await asyncio.sleep(0.05)
+        if (await store.get_job(job.job_id)).status == JobStatus.FAILED:
+            break
+
+    await app.state.store.upsert_schedule(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        cron="0 2 * * *",
+        params={**PARAMS_BASE, "custom_guidance": "from schedule"},
+        enabled=True,
+    )
+
+    captured: dict = {}
+    proceed = asyncio.Event()
+
+    async def capturing_stub(j, s):
+        captured["params"] = j.params_dict()
+        await proceed.wait()
+    _install_handler(app, capturing_stub)
+
+    resp = await client.post(
+        "/api/jobs/trigger/GENERATE_WIKI", json={"repo_key": REPO},
+    )
+    assert resp.status_code == 200
+    for _ in range(80):
+        await asyncio.sleep(0.05)
+        if "params" in captured:
+            break
+    # Schedule wins over the failed job's history — current behavior.
+    assert captured["params"]["custom_guidance"] == "from schedule"
+
+    proceed.set()

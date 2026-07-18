@@ -8,17 +8,20 @@ Contains:
 """
 
 import asyncio
+import json
 import logging
 import os
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Any, Optional
+from zoneinfo import ZoneInfo
 
 from api.wiki_guidance import append_guidance
 
 from api.wiki_analysis import collect_package_files
 from api import wiki_prompts
 from api import wiki_storage
-from api.job_model import RateLimitError, RetryableError
+from api.job_model import RateLimitError, RetryableError, system_tz
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +97,19 @@ RATE_LIMIT_SIGNALS: tuple[str, ...] = (
     # "You've hit your limit · resets 1:40am (America/Los_Angeles)"
     "hit your limit", "your limit",
     "limit · resets", "limit. resets",
+    # Weekly-cap phrasing: "weekly" sits between "your" and "limit", so the
+    # contiguous signals above do NOT match it (codex CR-001). Complete
+    # CLI-specific phrase ONLY — generic "weekly limit" would misclassify
+    # ordinary prose (codex CR-009).
+    "hit your weekly limit",
+    # Monthly spend cap — REAL wall text captured live 2026-07-17 23:36:
+    # "You've hit your monthly spend limit · raise it at claude.ai/settings/
+    # usage". Carries NO resets time; without this signal the job would go
+    # terminal FAILED instead of pausing (user-approved fix 2026-07-18).
+    # BROAD LIST ONLY (error output) — deliberately NOT in the strict list:
+    # strict scans successful generated content, and a wiki page QUOTING
+    # these phrases would pause the provider globally (branch risk review).
+    "hit your monthly spend limit",
 )
 
 # Signals checked in successful stdout (rc=0). Must be Claude-CLI-specific
@@ -106,12 +122,299 @@ RATE_LIMIT_SIGNALS_STRICT: tuple[str, ...] = (
 )
 
 
+def _error_envelope_text(text: str) -> Optional[str]:
+    """The `result` string of a leading CLI JSON envelope with is_error=true,
+    else None. Lets exit-0 classification run the BROAD limit signals on
+    ERROR envelopes only — never on successful generated content (branch
+    risk review: a wiki page quoting a limit phrase must not classify)."""
+    t = (text or "").lstrip()
+    if not t.startswith("{"):
+        return None
+    try:
+        obj, _end = json.JSONDecoder().raw_decode(t)
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(obj, dict) and obj.get("is_error") is True:
+        res = obj.get("result")
+        return res if isinstance(res, str) else json.dumps(obj)[:2000]
+    return None
+
+
 def _is_rate_limit(text: str, strict: bool = False) -> bool:
     if not text:
         return False
     lo = text.lower()
     signals = RATE_LIMIT_SIGNALS_STRICT if strict else RATE_LIMIT_SIGNALS
     return any(sig in lo for sig in signals)
+
+
+# ---------------------------------------------------------------------------
+# Reset-time parsing.
+#
+# The CLI's limit messages carry the ACTUAL reset moment; parsing it lets the
+# executor schedule the retry at the real boundary instead of the blind
+# 1-hour fallback (fewer wasted requeues → far fewer poison-pill strikes,
+# and the UI countdown becomes accurate). Shapes supported, all evidence-based
+# (jobs.db samples, the CLI bundle's Intl formats, gh issue 52334):
+#   A. "resets 8:30pm" / "resets 1am"            [+ optional "(America/…)"]
+#   B. "resets Thursday 3:00 AM"                  [weekly; weekday + time]
+#   C. "resets Thursday, Oct 24, 3:00 AM"         [weekday + date + time]
+#   D. "resets in 3h 20m" / "resets in 45m"       [relative]
+# Anything else → None → the executor's fallback (unchanged behavior).
+# All returned datetimes are UTC-aware and already include the safety margin
+# (never retry at the exact boundary). Fail-open: any parse hiccup → None.
+# ---------------------------------------------------------------------------
+
+_RESET_MARGIN_DEFAULT = 300       # seconds added past the stated reset
+_WEEKLY_FALLBACK_DEFAULT = 86400  # weekly-shaped but unparsable → 24h retries
+
+
+def _pos_env_seconds(name: str, default: int) -> timedelta:
+    try:
+        v = int(os.environ.get(name, ""))
+        if v < 0:
+            raise ValueError
+        return timedelta(seconds=v)
+    except (TypeError, ValueError, OverflowError):
+        return timedelta(seconds=default)
+
+
+_WEEKDAY_NAMES = {n: i for i, n in enumerate(
+    ("monday", "tuesday", "wednesday", "thursday",
+     "friday", "saturday", "sunday"))}
+_MONTH_NAMES = {n: i + 1 for i, n in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun",
+     "jul", "aug", "sep", "oct", "nov", "dec"))}
+
+_WD = r"(?P<weekday>monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+_MO = r"(?P<month>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?"
+# Tail guard (?![a-zA-Z]) stops prefix overreach: "resets 3amazing" must not
+# parse as 3am (codex CR-003).
+_TIME = (r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*"
+         r"(?P<ampm>[ap])\.?m\.?(?![a-zA-Z0-9])(?![:,;.]?\s*\d)")
+# Capture ANY parenthetical after the time; validation happens in _tz_from —
+# "(UTC)" is a legitimate single-component zone, "(Mars)" must fail closed
+# rather than silently fall back to host time (codex CR-002).
+_TZ = r"(?:\s*\((?P<tz>[^)]+)\))?"
+
+_RESET_DATE_RE = re.compile(
+    r"resets?\s+(?:on\s+)?" + _WD + r"\s*,?\s+" + _MO +
+    r"\s+(?P<day>\d{1,2})\s*,?\s+(?:at\s+)?" + _TIME + _TZ, re.I)
+_RESET_WEEKDAY_RE = re.compile(
+    r"resets?\s+(?:on\s+)?" + _WD + r"\s*,?\s+(?:at\s+)?" + _TIME + _TZ, re.I)
+_RESET_CLOCK_RE = re.compile(
+    r"resets?\s+(?:at\s+)?" + _TIME + _TZ, re.I)
+# Tail guards: the WHOLE duration expression must be consumed — "in 3months"
+# must not read as 3 minutes, "in 3h and 20m" must not read as bare 3h
+# (codex CR-003).
+_RESET_REL_RE = re.compile(
+    r"resets?\s+in\s+(?:(?P<h>\d+)\s*h(?:ours?)?)?\s*"
+    r"(?:(?P<m>\d+)\s*m(?:in(?:utes?)?)?)?"
+    r"(?![a-zA-Z0-9])(?!\s*(?:and\b|[,;&+]\s*\d|\d))", re.I)
+
+
+class _ExplicitTzUnloadable(Exception):
+    """An explicitly named timezone we cannot load — distrust the parse."""
+
+
+def _dangling_paren(text: str, m: "re.Match") -> bool:
+    """A '(' follows the match but the tz group did not consume it (unclosed
+    or otherwise unconsumable parenthetical). Interpreting the time in host
+    tz could be hours wrong — treat as unparsable (codex CR-002)."""
+    if m.groupdict().get("tz"):
+        return False
+    return bool(re.match(r"\s*\(", text[m.end():]))
+
+
+def _tz_from(m: "re.Match") -> Any:
+    raw = m.groupdict().get("tz")
+    if raw is not None:
+        # An explicit parenthetical was consumed: it must name a loadable
+        # zone. Whitespace-only or unknown names fail CLOSED — silently
+        # reinterpreting in host time could be hours wrong (codex CR-002).
+        tzname = raw.strip()
+        if not tzname:
+            raise _ExplicitTzUnloadable("<blank>")
+        try:
+            return ZoneInfo(tzname)
+        except Exception:
+            raise _ExplicitTzUnloadable(tzname)
+    return system_tz()
+
+
+def _hm_from(m: "re.Match") -> Optional[tuple]:
+    h, mi = int(m.group("hour")), int(m.group("minute") or 0)
+    ap = m.group("ampm").lower()
+    if not (1 <= h <= 12) or mi > 59:
+        return None
+    if ap == "a":
+        h = 0 if h == 12 else h          # 12am → 00
+    else:
+        h = 12 if h == 12 else h + 12    # 12pm → 12
+    return h, mi
+
+
+def _wall_candidates_utc(y: int, mo: int, d: int, h: int, mi: int, tz) -> list:
+    """Both DST folds of a local wall time as UTC instants.
+
+    Validated by UTC round-trip: a wall time whose round-trip does not
+    reproduce itself does not exist (spring-forward gap) → [] (reject;
+    conservative per review). Ambiguous fall-back times yield two instants.
+    """
+    out = []
+    for fold in (0, 1):
+        local = datetime(y, mo, d, h, mi, tzinfo=tz, fold=fold)
+        rt = local.astimezone(timezone.utc).astimezone(tz)
+        if (rt.year, rt.month, rt.day, rt.hour, rt.minute) != (y, mo, d, h, mi):
+            continue
+        utc = local.astimezone(timezone.utc)
+        if utc not in out:
+            out.append(utc)
+    return out
+
+
+def _pick(cands: list, now_utc: datetime, margin: timedelta):
+    """Earliest fold whose margin-added instant lies in the future."""
+    for utc in sorted(cands):
+        if utc + margin > now_utc:
+            return utc + margin
+    return None
+
+
+def _parse_reset_time(text: str,
+                      now: Optional[datetime] = None) -> Optional[datetime]:
+    """Extract the reset moment from CLI limit output → UTC datetime + margin.
+
+    None on no match / any doubt (caller falls back). MARGIN FIRST, then
+    rollover: "resets 8:30pm" seen at 20:30:05 → today 20:35, not tomorrow.
+    """
+    if not text:
+        return None
+    try:
+        margin = _pos_env_seconds(
+            "PRELUDE_RATE_LIMIT_RESET_MARGIN_SECONDS", _RESET_MARGIN_DEFAULT)
+        now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+
+        m = _RESET_DATE_RE.search(text)
+        if m:
+            if _dangling_paren(text, m):
+                return None
+            hm = _hm_from(m)
+            if not hm:
+                return None
+            tz = _tz_from(m)
+            local_now = now_utc.astimezone(tz)
+            mo = _MONTH_NAMES[m.group("month").lower()[:3]]
+            day = int(m.group("day"))
+            wd = _WEEKDAY_NAMES[m.group("weekday").lower()]
+            for year in (local_now.year, local_now.year + 1):
+                # The shape is redundant (weekday AND date): a mismatch
+                # proves mis-parse or corruption — fail on doubt
+                # (codex CR-004). Invalid dates (Feb 30) also skip.
+                try:
+                    if datetime(year, mo, day).weekday() != wd:
+                        continue
+                except ValueError:
+                    continue
+                cands = _wall_candidates_utc(year, mo, day, *hm, tz)
+                got = _pick(cands, now_utc, margin)
+                if got:
+                    cap = now_utc + timedelta(days=8) + margin
+                    return got if got <= cap else None
+            return None
+
+        m = _RESET_WEEKDAY_RE.search(text)
+        if m:
+            if _dangling_paren(text, m):
+                return None
+            hm = _hm_from(m)
+            if not hm:
+                return None
+            tz = _tz_from(m)
+            local_now = now_utc.astimezone(tz)
+            target = _WEEKDAY_NAMES[m.group("weekday").lower()]
+            delta0 = (target - local_now.weekday()) % 7
+            for add in (delta0, delta0 + 7):
+                base = local_now.date() + timedelta(days=add)
+                cands = _wall_candidates_utc(
+                    base.year, base.month, base.day, *hm, tz)
+                if not cands:
+                    return None  # named day's wall time is a DST gap
+                got = _pick(cands, now_utc, margin)
+                if got:
+                    cap = now_utc + timedelta(days=8) + margin
+                    return got if got <= cap else None
+            return None
+
+        m = _RESET_CLOCK_RE.search(text)
+        if m:
+            if _dangling_paren(text, m):
+                return None
+            hm = _hm_from(m)
+            if not hm:
+                return None
+            tz = _tz_from(m)
+            local_now = now_utc.astimezone(tz)
+            today = local_now.date()
+            cands = _wall_candidates_utc(
+                today.year, today.month, today.day, *hm, tz)
+            if not cands:
+                return None  # today's wall time is a DST gap — distrust
+            got = _pick(cands, now_utc, margin)
+            if got is None:  # already passed → tomorrow
+                nxt = today + timedelta(days=1)
+                cands = _wall_candidates_utc(
+                    nxt.year, nxt.month, nxt.day, *hm, tz)
+                if not cands:
+                    return None
+                got = _pick(cands, now_utc, margin)
+            if got:
+                cap = now_utc + timedelta(hours=25) + margin
+                return got if got <= cap else None
+            return None
+
+        m = _RESET_REL_RE.search(text)
+        if m and (m.group("h") or m.group("m")):
+            total = timedelta(hours=int(m.group("h") or 0),
+                              minutes=int(m.group("m") or 0))
+            if total <= timedelta(0):
+                return None
+            got = now_utc + total + margin
+            cap = now_utc + timedelta(days=8) + margin
+            return got if got <= cap else None
+
+        return None
+    except _ExplicitTzUnloadable:
+        return None
+    except Exception:  # noqa: BLE001 — fail-open, never break classification
+        return None
+
+
+def _reset_retry_at(text: str) -> Optional[datetime]:
+    """retry_at for a rate-limited CLI failure.
+
+    Parsed reset moment when the message carries one. A weekly-limit message
+    we could NOT parse gets a conservative 24h retry hint instead of the 1h
+    default — 10 poison-pill strikes × 24h outlast any weekly window, so an
+    unparsed weekly wall can no longer kill the job. (A weekly message WITH a
+    parseable clock is trusted: observed weekly displays are genuine rolling-
+    window boundaries, and every retry re-parses a fresh message, bounding
+    strikes to ~1/day — user decision 2026-07-17.) Everything else → None.
+    """
+    parsed = _parse_reset_time(text)
+    if parsed is not None:
+        return parsed
+    # No second _is_rate_limit gate here: every call site invokes this only
+    # AFTER classifying the failure as a rate limit (codex CR-001).
+    # Weekly cap and monthly spend cap both block for day-scale windows and
+    # state no reset time → 24h retry hints (10 poison-pill strikes × 24h
+    # outlast either window). Ordinary unparsed limits keep the 1h fallback.
+    if text and ("weekly" in text.lower()
+                 or "monthly spend limit" in text.lower()):
+        return datetime.now(timezone.utc) + _pos_env_seconds(
+            "PRELUDE_RATE_LIMIT_WEEKLY_FALLBACK_SECONDS",
+            _WEEKLY_FALLBACK_DEFAULT)
+    return None
 
 
 # Transient server-side failures the CLI surfaces (HTTP 5xx). These are
@@ -247,7 +550,8 @@ async def call_llm(
                 # a quota wall.
                 if _is_rate_limit(combined):
                     raise RateLimitError(
-                        retry_at=None, scope="provider", provider=provider,
+                        retry_at=_reset_retry_at(combined),
+                        scope="provider", provider=provider,
                         message=error_msg,
                     )
                 # Silent exit non-zero (both streams empty) is the
@@ -353,11 +657,18 @@ async def call_llm(
                 )
 
             # Some providers signal rate-limit in stdout text rather than
-            # exit code. Use strict patterns only — broad terms like
-            # "rate limit" can appear in legitimate wiki content.
-            if _is_rate_limit(response_text[:2000], strict=True):
+            # exit code. Two tiers: an is_error JSON envelope gets the BROAD
+            # signals (it is CLI error output, not content); plain text gets
+            # strict patterns only — broad terms like "rate limit" (or the
+            # weekly/monthly phrases) can appear in legitimate wiki content.
+            # NOTE: the envelope was already unwrapped into response_text
+            # above — detect it on the RAW stdout, not the unwrapped text.
+            _env_text = _error_envelope_text((stdout or "")[:4000])
+            if (_env_text is not None and _is_rate_limit(_env_text)) or \
+                    _is_rate_limit(response_text[:2000], strict=True):
                 raise RateLimitError(
-                    retry_at=None, scope="provider", provider=provider,
+                    retry_at=_reset_retry_at(_env_text or response_text[:2000]),
+                    scope="provider", provider=provider,
                     message=response_text[:200],
                 )
 

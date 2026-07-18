@@ -267,6 +267,104 @@ async def test_poison_pill_routes_to_failed(store):
     final = await store.get_job(job.job_id)
     assert final.status == JobStatus.FAILED
     assert final.error == "poison_pill"
+    # Live-experiment finding D1 (2026-07-16): the reroute must PERSIST the
+    # bumped strike count — the row used to keep its pre-reroute value,
+    # hiding how many strikes the job actually accrued.
+    assert final.requeue_count == POISON_PILL_CAP + 1
+
+
+async def test_retry_at_persisted_as_utc(store):
+    """retry_at is compared lexicographically in SQL, so every stored value
+    must share one offset: persistence canonicalizes to UTC regardless of
+    the producer's zone (parsed reset times are UTC, fallbacks system-tz)."""
+    from datetime import timezone as _tz, timedelta as _td
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    local_dt = now_aware() + _td(hours=2)   # aware, system tz (may be -07:00)
+    await store.transition(
+        job.job_id, JobStatus.RATE_LIMITED, resume_context={},
+        retry_at=local_dt,
+    )
+    from datetime import datetime as _dt
+    refreshed = await store.get_job(job.job_id)
+    assert refreshed.retry_at is not None
+    stored = refreshed.retry_at
+    stored_dt = _dt.fromisoformat(stored) if isinstance(stored, str) else stored
+    assert stored_dt.utcoffset() == _td(0)            # stored as UTC offset
+    assert stored_dt == local_dt.astimezone(_tz.utc)  # same instant
+
+
+async def test_legacy_offset_retry_at_normalized_on_open(store):
+    """codex CR-005: rows written by the pre-UTC code carry a system-tz
+    offset and are not lexicographically comparable with the new UTC
+    strings — opening the store must rewrite them to UTC (idempotently)."""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    from zoneinfo import ZoneInfo as _Z
+    from api.job_store import JobStore, _connect
+    job = await _new_job(store)
+    # Simulate a legacy write: raw offset-bearing string, future instant.
+    legacy = (_dt.now(_Z("America/Los_Angeles")) + _td(hours=3)).isoformat()
+    with _connect(store._db_path) as conn:
+        conn.execute("UPDATE jobs SET retry_at=? WHERE job_id=?",
+                     (legacy, job.job_id))
+    reopened = JobStore(db_path=store._db_path)  # __init__ runs normalization
+    refreshed = await reopened.get_job(job.job_id)
+    stored = refreshed.retry_at
+    s = stored if isinstance(stored, str) else stored.isoformat()
+    assert s.endswith("+00:00")
+    assert _dt.fromisoformat(s) == _dt.fromisoformat(legacy).astimezone(_tz.utc)
+
+
+def test_utc_iso_sort_order_matches_chronology():
+    """Property: mixed-zone producers, one string ordering — lexicographic
+    sort of _utc_iso outputs equals chronological sort."""
+    from datetime import datetime, timezone as _tz
+    from zoneinfo import ZoneInfo as _Z
+    from api.job_store import _utc_iso
+    la = _Z("America/Los_Angeles")
+    times = [
+        datetime(2026, 7, 17, 13, 0, tzinfo=la),                # 20:00Z
+        datetime(2026, 7, 17, 19, 30, tzinfo=_tz.utc),          # 19:30Z
+        datetime(2026, 7, 18, 4, 0, tzinfo=_Z("Asia/Shanghai")),  # 20:00Z 17th
+        datetime(2026, 7, 17, 22, 45, tzinfo=_tz.utc),          # 22:45Z
+    ]
+    strings = [_utc_iso(t) for t in times]
+    chrono = [s for _, s in sorted(zip(times, strings), key=lambda p: p[0])]
+    assert sorted(strings) == chrono
+
+
+async def test_completed_clears_stale_rate_limit_error(store):
+    """A job that recovers from a RATE_LIMITED episode and completes must
+    not keep the episode's error string (live-experiment finding D3,
+    2026-07-16: COMPLETED rows retained e.g. "overloaded")."""
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await store.transition(
+        job.job_id, JobStatus.RATE_LIMITED, resume_context={},
+        retry_at=now_aware() + timedelta(hours=1), error="overloaded",
+    )
+    assert (await store.get_job(job.job_id)).error == "overloaded"
+    await store.transition(job.job_id, JobStatus.PENDING)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await store.transition(job.job_id, JobStatus.COMPLETED)
+    final = await store.get_job(job.job_id)
+    assert final.status == JobStatus.COMPLETED
+    assert final.error is None
+
+
+async def test_completed_with_explicit_error_keeps_it(store):
+    """Pin the clear-on-COMPLETED exception (branch risk review M6): the
+    auto-clear only fires when NO error kwarg is passed. A caller completing
+    a job WITH an explicit error (e.g. completed-with-warnings) must see
+    that error persisted — the explicit-error branch outranks the clear."""
+    job = await _new_job(store)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await store.transition(
+        job.job_id, JobStatus.COMPLETED, error="completed with 2 short pages",
+    )
+    final = await store.get_job(job.job_id)
+    assert final.status == JobStatus.COMPLETED
+    assert final.error == "completed with 2 short pages"
 
 
 async def _accumulate_requeues(store, job_id, n):
@@ -336,6 +434,10 @@ async def test_no_progress_still_poison_pills(store):
     final = await store.get_job(job.job_id)
     assert final.status == JobStatus.FAILED
     assert final.error == "poison_pill"
+    # Live-experiment finding D1 (2026-07-16): the reroute must PERSIST the
+    # bumped strike count — the row used to keep its pre-reroute value,
+    # hiding how many strikes the job actually accrued.
+    assert final.requeue_count == POISON_PILL_CAP + 1
 
 
 async def test_retry_max_routes_to_failed(store):
@@ -356,6 +458,10 @@ async def test_retry_max_routes_to_failed(store):
     )
     assert out.status == JobStatus.FAILED
     assert out.error in ("retry_max_exceeded", "net glitch")
+    # Companion to the poison-pill persistence fix: the retry-max reroute
+    # must also PERSIST its bumped counter (it can regress independently).
+    final = await store.get_job(job.job_id)
+    assert final.retry_count == RETRY_MAX + 1
 
 
 # ---------------------------------------------------------------------------
@@ -591,3 +697,63 @@ async def test_filter_providers_subtracts_unavailable(store):
     )
     out = await store.filter_providers({"p1", "p2"})
     assert out == {"p2"}
+
+
+# ---------------------------------------------------------------------------
+# latest_jobs_by_repo (Generating-badge listing query)
+# ---------------------------------------------------------------------------
+
+async def test_latest_jobs_by_repo_newest_per_key_and_type_filtered(store):
+    """Functional contract: one entry per repo_key — the NEWEST job of the
+    requested type — and other job types never bleed in."""
+    repo_b = make_repo_key("local", "bob", "otherrepo", "en", "main")
+    older = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS,
+    )
+    # Terminal-ize so idempotency doesn't return the same row again.
+    await store.transition(older.job_id, JobStatus.RUNNING)
+    await store.transition(older.job_id, JobStatus.COMPLETED)
+    newer = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=REPO,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params={**PARAMS, "tier": "small"},
+    )
+    await store.create_job(
+        job_type=JobType.STALE_UPDATE, repo_key=repo_b,
+        trigger=TriggerType.MANUAL, priority=Priority.NORMAL,
+        provider=PROVIDER, params=PARAMS,
+    )
+
+    out = await store.latest_jobs_by_repo(JobType.GENERATE_WIKI)
+    assert set(out) == {REPO}                    # STALE_UPDATE repo absent
+    assert out[REPO].job_id == newer.job_id     # newest wins
+
+
+async def test_latest_jobs_by_repo_uses_covering_index(store, db_path):
+    """Branch risk review B4: this query runs on every processed-projects
+    poll (20-60s per open tab). Without idx_jobs_type_repo_created SQLite
+    plans `SCAN jobs` + a temp B-tree sort, so listing latency grows with
+    total 180-day job history. Pin the plan (EXPLAIN QUERY PLAN on the
+    verbatim query from _latest_jobs_by_repo_sync): index SEARCH, no
+    full-table scan, no sort."""
+    import sqlite3
+    conn = sqlite3.connect(str(db_path))  # schema created by `store` fixture
+    try:
+        plan_rows = conn.execute(
+            "EXPLAIN QUERY PLAN "
+            "SELECT * FROM ("
+            "    SELECT *, ROW_NUMBER() OVER ("
+            "        PARTITION BY repo_key ORDER BY created_at DESC"
+            "    ) AS rn"
+            "    FROM jobs WHERE job_type = ?"
+            ") WHERE rn = 1",
+            ("GENERATE_WIKI",),
+        ).fetchall()
+    finally:
+        conn.close()
+    plan = " | ".join(str(r[-1]) for r in plan_rows)
+    assert "idx_jobs_type_repo_created" in plan, plan
+    assert "SCAN jobs" not in plan, plan          # never a full-table scan
+    assert "USE TEMP B-TREE" not in plan, plan    # index order feeds the window

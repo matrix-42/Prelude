@@ -695,3 +695,245 @@ async def test_baseline_source_makes_it_into_prompt(
     assert captured["cwd"] == str(repo_dir)
     assert (await store.get_conflict(c.id)).status \
         == ConflictStatus.DISMISSED_ALREADY_CORRECT
+
+
+async def test_deferred_analytics_carries_error_text(
+        store, monkeypatch, llm_stub):
+    """Observability fix (prod conflict #16, 2026-07-18): a verify failure
+    must record CONFLICT_DEFERRED with a diagnosable error in detail — with
+    only the 'verify_failed' tag, diagnosing the 3-day stall required a live
+    repro because the real error existed solely in container logs.
+
+    The diagnosability pole of the redaction contract (B3 round 2): a
+    heading target whose text EXISTS in the page (here 'Intro paragraph' —
+    body text, not a heading) is persisted verbatim, because it is already
+    on-disk wiki content. Raised organically through the real apply_edits."""
+    import api.jobs.conflict_reconcile as cr
+    from api import analytics
+
+    sd = _storage_dir()
+    _write_page(sd, "page-boom", ORIGINAL_MD)
+    _patch_ctx(monkeypatch, _ctx(sd))
+    await _make_pending(store, page="page-boom", claim="b", ref="rb")
+
+    llm_stub.set_response(json.dumps({
+        "verdict": "fix", "reason": "wrong body", "mode": "edits",
+        "edits": [{"op": "replace_section_body",
+                   "heading_path": ["Intro paragraph"], "new_body": "x"}],
+    }))
+
+    recorded: list = []
+    async def capture(**kw):
+        recorded.append(kw)
+    # conflict_reconcile does `from api import analytics` inside functions,
+    # so patch the module object itself.
+    monkeypatch.setattr(analytics, "record", capture)
+
+    job = await _make_reconcile_job(store)
+    await cr.handle_conflict_reconcile(job, store)
+
+    deferred = [r for r in recorded
+                if r.get("event_type") == analytics.E.CONFLICT_DEFERRED]
+    assert deferred, f"no CONFLICT_DEFERRED among {[r.get('event_type') for r in recorded]}"
+    detail = deferred[0].get("detail") or {}
+    assert detail.get("reason") == "verify_failed"
+    # In-page target text survives redaction — that is the diagnosability
+    # that mattered for prod #16 (which heading the LLM aimed at).
+    assert detail.get("error") == \
+        "HeadingNotFound: heading_path=['Intro paragraph']"
+
+
+async def test_deferred_analytics_redacts_heading_path_not_in_page(
+        store, monkeypatch, llm_stub):
+    """Adversarial pole (codex round-2 BLOCKING): a secret-shaped string
+    riding in heading_path — NOT present anywhere in the page — must never
+    reach analytics; it is replaced by a length placeholder. Raised
+    organically through the real apply_edits/find_section path."""
+    import api.jobs.conflict_reconcile as cr
+    from api import analytics
+
+    sd = _storage_dir()
+    _write_page(sd, "page-hpath", ORIGINAL_MD)
+    _patch_ctx(monkeypatch, _ctx(sd))
+    await _make_pending(store, page="page-hpath", claim="b", ref="rb")
+
+    smuggled = "NOT-A-REAL-credential-hunter2"
+    llm_stub.set_response(json.dumps({
+        "verdict": "fix", "reason": "malformed", "mode": "edits",
+        "edits": [{"op": "replace_section_body",
+                   "heading_path": [smuggled], "new_body": "x"}],
+    }))
+
+    recorded: list = []
+    async def capture(**kw):
+        recorded.append(kw)
+    monkeypatch.setattr(analytics, "record", capture)
+
+    job = await _make_reconcile_job(store)
+    await cr.handle_conflict_reconcile(job, store)
+
+    deferred = [r for r in recorded
+                if r.get("event_type") == analytics.E.CONFLICT_DEFERRED]
+    assert deferred
+    detail = deferred[0].get("detail") or {}
+    assert detail.get("error") == \
+        f"HeadingNotFound: heading_path=['<not-in-page len={len(smuggled)}>']"
+    assert smuggled not in json.dumps(detail)
+
+
+async def test_deferred_analytics_redacts_non_structural_errors(
+        store, monkeypatch, llm_stub):
+    """codex CR-001: provider/CLI/generic failures may embed model output or
+    credentials — analytics must carry the exception TYPE only."""
+    import api.jobs.conflict_reconcile as cr
+    from api import analytics
+
+    sd = _storage_dir()
+    _write_page(sd, "page-boom", ORIGINAL_MD)
+    _patch_ctx(monkeypatch, _ctx(sd))
+    await _make_pending(store, page="page-boom", claim="b", ref="rb")
+
+    async def blow_up(provider, model, prompt, cwd=None, effort=None):
+        raise RuntimeError("secret-laden CLI output: token=abc123")
+    from api import wiki_llm
+    monkeypatch.setattr(wiki_llm, "call_llm", blow_up)
+
+    recorded: list = []
+    async def capture(**kw):
+        recorded.append(kw)
+    monkeypatch.setattr(analytics, "record", capture)
+
+    job = await _make_reconcile_job(store)
+    await cr.handle_conflict_reconcile(job, store)
+
+    deferred = [r for r in recorded
+                if r.get("event_type") == analytics.E.CONFLICT_DEFERRED]
+    assert deferred
+    err = (deferred[0].get("detail") or {}).get("error")
+    assert err == "RuntimeError"          # type only
+    assert "token" not in (err or "")     # nothing leaked
+
+
+async def test_deferred_analytics_redacts_invalid_edit_op(
+        store, monkeypatch, llm_stub):
+    """Adversarial (branch risk review B3): InvalidEditOp messages interpolate
+    LLM-controlled op fields verbatim — a malformed response can smuggle
+    arbitrary model output (here a secret-shaped string IN the op name, which
+    the real `apply_edits` echoes into the message as `Unknown op=...`).
+    Unlike the heading-path types it must NOT be allowlisted: analytics gets
+    the type name only. Raised organically through the full verify path, not
+    a hand-crafted raise."""
+    import api.jobs.conflict_reconcile as cr
+    from api import analytics
+
+    sd = _storage_dir()
+    _write_page(sd, "page-evil", ORIGINAL_MD)
+    _patch_ctx(monkeypatch, _ctx(sd))
+    await _make_pending(store, page="page-evil", claim="b", ref="rb")
+
+    llm_stub.set_response(json.dumps({
+        "verdict": "fix", "reason": "malformed", "mode": "edits",
+        "edits": [{"op": "AKIA_FAKE_SECRET_TOKEN_1234",
+                   "heading_path": ["Body"], "new_body": "x"}],
+    }))
+
+    recorded: list = []
+    async def capture(**kw):
+        recorded.append(kw)
+    monkeypatch.setattr(analytics, "record", capture)
+
+    job = await _make_reconcile_job(store)
+    await cr.handle_conflict_reconcile(job, store)
+
+    deferred = [r for r in recorded
+                if r.get("event_type") == analytics.E.CONFLICT_DEFERRED]
+    assert deferred
+    err = (deferred[0].get("detail") or {}).get("error")
+    assert err == "InvalidEditOp"                # type only, no message
+    assert "AKIA_FAKE_SECRET" not in json.dumps(
+        deferred[0].get("detail") or {})         # secret nowhere in detail
+
+
+def test_safe_verify_error_contract_per_type():
+    """Pin the full `_safe_verify_error` contract, one case per persisted
+    exception shape (branch risk review B3 round 2 — every shape gets an
+    explicit verdict, so a future subclass addition must consciously choose).
+
+    Nothing LLM-controlled is persisted unless it already exists in the
+    page: HeadingNotFound/HeadingAmbiguous render the STRUCTURED
+    heading_path with per-element in-page redaction (never the message
+    text); json.JSONDecodeError keeps its parser-generated message;
+    InvalidEditOp, the EditError base, subclasses of allowlisted types, and
+    everything else render the type name only."""
+    from api.jobs.conflict_reconcile import _safe_verify_error
+    from api.wiki_markdown import (
+        EditError, HeadingAmbiguous, HeadingNotFound, InvalidEditOp,
+    )
+
+    page = "# Overview\n\n## `foo()`\n\nbody text\n"
+    # Deliberately fake, secret-SHAPED marker (never a real credential).
+    marker = "NOT-A-REAL-credential-hunter2"
+
+    # In-page element kept verbatim; the prod-#16 shape (plain-text target
+    # vs backticked heading) keeps its text — substring of the heading.
+    e = HeadingNotFound("msg ignored", heading_path=["foo()"])
+    assert _safe_verify_error(e, page_md=page) == \
+        "HeadingNotFound: heading_path=['foo()']"
+    # Not-in-page element → length placeholder; mixed path redacts per
+    # element.
+    e = HeadingAmbiguous("msg ignored", heading_path=["Overview", marker])
+    assert _safe_verify_error(e, page_md=page) == (
+        "HeadingAmbiguous: heading_path=['Overview', "
+        f"'<not-in-page len={len(marker)}>']")
+    # The interpolated MESSAGE is never trusted — a secret-laden message
+    # with no structured path renders type-only.
+    e = HeadingNotFound(f"No section matches heading_path=[{marker!r}]")
+    assert _safe_verify_error(e, page_md=page) == "HeadingNotFound"
+    # No page content available → type-only (nothing to prove safety
+    # against).
+    e = HeadingNotFound("msg", heading_path=["foo()"])
+    assert _safe_verify_error(e, page_md=None) == "HeadingNotFound"
+
+    # Exact-type allowlist: a SUBCLASS of an allowlisted type is not
+    # trusted.
+    class SneakyNotFound(HeadingNotFound):
+        pass
+    e = SneakyNotFound("msg", heading_path=[marker])
+    assert _safe_verify_error(e, page_md=marker) == "SneakyNotFound"
+
+    jde = json.JSONDecodeError("Expecting value", "not json", 0)
+    assert _safe_verify_error(jde).startswith("JSONDecodeError: Expecting value")
+
+    for exc in (InvalidEditOp(f"Unknown op={marker!r}"),
+                EditError(marker),
+                RuntimeError(marker),
+                ValueError(marker)):
+        rendered = _safe_verify_error(exc)
+        assert rendered == type(exc).__name__
+        assert marker not in rendered
+
+    # Cap applies to the structured rendering too.
+    long_el = "y" * 500
+    e = HeadingNotFound("msg", heading_path=[long_el])
+    assert len(_safe_verify_error(e, page_md=long_el)) == 300
+
+
+def test_heading_ambiguous_organic_raise_carries_structured_path():
+    """The REAL HeadingAmbiguous raise site must attach heading_path (codex
+    round 3: only hand-built instances were tested, so the raise site could
+    silently stop attaching it and analytics would degrade to type-only).
+    Two same-named headings under different parents → organic ambiguity via
+    the real apply_edits, then assert the structured rendering."""
+    from api.jobs.conflict_reconcile import _safe_verify_error
+    from api.wiki_markdown import HeadingAmbiguous, apply_edits
+
+    page = (
+        "# Alpha\n\n## Same\n\nbody a\n\n"
+        "# Beta\n\n## Same\n\nbody b\n"
+    )
+    with pytest.raises(HeadingAmbiguous) as ei:
+        apply_edits(page, [{"op": "replace_section_body",
+                            "heading_path": ["Same"], "new_body": "x"}])
+    assert ei.value.heading_path == ["Same"]
+    assert _safe_verify_error(ei.value, page_md=page) == \
+        "HeadingAmbiguous: heading_path=['Same']"

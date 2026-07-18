@@ -39,6 +39,13 @@ export interface ProjectContext {
   token_state?: string | null;
   token_days_left?: number | null;
   page_count?: number | null;
+  /** An active GENERATE_WIKI job exists for this wiki (onboarding or
+   *  regenerate in flight). Drives the sidebar card's Generating badge. */
+  generating?: boolean;
+  /** Live pages_completed of that job (may exceed the initial estimate). */
+  generating_pages?: number | null;
+  /** That job is currently RATE_LIMITED (paused, will auto-resume). */
+  generating_paused?: boolean;
   module_count?: number | null;
   faq_count?: number | null;
 }

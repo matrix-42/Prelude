@@ -141,8 +141,30 @@ function ContextRowBody({ c }: { c: ProjectContext }) {
             {c.branch}
           </span>
         ) : null}
+        {/* Generating and DIRTY are INDEPENDENT facts and can coexist
+            (branch risk review M2): a dirty checkout that starts a regen
+            must not lose its safety warning while the badge shows progress. */}
+        {c.generating ? (
+          /* Live-generation badge (user request 2026-07-18): a card whose
+             wiki is still being generated must say so at a glance. Pulsing
+             dot + accent tint while running; warning tint when the job is
+             rate-limit paused (it auto-resumes — not an error). */
+          <span
+            data-testid="card-generating-badge"
+            className={`ml-auto flex shrink-0 items-center gap-1 rounded-full px-1.5 text-[10px] font-semibold tracking-wide ${
+              c.generating_paused
+                ? 'bg-[color:var(--warning-soft)] text-[color:var(--warning-fg)]'
+                : 'bg-[color:var(--accent-soft)] text-[color:var(--accent-fg)]'
+            }`}
+          >
+            <span aria-hidden className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />
+            {c.generating_paused
+              ? 'Generating · paused (rate limit)'
+              : `Generating${c.generating_pages ? ` · ${c.generating_pages} pages` : ''}`}
+          </span>
+        ) : null}
         {c.git?.dirty ? (
-          <span className="ml-auto shrink-0 rounded-full bg-[color:var(--danger-soft)] px-1.5 text-[10px] font-semibold tracking-wide text-[color:var(--danger-fg)]">
+          <span className={`${c.generating ? '' : 'ml-auto '}shrink-0 rounded-full bg-[color:var(--danger-soft)] px-1.5 text-[10px] font-semibold tracking-wide text-[color:var(--danger-fg)]`}>
             DIRTY
           </span>
         ) : null}

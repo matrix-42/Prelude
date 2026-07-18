@@ -181,3 +181,75 @@ def test_processed_project_entry_contract_covers_frontend_fields():
     # The three stat-chip counts specifically are Optional[int].
     for f in ("page_count", "module_count", "faq_count"):
         assert f in model_fields
+
+
+async def test_processed_projects_generating_badge_fields(client, app):
+    """Live-generation badge (2026-07-18): an entry whose wiki has an ACTIVE
+    GENERATE_WIKI job carries generating=True (+ live pages, + paused flag
+    when RATE_LIMITED); an entry without one stays None/absent (both poles)."""
+    from api import wiki_storage
+    from api.job_model import (
+        JobStatus, JobType, Priority, TriggerType, make_repo_key, now_aware,
+    )
+    from datetime import timedelta
+
+    from api.api import _get_store
+    store = _get_store()  # lazily binds app.state.store, same as the endpoint
+
+    # Pole 1: wiki WITH an active (RATE_LIMITED) generate job.
+    wiki_storage.update_generation_yaml_safe(
+        wiki_storage.get_storage_dir("alice", "genning", "local", "en", "main"),
+        updates={"init": {"owner": "alice", "repo": "genning",
+                          "repo_type": "local", "language": "en",
+                          "branch": "main"}},
+    )
+    rk = make_repo_key("local", "alice", "genning", "en", "main")
+    job = await store.create_job(
+        job_type=JobType.GENERATE_WIKI, repo_key=rk,
+        trigger=TriggerType.MANUAL, priority=Priority.HIGH,
+        provider="claude-code-subscription",
+        params={"owner": "alice", "repo": "genning", "repo_type": "local",
+                "language": "en", "branch": "main", "local_path": "/tmp/x"},
+    )
+    from api.job_model import JobProgress
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    await store.update_progress(job.job_id, JobProgress(
+        pages_total=10, pages_completed=7, steps_total=1, steps_done=0,
+        current_step="Module x", pages_done=[]))
+    await store.transition(
+        job.job_id, JobStatus.RATE_LIMITED, resume_context={},
+        retry_at=now_aware() + timedelta(hours=1))
+
+    # Pole 2: wiki WITHOUT any generate job.
+    wiki_storage.update_generation_yaml_safe(
+        wiki_storage.get_storage_dir("alice", "idle", "local", "en", "main"),
+        updates={"init": {"owner": "alice", "repo": "idle",
+                          "repo_type": "local", "language": "en",
+                          "branch": "main"}},
+    )
+
+    resp = await client.get("/api/processed_projects")
+    assert resp.status_code == 200
+    body = resp.json()
+    genning = next(e for e in body if e["repo"] == "genning")
+    idle = next(e for e in body if e["repo"] == "idle")
+
+    assert genning["generating"] is True
+    assert genning["generating_paused"] is True
+    assert genning["generating_pages"] == 7
+    assert not idle.get("generating")
+    assert not idle.get("generating_paused")
+
+    # Pole 3: RUNNING (not paused) — badge on, paused off.
+    await store.transition(job.job_id, JobStatus.PENDING)
+    await store.transition(job.job_id, JobStatus.RUNNING)
+    body = (await client.get("/api/processed_projects")).json()
+    genning = next(e for e in body if e["repo"] == "genning")
+    assert genning["generating"] is True
+    assert genning["generating_paused"] is False
+
+    # Pole 4: newest job terminal (COMPLETED) — badge disappears.
+    await store.transition(job.job_id, JobStatus.COMPLETED)
+    body = (await client.get("/api/processed_projects")).json()
+    genning = next(e for e in body if e["repo"] == "genning")
+    assert not genning.get("generating")
