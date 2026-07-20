@@ -1,6 +1,6 @@
 ---
 name: prelude
-description: Look up pre-generated architectural context about this codebase. Invoke this skill whenever the user (1) pastes a diff or asks you to review code, (2) asks what a change could break or which modules a change affects, (3) asks how a module/service/entity works or relates to others, (4) asks about business flows, revisions, installs, or cross-module interactions, (5) asks a question containing specific class/service/entity names from this repo, or (6) is about to write code that modifies an existing module. The skill provides cross-module dependencies, reverse references, and business flows that are not obvious from grepping source.
+description: Pre-generated context about THIS repository, including cross-module dependencies, reverse references, business flows, configuration, build/packaging, and where repository-specific things live or happen. Invoke for QUESTIONS or TASKS/instructions, however terse, when the user (1) wants to locate how/where something in this codebase is configured, defined, generated, triggered, or done, or look up a repo-specific fact/value—e.g. a setting, timeout, entry point, build/packaging step, generated client, or external-command call site; (2) wants every usage, caller, or reference of a repo class, service, function, or config; (3) names a specific class, service, entity, file, or component from this repo, even just 'what is X' / 'X 是干吗的'; (4) pastes a diff or requests code review; (5) asks what a change could break or which modules/callers it affects; (6) asks how a module, service, entity, or component works or relates to others; (7) is about to modify code in an existing repo module; or (8) asks about business flows, revisions, installs, or cross-module interactions. Includes repo-specific build tooling, shell/external-command execution, configuration, and Rust/peripheral components—not only high-level architecture. For these requests, consult it for context grep may miss, then verify in live source. Do not invoke for generic language, Git, Maven, regex, or shell-how-to questions that need no facts about this repo.
 allowed-tools: Bash(bash *skills/prelude/scripts/prelude.sh*) Bash(git remote get-url *) Bash(git rev-parse *) Bash(git merge-base *) Bash(git -C * remote get-url *) Bash(git -C * rev-parse *) Bash(git -C * merge-base *)
 ---
 
@@ -168,32 +168,31 @@ skipped. Semantics:
 On exit 0, proceed to step 3 (`pages/<wiki-key>/index.md` will exist —
 remember: all `pages/...` paths below are relative to that key directory).
 
-### 3. Orientation — read FAQ pages AND module pages TOGETHER, before any source
+### 3. Orientation — read relevant wiki pages before any source
 
-This is ONE mandatory orientation step, done **before any source read**. Precedence,
-stated once: always inspect the FAQ index AND the atlas; open every plausibly-relevant
-FAQ page and the relevant module pages the atlas links. The ONE exception: if a single
-FAQ page **fully** answers the question, the module pages become optional. Source
-verification (step 4) is always required, whichever path you took.
+Before reading source, inspect the FAQ index and atlas together. Source
+verification in step 4 remains required.
 
-**3a — FAQ.** Read `pages/prelude-faq/index.md` (when it exists). It lists real
-questions previously asked about this repo with source-verified answers. Match the
-user's question against BOTH the Question column and the Also-asked column (alternate
-phrasings), and OPEN every FAQ page (`pages/prelude-faq/<slug>.md`) whose topic
-plausibly relates — not only an exact match. FAQ answers cite source `file:line`
-only, never wiki pages. Report each as `prelude-faq__<slug>`.
+**3a — FAQ.** Read `pages/prelude-faq/index.md` when it exists, matching against
+both the Question and Also-asked columns. Open only FAQ pages
+(`pages/prelude-faq/<slug>.md`) that **directly** match — usually 0–1, at most 3.
+By default, read them together with the relevant atlas-listed pages. The only
+exception is when one FAQ page **fully** answers the question; then module pages
+are optional. Several partial FAQs do not count as a full answer.
 
-**3b — Atlas + module pages (SAME step as 3a, NOT a fallback).** In the SAME pass,
-read `index.md` (the cross-module atlas) and `architecture-overview.md`. **The atlas
-`index.md` is the authoritative page list** — it names every module and links to each
-of its pages by their real flat paths (`<module>/<page-id>.md`). Pick pages from those
-links. There is **NO per-module index page — do NOT try to read `<module>/index.md`.**
-For each relevant module, **open EVERY page the atlas links that relates to the
-question, not just one** (a question spanning a mechanism — e.g. an install/convert
-pipeline — usually needs several of a module's pages). Each content page has a
-**Depends on / Used by** banner, a **Cross-Module Dependencies** table, a **Reverse
-References** section, and **`Sources: file:line`** citations — the highest-value
-parts, and they point you at the EXACT source files to check in step 4.
+**3b — Atlas and pages.** Read `index.md`, the single entry point and
+authoritative list of all pages. It lists, with short descriptions, both numbered
+content pages (`<module>/page-N.md`) and synthesis pages (`architecture-overview`,
+`api-reference`, `data-aggregation-patterns`, and `business-flows`). There is no
+per-module index: do **not** read `<module>/index.md`.
+
+Treat every atlas-listed page alike. From its descriptions, open only the page(s)
+the question needs — not the whole module or loosely related pages. Pages link to
+one another and back to the atlas; follow those links on demand.
+
+Read the selected pages before source. Their `Sources: file:line` citations
+identify the exact files to verify in step 4. Report the pages actually read once
+through the batched `use` command.
 
 **Exact paths — never guess.** The pages live in THIS skill's own `pages/<wiki-key>/`
 directory — i.e. alongside this SKILL.md, under `pages/`. The `<wiki-key>` is
