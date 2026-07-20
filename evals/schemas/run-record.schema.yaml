@@ -1,0 +1,20 @@
+# Per-cell run record (cells/<qid>/<rep>/record.json), written atomically.
+# Documentation of the shape produced by prelude_bench.runner and consumed
+# by analyze.py. A cell is complete iff record.json exists and parses.
+record:
+  cell: {qid: str, rep: int, arm: str, capped: bool}
+  status: ok | rejected | infra_error | timeout
+  started_at: iso8601
+  duration_seconds: number
+  model_resolved: str          # from the stream init event; mismatch aborts
+  cli_version: str
+  activation:
+    skill_invoked: bool        # any prelude.sh invocation observed
+    lifecycle: [str]           # subcommands seen (start/sync/use/...)
+    wiki_pages_read: [str]     # paths under the skill cache (module/page.md)
+    faq_pages_read: [str]      # subset under prelude-faq/
+    source_reads: int
+  usage: {output_tokens: int, cache_read: int, cache_creation: int}
+  rate_limit: {status: str, resets_at: int|null, type: str|null}
+  answer_chars: int
+  error: str|null

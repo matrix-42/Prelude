@@ -1,0 +1,33 @@
+# Judgment artifact — one file per judged answer, stored OUTSIDE the immutable
+# run records (runs/<id>/judgments/<qid>_r<rep>_<arm>.<judge>.json) and joined
+# to records by (qid, rep, arm). Execution of judging comes later; this schema
+# is the frozen seam so effectiveness/differential renderers can build now.
+# (documentation-first, like bank.schema.yaml / run-record.schema.yaml)
+
+join:
+  qid: str            # cell qid, e.g. eff:S3
+  rep: int
+  arm: str            # skill | noskill | faq_off
+
+provenance:
+  answer_sha256: str  # sha of the judged answer_text (binds judgment to record)
+  key_sha256: str     # sha of the answer key used
+  prompt_sha256: str  # sha of the judge prompt template
+  judge: str          # codex | claude
+  blind_label: str    # the blinded label shown to the judge (arm hidden)
+  judged_at: str      # iso8601
+
+scores:
+  claims:             # atomized claims, each verified against source
+    - claim: str
+      verdict: enum[supported, contradicted, unverifiable]
+      evidence: str   # file:line
+  must_recall: float  # weighted MUST-fact recall (0..1)
+  nice_recall: float
+  hallucinations: int # count of contradicted claims
+  answer_ok: bool     # per the preregistered threshold
+
+reconciliation:       # present only after the two judges disagreed
+  method: str         # "source-arbitrated"
+  final_answer_ok: bool
+  notes: str

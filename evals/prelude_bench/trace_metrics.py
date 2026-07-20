@@ -1,0 +1,404 @@
+"""Extract activation/routing/usage metrics from a claude stream-json trace.
+
+Lessons encoded (METHODOLOGY §7) + codex review fixes (CR-005/006/013/015):
+- Activation = the skill SCRIPT IS EXECUTED at a shell command boundary,
+  never a filename substring match (rg/cat/sed mentioning prelude.sh must
+  not count). Legacy `sync.sh` (old skill) is recognized too.
+- FAQ pages detected by path; the leading path component after pages/ is
+  stripped only when it equals the wiki key (new keyed layout), so the
+  legacy flat layout keeps `prelude-faq/...` intact.
+- Usage comes from the terminal result's aggregate modelUsage when present
+  (sums delegated/per-model work); falls back to the flat usage block.
+- init/result presence, result subtype/is_error are surfaced so the runner
+  can classify CLI failures instead of recording them as non-activations.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Optional
+
+# a command position: start of string or after a separator, optionally via
+# an interpreter (bash/sh), then a path ending in the script name.
+_EXEC_RE = re.compile(
+    r"(?:^|[;&|\n]\s*|\bthen\s+|\bdo\s+)"
+    r"(?:(?:bash|sh|source|\.)\s+)?"
+    r"(?P<path>(?:[A-Za-z0-9_./~\"'${}-]|\\ )*?)"
+    r"(?<![A-Za-z0-9_-])(?P<script>prelude\.sh|sync\.sh)"
+    r"(?=[\"']?(?:\s|$))", re.M
+)
+
+_LIFECYCLE = ("start", "sync", "use", "search", "conflict", "finish",
+              "list", "clean", "flush", "resolve")
+
+
+def _skill_exec(cmd: str) -> Optional[str]:
+    """Return the lifecycle subcommand if cmd EXECUTES the skill script."""
+    for m in _EXEC_RE.finditer(cmd):
+        rest = cmd[m.end():]
+        sub = None
+        for tok in _LIFECYCLE:
+            if re.match(rf"\s+(?:\[[^\]]*\]\s+)?.*?\b{tok}\b", rest[:160]):
+                sub = tok
+                break
+        return sub or "other"
+    return None
+
+
+# wiki pages read via a shell command (cat/head/sed/less/… on pages/**.md).
+# Agents frequently read pages with `cat` instead of the native Read tool; a
+# Read-only detector undercounts consultation badly, so count these too.
+_PAGE_PATH_RE = re.compile(r"/pages/(?P<rel>[^\s\"'`;|&()]+\.md)")
+# page ids the agent self-declares via `prelude.sh use --page <id>` — the
+# agent's own authoritative statement of which pages it consulted.
+_USE_PAGE_RE = re.compile(r"--page(?:=|\s+)[\"']?(?P<id>[^\s\"'`;|&]+)")
+
+# Only these command heads count as CONTENT reads (observed consultation).
+# `rg`/`grep`/`ls`/`echo`/`find` and bare path mentions must NOT count
+# (they locate/mention a page without reading it, or read only fragments).
+_READER_HEADS = ("cat", "head", "tail", "sed", "awk", "less", "more")
+
+
+# shell grammar/wrapper words that are never the effective command
+_SHELL_NOISE = {"then", "do", "if", "elif", "else", "while", "until", "for",
+                "time", "sudo", "nice", "env", "command", "exec", "eval",
+                "bash", "sh", "zsh", "xargs", "timeout", "nohup"}
+
+
+def _segment_head(cmd: str, pos: int) -> str:
+    """Effective command basename of the shell segment containing offset
+    `pos` (skips VAR=… assignments, shell grammar words, wrappers,
+    command-substitution prefixes, and absolute paths)."""
+    start = max(cmd.rfind(ch, 0, pos) for ch in (";", "|", "&", "\n"))
+    seg = cmd[start + 1: pos]
+    for tok in seg.strip().split():
+        tok = tok.lstrip("$({`'\" ")
+        if tok.startswith("-"):
+            continue   # a flag of a wrapper (bash -c, xargs -n1, …)
+        m = re.match(r"^\w+=(.*)$", tok)
+        if m:
+            # assignment: the value may itself start a command substitution,
+            # e.g. X=$(cat …) — process the remainder, else skip the token.
+            tok = m.group(1).lstrip("$({`\"' ")
+            if not tok:
+                continue
+        if not tok:
+            continue
+        base = tok.rstrip(")").rsplit("/", 1)[-1]
+        if base in _SHELL_NOISE or not base:
+            continue
+        return base
+    return ""
+
+
+def _norm_page(rel: str, wiki_key: Optional[str]) -> Optional[tuple[str, bool]]:
+    """Normalize a page rel-path/id to `<module>/<page>.md` form + faq flag.
+    Returns None for unresolvable shell-variable rels (e.g. `$f` in a loop) —
+    counting a literal variable as a page identity is worse than undercounting
+    (the events ledger still records the read attempt)."""
+    if "$" in rel:
+        return None
+    rel = rel.replace("__", "/") if ("__" in rel and "/" not in rel) else rel
+    first, _, rest = rel.partition("/")
+    if wiki_key and first == wiki_key and rest:
+        rel = rest
+    if not rel.endswith(".md"):
+        rel = rel + ".md"
+    return rel, rel.startswith("prelude-faq")
+
+
+def _bash_page_reads(cmd: str, wiki_key: Optional[str]) -> list[tuple[str, bool]]:
+    """Pages whose CONTENT this command reads (command-aware, conservative:
+    only _READER_HEADS count; rg/ls/echo/path-mentions do not)."""
+    out = []
+    for m in _PAGE_PATH_RE.finditer(cmd):
+        if _segment_head(cmd, m.start()) in _READER_HEADS:
+            np = _norm_page(m.group("rel"), wiki_key)
+            if np:
+                out.append(np)
+    # Agents commonly stash the pages dir in a shell var — `P=…/pages/<key>;
+    # cat $P/gui/page-14.md` — so the `.md` read has no literal `/pages/`
+    # adjacent. Catch `$VAR/<rel>.md` for any VAR assigned a pages path.
+    for v, vpath in set(re.findall(r"(\w+)=([^\s;|&]*/pages/[^\s;|&]*)", cmd)):
+        # the VAR may point BELOW pages/<key> (e.g. …/pages/<key>/prelude-faq)
+        # — carry that suffix so the rel keeps its true module prefix.
+        sub = vpath.split("/pages/", 1)[1] if "/pages/" in vpath else ""
+        parts = sub.split("/")
+        if wiki_key and parts and parts[0] == wiki_key:
+            parts = parts[1:]
+        prefix = "/".join(p for p in parts if p)
+        for m in re.finditer(rf"\$\{{?{re.escape(v)}\}}?/(?P<rel>[^\s\"'`;|&()]+\.md)", cmd):
+            if _segment_head(cmd, m.start()) in _READER_HEADS:
+                rel = (prefix + "/" + m.group("rel")) if prefix else m.group("rel")
+                np = _norm_page(rel, wiki_key)
+                if np:
+                    out.append(np)
+    return out
+
+
+def _use_report_pages(cmd: str, wiki_key: Optional[str]) -> list[tuple[str, bool]]:
+    out = []
+    for m in _USE_PAGE_RE.finditer(cmd):
+        np = _norm_page(m.group("id"), wiki_key)
+        if np:
+            out.append(np)
+    return out
+
+
+def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
+    skill_invoked = False
+    activation_signal = None   # "skill_tool" (native) or "prelude_sh" (body exec)
+    activation_turn = None     # 1-based assistant-message index of first signal
+    assistant_turns = 0
+    lifecycle: list[str] = []
+    wiki_pages: list[str] = []
+    faq_pages: list[str] = []
+    source_reads = 0
+    model = None
+    cli_version = None
+    saw_init = saw_result = False
+    result_subtype = None
+    result_is_error = None
+    usage_flat: dict = {}
+    model_usage: dict = {}
+    answer = ""
+    rate: dict = {}
+    n_tools = 0
+    msg_usage = {"output_tokens": 0, "input_tokens": 0,
+                 "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+
+    pending_bash: dict[str, str] = {}   # tool_use_id -> lifecycle sub
+    pending_read: dict[str, tuple] = {} # tool_use_id -> (rel, is_faq, is_wiki)
+    pending_cat: dict[str, list] = {}   # tool_use_id -> [(rel, is_faq)]  cat/head reads
+    pending_use: dict[str, list] = {}   # tool_use_id -> [(rel, is_faq)]  use --page reports
+    failed_results: set[str] = set()
+    events: list[dict] = []             # ordered ledger: {t, kind, ref, id}
+    # CR-201: stream fragments share message.id — group by it so turns,
+    # usage, texts, and tool counts are per-MESSAGE, not per-fragment.
+    seen_mids: dict[str, int] = {}      # msg_id -> 1-based first-seen turn index
+    msg_usage_by_id: dict[str, dict] = {}
+    msg_texts: dict[str, list] = {}     # msg_id -> text blocks (insertion-ordered)
+    seen_tuids: set[str] = set()
+    result_answer: Optional[str] = None  # verbatim result.result when present
+    with open(jsonl_path, errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            t = ev.get("type")
+            if t == "system" and ev.get("subtype") == "init":
+                saw_init = True
+                model = ev.get("model")
+                cli_version = ev.get("claude_code_version") or ev.get("version")
+            elif t == "rate_limit_event":
+                ri = ev.get("rate_limit_info") or {}
+                rate = {"status": ri.get("status"),
+                        "resets_at": ri.get("resetsAt"),
+                        "type": ri.get("rateLimitType"),
+                        "utilization": ri.get("utilization")}
+            elif t == "assistant":
+                msg = ev.get("message") or {}
+                mid = msg.get("id") or f"_noid_{len(seen_mids)}"
+                if mid not in seen_mids:
+                    seen_mids[mid] = len(seen_mids) + 1
+                    msg_texts.setdefault(mid, [])
+                assistant_turns = seen_mids[mid]
+                _mu = msg.get("usage") or {}
+                if _mu:
+                    msg_usage_by_id[mid] = _mu   # latest fragment wins
+                for blk in msg.get("content") or []:
+                    if blk.get("type") == "text":
+                        if (blk.get("text") or "").strip():
+                            msg_texts[mid].append(blk["text"])
+                        answer = blk.get("text") or answer
+                    if blk.get("type") != "tool_use":
+                        continue
+                    name = blk.get("name")
+                    inp = blk.get("input") or {}
+                    tuid = blk.get("id") or ""
+                    if tuid and tuid in seen_tuids:
+                        continue   # fragment repeat of an already-seen block
+                    if tuid:
+                        seen_tuids.add(tuid)
+                    n_tools += 1
+                    if name == "Skill" and (inp.get("skill") or inp.get("name")) == "prelude":
+                        # native activation signal — fires BEFORE the body runs
+                        # prelude.sh, so it is the only signal available in the
+                        # stream-kill run mode (verified 133/133 == prelude.sh).
+                        skill_invoked = True
+                        if activation_signal is None:
+                            activation_signal = "skill_tool"
+                            activation_turn = assistant_turns
+                        events.append({"t": assistant_turns, "kind": "skill_tool",
+                                       "ref": "prelude", "id": tuid})
+                    if name == "Bash":
+                        cmd = inp.get("command") or ""
+                        sub = _skill_exec(cmd)
+                        if sub is not None:
+                            skill_invoked = True   # intent-to-invoke (see docstring)
+                            if activation_signal is None:
+                                activation_signal = "prelude_sh"
+                                activation_turn = assistant_turns
+                            pending_bash[tuid] = sub
+                            events.append({"t": assistant_turns, "kind": "skill_cmd",
+                                           "ref": sub, "id": tuid})
+                            if sub == "use":
+                                up = _use_report_pages(cmd, wiki_key)
+                                if up:
+                                    pending_use[tuid] = up
+                        cats = _bash_page_reads(cmd, wiki_key)
+                        if cats:
+                            pending_cat[tuid] = cats
+                            for rel, _fq in cats:
+                                events.append({"t": assistant_turns, "kind": "page_read",
+                                               "ref": rel, "id": tuid})
+                        elif sub is None and re.search(
+                                r"\b(find|grep|rg|ls|wc|head|cat|sed|awk)\b", cmd) \
+                                and "/pages/" not in cmd:
+                            events.append({"t": assistant_turns, "kind": "source_read",
+                                           "ref": "bash", "id": tuid})
+                    elif name == "Read":
+                        fp = inp.get("file_path") or ""
+                        if "/skills/prelude/pages/" in fp:
+                            rel = fp.split("/pages/", 1)[1]
+                            first, _, rest = rel.partition("/")
+                            if wiki_key and first == wiki_key and rest:
+                                rel = rest
+                            is_faq = "prelude-faq/" in rel or rel.startswith("prelude-faq")
+                            pending_read[tuid] = (rel, is_faq, True)
+                            events.append({"t": assistant_turns, "kind": "page_read",
+                                           "ref": rel, "id": tuid})
+                        elif "/skills/prelude/" in fp:
+                            pass  # SKILL.md / config reads
+                        else:
+                            pending_read[tuid] = ("", False, False)
+                            events.append({"t": assistant_turns, "kind": "source_read",
+                                           "ref": "Read", "id": tuid})
+                    elif name in ("Grep", "Glob"):
+                        events.append({"t": assistant_turns, "kind": "source_read",
+                                       "ref": name, "id": tuid})
+            elif t == "user":
+                msg = ev.get("message") or {}
+                content = msg.get("content")
+                if isinstance(content, list):
+                    for blk in content:
+                        if blk.get("type") == "tool_result" and blk.get("is_error"):
+                            failed_results.add(blk.get("tool_use_id") or "")
+            elif t == "result":
+                saw_result = True
+                result_subtype = ev.get("subtype")
+                result_is_error = ev.get("is_error")
+                usage_flat = ev.get("usage") or usage_flat
+                if ev.get("modelUsage"):
+                    model_usage = ev["modelUsage"]
+                # CR-209: a PRESENT result field is authoritative verbatim,
+                # including the empty string.
+                if "result" in ev and ev.get("result") is not None:
+                    result_answer = ev["result"]
+                answer = ev.get("result") or answer
+
+    # settle correlated tool outcomes (CR-103): only successful executions
+    for tuid, sub in pending_bash.items():
+        if tuid not in failed_results:
+            lifecycle.append(sub)
+    # observed (content actually read) vs reported (self-declared via use
+    # --page) are kept SEPARATE — ROUTED_observed must never credit a
+    # self-report (prereg: phase2-prereg.md). wiki_pages_read stays as the
+    # legacy union alias for old consumers.
+    consult_via = {"read_tool": 0, "bash_cat": 0, "use_report": 0}
+    observed: list[str] = []
+    reported: list[str] = []
+    for tuid, (rel, is_faq, is_wiki) in pending_read.items():
+        if tuid in failed_results:
+            continue
+        if is_wiki:
+            observed.append(rel)
+            consult_via["read_tool"] += 1
+            if is_faq:
+                faq_pages.append(rel)
+        else:
+            source_reads += 1
+    for tuid, pages in pending_cat.items():
+        if tuid in failed_results:
+            continue
+        for rel, is_faq in pages:
+            observed.append(rel)
+            consult_via["bash_cat"] += 1
+            if is_faq:
+                faq_pages.append(rel)
+    for tuid, pages in pending_use.items():
+        if tuid in failed_results:
+            continue
+        for rel, is_faq in pages:
+            reported.append(rel)
+            consult_via["use_report"] += 1
+            if is_faq:
+                faq_pages.append(rel)
+    wiki_pages = observed + reported  # legacy union
+    # settle event success against correlated tool results
+    for e in events:
+        e["ok"] = e.pop("id", "") not in failed_results
+    # final answer: the result event is authoritative; else the last
+    # assistant message's text blocks (concatenated, not overwritten).
+    assistant_turns = len(seen_mids)
+    # CR-201: per-message aggregation of usage and texts
+    for _mu in msg_usage_by_id.values():
+        for _k in msg_usage:
+            msg_usage[_k] += _mu.get(_k, 0) or 0
+    last_texts: list = []
+    for _mid, _texts in msg_texts.items():   # insertion-ordered; last non-empty wins
+        if _texts:
+            last_texts = _texts
+    final_answer = result_answer if result_answer is not None else "\n".join(last_texts)
+
+    # usage: prefer aggregate modelUsage (sums delegated work)
+    if model_usage:
+        def _s(key_a, key_b=None):
+            return sum((v or {}).get(key_a, (v or {}).get(key_b, 0) if key_b else 0) or 0
+                       for v in model_usage.values())
+        usage = {"output_tokens": _s("outputTokens", "output_tokens"),
+                 "input_tokens": _s("inputTokens", "input_tokens"),
+                 "cache_read_input_tokens": _s("cacheReadInputTokens"),
+                 "cache_creation_input_tokens": _s("cacheCreationInputTokens"),
+                 "per_model": {k: (v or {}).get("outputTokens", 0) for k, v in model_usage.items()},
+                 "source": "modelUsage"}
+    elif usage_flat:
+        usage = {k: usage_flat.get(k) for k in
+                 ("output_tokens", "cache_read_input_tokens",
+                  "cache_creation_input_tokens")}
+        usage["source"] = "usage"
+    else:
+        # no result event (e.g. activation_killed mode kills before it) — fall
+        # back to summing per-assistant-message usage so cost is still counted.
+        usage = {k: msg_usage[k] for k in msg_usage}
+        usage["source"] = "assistant_messages"
+
+    return {
+        "skill_invoked": skill_invoked,
+        "activation_signal": activation_signal,
+        "activation_turn": activation_turn,
+        "lifecycle": lifecycle,
+        "wiki_pages_read": sorted(set(wiki_pages)),          # legacy union alias
+        "wiki_pages_read_observed": sorted(set(observed)),   # content actually read
+        "pages_reported": sorted(set(reported)),             # use --page self-reports
+        "faq_pages_read": sorted(set(faq_pages)),
+        "wiki_consulted": bool(observed or reported),
+        "consult_via": consult_via,
+        "source_reads": source_reads,
+        "num_tool_calls": n_tools,
+        "events": events,
+        "model_resolved": model,
+        "cli_version": cli_version,
+        "saw_init": saw_init,
+        "saw_result": saw_result,
+        "result_subtype": result_subtype,
+        "result_is_error": result_is_error,
+        "usage": usage,
+        "rate_limit": rate,
+        "answer_text": final_answer,
+        "answer_chars": len(final_answer or ""),
+    }

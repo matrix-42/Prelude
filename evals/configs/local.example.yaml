@@ -1,0 +1,16 @@
+# Machine-local config TEMPLATE.
+# Copy to evals/local/local.yaml and edit. That file is gitignored —
+# absolute paths, internal hostnames and tokens must only ever live there.
+target:
+  host: http://localhost:3000          # must be in the study's host_allowlist
+  # Detached worktree of the TARGET codebase at the exact commit the wiki
+  # was generated from (see README for how to create one with git worktree).
+  worktree: /abs/path/to/target-worktree
+  # Frozen skill package under test (sha256 recorded in the run manifest).
+  skill_zip: /abs/path/to/skill.zip
+  wiki_key: github__owner__Repo__b-xxxxxxxxxxxxxxxx__en
+
+auth:
+  # File containing CLAUDE_CODE_OAUTH_TOKEN=... (e.g. the repo's .env.local).
+  # Read at runtime; the token never appears on argv or in any artifact.
+  env_file: /abs/path/to/.env.local

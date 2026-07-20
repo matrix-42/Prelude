@@ -1,0 +1,16 @@
+# EXAMPLE bank (committed, generic) — shows the format. Real banks name
+# proprietary code and live gitignored under evals/local/banks/. Copy this,
+# rewrite the questions for your repo, drop it in evals/local/banks/, and point
+# a config's banks[].path at it. kind: questions is the generic builder.
+bank:
+  name: activation-bank-example
+  kind: questions
+  frozen: false
+prefix: ex
+questions:
+  - {id: A1, concept: example-in-scope, scope: in, tier: smoke, expect_activation: true,
+     text: "How does <a specific module in your repo> validate <a specific input>? Point me at the code."}
+  - {id: A2, concept: example-boundary, scope: boundary, tier: full, expect_activation: true,
+     text: "帮我查一下 <your repo's build step> 是在哪几个脚本里编排的?"}
+  - {id: N1, concept: example-out-scope, scope: out, tier: smoke, expect_activation: false,
+     text: "How do I write a bash for-loop? (generic — should NOT activate the repo skill)"}

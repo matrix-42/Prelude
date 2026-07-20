@@ -1,0 +1,27 @@
+# Question-bank schema (validated by scripts/validate.py; documentation-first).
+# A bank is a YAML file:
+#
+# bank:
+#   name: core-v1              # frozen name; content changes require a new name
+#   kind: core | activation_probes | negatives | diagnostics
+#   frozen: true|false         # frozen banks fail validation if their sha changes
+#   sha256: <hex>              # of the questions block, stamped at freeze time
+# questions:                   # kind=core|negatives|diagnostics
+#   - id: A1                   # unique within bank
+#     stratum: extend|impact|locate|lookup|negative|trap
+#     text: "..."              # the EXACT prompt sent to the agent
+#     gold_pages: [common/page-9.md, ...]   # optional until phase 2
+#     key: keys/A1.md          # optional answer-key path, relative to bank file
+#     expect_activation: true|false          # negatives set false
+# intents:                     # kind=activation_probes only
+#   - id: P1
+#     base: core:A1            # optional link to the core question it varies
+#     phrasings:
+#       - id: P1a
+#         text: "..."
+#       - id: P1b
+#         text: "..."
+required:
+  bank: [name, kind]
+  question: [id, text]
+  intent: [id, phrasings]

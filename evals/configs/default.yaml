@@ -1,0 +1,38 @@
+# Default study config — phase-1 activation baseline.
+# Layering: this file (committed, reproducible) + evals/local/local.yaml
+# (machine-specific: paths, host). local.yaml values fill the `local:` refs.
+study:
+  id_prefix: activation-baseline
+  methodology_version: v1
+  type: activation             # category → run method is DERIVED + LOCKED (METHODOLOGY §0)
+
+model:
+  id: claude-opus-4-8          # full id, never an alias
+  cli_flags: [--no-session-persistence, --strict-mcp-config, --permission-mode, bypassPermissions]
+
+runs:
+  # run method (mode/protocol/cap/arms) is DERIVED from study.type — never set here.
+  reps_core: 2
+  reps_probes: 3
+  reps_negatives: 2
+  max_turns_activation: 10     # capped runs for activation phase
+  timeout_seconds: 420
+  rate_limit_margin_seconds: 150
+  seed: 20260719
+
+banks:                          # paths relative to repo root
+  core: evals/local/banks/core-v1.yaml
+  activation_probes: evals/local/banks/activation-probes-v1.yaml
+  negatives: evals/local/banks/negatives-v1.yaml
+
+target:
+  host_allowlist:               # run.py refuses any PRELUDE_SOURCE not listed
+    - http://localhost:3000
+    - http://127.0.0.1:3000
+  # worktree + skill zip + auth come from evals/local/local.yaml
+
+pollution_guard:
+  analytics_enabled: "0"        # injected as PRELUDE_ANALYTICS_ENABLED
+
+output:
+  runs_dir: evals/local/runs

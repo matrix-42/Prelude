@@ -111,3 +111,4 @@ tests/playwright-report/
 !deploy/certs/
 deploy/certs/*
 !deploy/certs/.gitkeep
+evals/local/
