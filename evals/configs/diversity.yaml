@@ -1,6 +1,6 @@
 study:
   id_prefix: diversity-v2
-  type: diversity
+  type: activation   # diversity = activation over a phrasing-diversity bank (see diversity_report.py)
   methodology_version: v2
 model:
   id: claude-opus-4-8

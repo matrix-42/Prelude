@@ -233,7 +233,11 @@ def load_yaml(path: str) -> dict:
 # ---------------------------------------------------------------------------
 
 # Study types dispatch analysis/reporting AND the run method (see CATEGORY_RUN_PROFILE).
-STUDY_TYPES = ("activation", "diversity", "effectiveness", "differential")
+STUDY_TYPES = ("activation", "effectiveness", "differential")
+# Legacy/alias types that RESOLVE to a canonical one — kept so old configs and old run
+# manifests still load. `diversity` is not a distinct run method: it is activation
+# measured over a phrasing-diversity bank (per-factor breakdown via diversity_report.py).
+STUDY_TYPE_ALIASES = {"diversity": "activation"}
 PROTOCOLS = ("activation", "full")   # activation = capped+killed-capable; full = uncapped
 ARMS = ("skill", "noskill", "faq_off")
 TIERS = ("smoke", "full")
@@ -249,7 +253,6 @@ TIERS = ("smoke", "full")
 #   "uncapped"   = no --max-turns; runs.max_turns_full must be null/absent
 CATEGORY_RUN_PROFILE = {
     "activation":    {"mode": "activation_killed", "protocol": "activation", "cap": "activation", "arms": ("skill",)},
-    "diversity":     {"mode": "activation_killed", "protocol": "activation", "cap": "activation", "arms": ("skill",)},
     "effectiveness": {"mode": "full",              "protocol": "full",       "cap": "uncapped",   "arms": ("skill",)},
     "differential":  {"mode": "full",              "protocol": "full",       "cap": "uncapped",   "arms": ("skill", "noskill")},
 }
@@ -291,39 +294,42 @@ class Study:
     path: str
     local_path: str
 
+    # target/auth values come from CLI overrides > local.yaml > default. local.yaml is
+    # OPTIONAL now, so these tolerate absence (validate_study reports what's still missing).
     @property
     def host(self) -> str:
-        return self.local["target"]["host"].rstrip("/")
+        return (self.local.get("target", {}).get("host") or "http://localhost:3000").rstrip("/")
 
     @property
     def allowlist(self) -> list[str]:
         return [h.rstrip("/") for h in self.raw["target"]["host_allowlist"]]
 
     @property
-    def worktree(self) -> str:
-        return self.local["target"]["worktree"]
+    def worktree(self) -> str | None:
+        return self.local.get("target", {}).get("worktree")
 
     @property
-    def wiki_key(self) -> str:
-        return self.local["target"]["wiki_key"]
+    def wiki_key(self) -> str | None:
+        return self.local.get("target", {}).get("wiki_key")
 
     @property
-    def skill_zip(self) -> str:
-        return self.local["target"]["skill_zip"]
+    def skill_zip(self) -> str | None:
+        return self.local.get("target", {}).get("skill_zip")
 
     @property
-    def env_file(self) -> str:
-        return self.local["auth"]["env_file"]
+    def env_file(self) -> str | None:
+        return self.local.get("auth", {}).get("env_file")
 
     def bank_path(self, name: str) -> str:
         return os.path.join(REPO_ROOT, self.raw["banks"][name])
 
     @property
     def study_type(self) -> str:
-        """Analysis/report dispatch key. Falls back to legacy `phase`."""
+        """Resolved category (aliases collapsed, e.g. diversity->activation).
+        Falls back to legacy `phase`."""
         s = self.raw.get("study", {})
-        return s.get("type") or ("activation" if s.get("phase") == "activation"
-                                 else s.get("phase", "activation"))
+        raw = s.get("type") or s.get("phase", "activation")
+        return STUDY_TYPE_ALIASES.get(raw, raw)
 
     @property
     def tier(self) -> str:
@@ -408,16 +414,83 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def load_study(study_path: str) -> Study:
+# A category maps to its preset config (methodology knobs live there; the everyday
+# CLI never edits these files). `--category` selects one; `--study` names one directly.
+CATEGORY_PRESETS = {
+    "activation":    "evals/configs/default.yaml",
+    "effectiveness": "evals/configs/effectiveness.yaml",
+    "differential":  "evals/configs/differential.yaml",
+}
+
+
+def _deep_merge(base: dict, over: dict) -> dict:
+    """Recursively merge `over` INTO a copy of `base` (over wins). Used so CLI
+    overrides beat local.yaml which beats defaults."""
+    out = dict(base)
+    for k, v in (over or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_study(study_path: str, *, overrides: dict | None = None,
+               questions: str | None = None) -> Study:
+    """Load a preset config. local.yaml is OPTIONAL now; `overrides` (from CLI) win
+    over it; `questions` replaces the preset's banks with a single questions bank."""
     raw = load_yaml(study_path)
     local_path = os.path.join(REPO_ROOT, "evals", "local", "local.yaml")
-    if not os.path.exists(local_path):
-        raise SystemExit(
-            "evals/local/local.yaml missing — copy evals/configs/local.example.yaml "
-            "and edit it for this machine."
-        )
-    local = load_yaml(local_path)
+    local = load_yaml(local_path) if os.path.exists(local_path) else {}
+    if overrides:                         # precedence: CLI overrides > local.yaml > default
+        local = _deep_merge(local, {k: v for k, v in overrides.items() if v is not None
+                                    or isinstance(v, dict)})
+    if questions:                         # --questions FILE -> one generic questions bank
+        raw["banks"] = [{"id": "questions", "kind": "questions", "path": questions,
+                         "reps": int(raw.get("runs", {}).get("reps_core", 2))}]
     return Study(raw=raw, local=local, path=study_path, local_path=local_path)
+
+
+_AUTH_KEYS = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN")
+
+
+def _read_key_from_file(path: str, keys) -> tuple[str, str] | None:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                for k in keys:
+                    if line.startswith(k + "="):
+                        v = line.split("=", 1)[1].strip().strip('\'"')
+                        if v:
+                            return k, v
+    except OSError:
+        pass
+    return None
+
+
+def resolve_auth(study: "Study") -> tuple[str, str, str]:
+    """Resolve the LLM credential the way Prelude itself does. Returns
+    (env_var_name, secret, non_secret_source_label). The secret is NEVER logged;
+    only the source label goes into artifacts. Precedence:
+      1. ANTHROPIC_API_KEY in the process env
+      2. CLAUDE_CODE_OAUTH_TOKEN in the process env
+      3. either key in study.env_file (--env-file)
+      4. either key in the harness repo's root .env.local
+      5. else fail closed."""
+    for k in _AUTH_KEYS:
+        if os.environ.get(k):
+            return k, os.environ[k], f"process env ${k}"
+    if study.env_file:
+        hit = _read_key_from_file(study.env_file, _AUTH_KEYS)
+        if hit:
+            return hit[0], hit[1], f"env_file:{os.path.basename(study.env_file)}"
+    hit = _read_key_from_file(os.path.join(REPO_ROOT, ".env.local"), _AUTH_KEYS)
+    if hit:
+        return hit[0], hit[1], "repo .env.local"
+    raise SystemExit("no credential resolved — set ANTHROPIC_API_KEY or "
+                     "CLAUDE_CODE_OAUTH_TOKEN in the env, via --env-file, or in the "
+                     "repo's .env.local")
 
 
 def validate_study(study: Study) -> list[str]:
@@ -454,8 +527,9 @@ def validate_study(study: Study) -> list[str]:
     if stype is None:
         problems.append(f"study.type is required (one of {STUDY_TYPES}); "
                         "run method is derived from it")
-    elif stype not in STUDY_TYPES:
-        problems.append(f"study.type must be one of {STUDY_TYPES}, got {stype!r}")
+    elif stype not in STUDY_TYPES and stype not in STUDY_TYPE_ALIASES:
+        problems.append(f"study.type must be one of {STUDY_TYPES} "
+                        f"(or a legacy alias {tuple(STUDY_TYPE_ALIASES)}), got {stype!r}")
     if stype is not None and phase is not None and phase != stype:
         problems.append(f"study.phase {phase!r} != study.type {stype!r} — phase is a legacy "
                         "alias only; make them equal or drop phase")
@@ -495,17 +569,21 @@ def validate_study(study: Study) -> list[str]:
                                 f"runs.max_turns_activation must be a positive integer, got {mta!r}")
     if study.tier not in ("smoke", "full", "all"):
         problems.append(f"runs.tier must be smoke|full|all, got {study.tier!r}")
+    # worktree must resolve to a real dir; run_study installs the skill there (no
+    # pre-install requirement any more). skill_zip: if EXPLICITLY set it must exist;
+    # if None, run_study auto-downloads it — not a validation error.
     wt = study.worktree
-    if not os.path.isdir(os.path.join(wt, ".claude", "skills", "prelude")):
-        problems.append(f"worktree {wt}: skill not installed at .claude/skills/prelude")
-    if not os.path.exists(study.skill_zip):
+    if not wt:
+        problems.append("worktree unresolved — run from the target repo, pass --worktree, "
+                        "or set it in local.yaml")
+    elif not os.path.isdir(wt):
+        problems.append(f"worktree {wt}: not a directory")
+    if study.skill_zip and not os.path.exists(study.skill_zip):
         problems.append(f"skill_zip missing: {study.skill_zip}")
-    if not os.path.exists(study.env_file):
-        problems.append(f"auth env_file missing: {study.env_file}")
-    else:
-        with open(study.env_file, encoding="utf-8", errors="replace") as f:
-            if "CLAUDE_CODE_OAUTH_TOKEN=" not in f.read():
-                problems.append(f"{study.env_file}: no CLAUDE_CODE_OAUTH_TOKEN line")
+    try:                                  # auth: resolvable credential (env / --env-file / repo .env.local)
+        resolve_auth(study)
+    except SystemExit as e:
+        problems.append(str(e))
     ga = study.raw.get("pollution_guard", {}).get("analytics_enabled")
     if str(ga) != "0":
         problems.append("pollution_guard.analytics_enabled must be \"0\"")

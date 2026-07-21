@@ -34,46 +34,49 @@ evals/local/                  gitignored — everything sensitive or bulky
 └── runs/<run-id>/            raw artifacts (traces, metrics, judgments)
 ```
 
-## Commands
+## Commands — the everyday path
+
+Run from a checkout of the TARGET repo (the code the wiki was generated from).
+Everything else auto-resolves; you author only your questions file.
 
 ```bash
-# 0. one-time machine setup: copy + edit the local config
-cp evals/configs/local.example.yaml evals/local/local.yaml
-
-# 1. validate config + banks + environment, print the execution plan (no LLM)
-python3 evals/scripts/validate.py --study evals/configs/default.yaml
-
-# 2. run a study (talks to the LOCAL Prelude instance only; resumable)
-python3 evals/scripts/run.py --study evals/configs/default.yaml
-
-# 3. analyze a finished (or partial) run into report + summary
-python3 evals/scripts/analyze.py evals/local/runs/<run-id>
+# run one category on your questions (one command)
+python3 evals/scripts/run.py --category effectiveness --questions evals/local/banks/mine.yaml
+python3 evals/scripts/analyze.py evals/local/runs/<run-id-that-run-printed>   # -> analysis/REPORT.md
 ```
 
-## Running the whole benchmark (four categories)
+Auto-resolved (each has a CLI override, and an optional `evals/local/local.yaml`):
+- **skill zip** — downloaded from the local instance for the resolved wiki and cached
+  by content-sha (`--skill-zip` to pin a frozen zip).
+- **token** — `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN` from the env, else
+  `--env-file`, else the repo's `.env.local` (never on argv or in any artifact).
+- **wiki key + worktree** — from the target repo's git remote/branch + the instance
+  catalog; a non-unique match requires `--wiki-key` (`--worktree` to point elsewhere).
+- **host** — `http://localhost:3000` (`--host`). Allowlist-enforced: local only.
 
-Each category is its own committed study config; the RUN METHOD is derived from
-the category and locked (see METHODOLOGY §0 — you never set it). After checkout,
-drop your question banks under `evals/local/banks/` (gitignored; they name your
-repo — see `schemas/bank.schema.yaml` + `examples/activation-bank.example.yaml`),
-point each config's `banks[].path` at them, then run each category:
+`run.py` FAILS CLOSED if the worktree isn't the wiki's generated commit (or is dirty);
+`--allow-source-drift` proceeds but marks the run **non-publishable**. `--debug-profile
+full` runs an activation bank uncapped (also non-publishable).
 
-```bash
-for cat in default diversity effectiveness differential; do          # default = activation
-  python3 evals/scripts/validate.py --study evals/configs/$cat.yaml   # zero-LLM check
-  python3 evals/scripts/run.py      --study evals/configs/$cat.yaml   # resumable; stops cleanly on rate limit
-  python3 evals/scripts/analyze.py  evals/local/runs/<that-run-id>    # per-category REPORT
-done
-```
+## Categories & the frozen path
 
-- **activation / diversity** run via stream-kill (cheap); `analyze.py` emits the
-  activation report directly.
-- **effectiveness / differential** run uncapped; `analyze.py` emits the
-  mechanical report (routing / per-arm efficiency). Answer-quality grading
-  (`ANSWER_OK`, the value verdict) is a separate **dual-judge overlay** that
-  reads the run's answers into `judgments/` — it is deliberately NOT auto-scored
-  by the harness. The consolidated cross-category summary is assembled from the
-  four per-category reports.
+`--category` picks the run method (derived + locked, see METHODOLOGY §0):
+
+| category | run method | analyze.py emits |
+|---|---|---|
+| `activation` | stream-kill (cheap) | activation report |
+| `effectiveness` | full, uncapped | routing report |
+| `differential` | full, uncapped, skill vs no-skill arms | per-arm efficiency (paired) |
+
+(`diversity` = `activation` over a phrasing-diversity bank + `scripts/diversity_report.py`.)
+
+Answer-quality (`ANSWER_OK`, the value verdict) for effectiveness/differential is a
+separate **dual-judge overlay**, deliberately NOT auto-scored by the harness.
+
+**Frozen/advanced path** — a preset config verbatim (mutually exclusive with
+`--category`): `python3 evals/scripts/run.py --study evals/configs/effectiveness.yaml`.
+`validate.py --study <cfg>` is the zero-LLM self-check. Banks live gitignored under
+`evals/local/banks/` (`schemas/bank.schema.yaml` + `examples/activation-bank.example.yaml`).
 - Inspect an activation bank UNCAPPED for debugging with
   `run.py --study evals/configs/default.yaml --debug-profile full` — the run is
   marked non-canonical and can never be a headline.

@@ -39,6 +39,52 @@ def _rate(hits: int, total: int) -> str:
     return f"{hits}/{total}" + (f" = {100*hits/total:.0f}%" if total else "")
 
 
+def _publishable(m: dict) -> tuple[bool, list]:
+    """Static publishability from a manifest. New manifests carry `publishable`;
+    legacy ones are re-derived from recorded fields (so a dirty/non-canonical old
+    capsule is NOT silently treated as publishable)."""
+    if "publishable" in m:
+        return bool(m["publishable"]), list(m.get("publishable_reasons", []))
+    reasons: list = []
+    if not m.get("canonical", True):
+        reasons.append("debug_profile run")
+    if m.get("harness_dirty"):
+        reasons.append("harness tree dirty")
+    sa = m.get("source_alignment") or {}
+    if sa and not sa.get("source_aligned", True):
+        reasons.append("source not aligned to wiki commit")
+    return (not reasons), reasons
+
+
+def _gate_publishable(run_dir: str, publishable: bool, reasons: list,
+                      bracket_valid) -> tuple[bool, list]:
+    """A run is publishable only if statically publishable AND fully covered AND its
+    revision bracket is not invalid. Coverage reconciles the exact planned cell
+    IDENTITIES (qid, rep, arm) against the completed ones — NOT counts (so an
+    unplanned cell substituting for a planned one, or a missing arm, still fails)."""
+    reasons = list(reasons)
+    try:
+        with open(os.path.join(run_dir, "plan.json")) as f:
+            stored = json.load(f)
+        planned_ids = {(c["qid"], c["rep"], c.get("arm", "skill")) for c in stored}
+    except Exception:  # noqa: BLE001
+        planned_ids = set()
+    recs = load_records(run_dir)
+    ok = [r for r in recs if r.get("status") == "ok"]
+    have_ids = {(r["cell"]["qid"], r["cell"]["rep"], r["cell"].get("arm", "skill"))
+                for r in ok if r.get("cell")}
+    if not planned_ids or planned_ids != have_ids:
+        publishable = False
+        reasons.append("coverage incomplete (planned cell set != completed set)")
+    if len(recs) - len(ok):
+        publishable = False
+        reasons.append("not-ok cells present")
+    if bracket_valid is False:
+        publishable = False
+        reasons.append("invalid revision bracket")
+    return publishable, reasons
+
+
 def activation_report(run_dir: str) -> dict[str, Any]:
     all_recs = load_records(run_dir)
     recs = [r for r in all_recs if r.get("status") == "ok"]
@@ -62,20 +108,24 @@ def activation_report(run_dir: str) -> dict[str, Any]:
     # CR-011: a broken wiki-revision bracket invalidates headline numbers.
     bracket_valid = None
     canonical = True
+    publishable = None
+    pub_reasons: list = []
     try:
         with open(os.path.join(run_dir, "manifest.json")) as f:
             m = json.load(f)
         bracket_valid = m.get("bracket_valid")
         canonical = m.get("canonical", True)
+        publishable, pub_reasons = _publishable(m)   # legacy: re-derived, not just canonical
     except Exception:  # noqa: BLE001
         pass
 
     def kind(r):
         return r["cell"]["qid"].split(":")[0]
 
-    # A non-canonical (debug_profile) run can NEVER be a publishable headline.
-    if not canonical:
-        headline_status = "NON-CANONICAL (debug_profile run) — never a headline"
+    # A run must be publishable (canonical + source-aligned + clean harness) AND have
+    # complete coverage + a stable bracket to be a VALID headline.
+    if publishable is False:
+        headline_status = f"NON-PUBLISHABLE ({', '.join(pub_reasons) or 'see manifest'}) — never a headline"
     elif coverage_complete and bracket_valid:
         headline_status = "VALID"
     else:
@@ -86,6 +136,8 @@ def activation_report(run_dir: str) -> dict[str, Any]:
         "coverage_complete": coverage_complete,
         "bracket_valid": bracket_valid,
         "canonical": canonical,
+        "publishable": publishable,
+        "publishable_reasons": pub_reasons,
         "headline_status": headline_status,
     }
     for r in bad:
@@ -141,6 +193,22 @@ def activation_report(run_dir: str) -> dict[str, Any]:
     fa = sum(1 for r in negs if r.get("skill_invoked"))
     out["negatives"] = {"false_activation": _rate(fa, len(negs))}
 
+    # ---- generic bank fallback: a flat `questions:` bank has no core/probe/neg kinds,
+    # so aggregate by cell.expect_activation (positives = should activate; negatives = not).
+    generic = [r for r in recs if kind(r) not in ("core", "probe", "neg", "diag")]
+    if generic:
+        pos = [r for r in generic if r["cell"].get("expect_activation", True)]
+        neg2 = [r for r in generic if not r["cell"].get("expect_activation", True)]
+        byq: dict[str, list] = defaultdict(list)
+        for r in generic:
+            byq[r["cell"]["qid"]].append(r)
+        out["generic"] = {
+            "activation_positives": _rate(sum(1 for r in pos if r.get("skill_invoked")), len(pos)),
+            "false_activation_negatives": _rate(sum(1 for r in neg2 if r.get("skill_invoked")), len(neg2)),
+            "by_question": {q: f"{sum(1 for r in rs if r.get('skill_invoked'))}/{len(rs)}"
+                            for q, rs in sorted(byq.items())},
+        }
+
     # ---- efficiency (capped runs — indicative only)
     durs = sorted(r["duration_seconds"] for r in recs if r.get("duration_seconds"))
     if durs:
@@ -181,18 +249,21 @@ def analyze_run(run_dir: str) -> tuple[dict, str]:
 def render_markdown(run_dir: str, report: dict) -> str:
     with open(os.path.join(run_dir, "manifest.json")) as f:
         m = json.load(f)
+    def g(k, default="?"):        # tolerant: legacy/ad-hoc manifests may omit fields
+        v = m.get(k)
+        return default if v is None else v
     lines = [
-        f"# Activation baseline — {m['run_id']}",
+        f"# Activation report — {g('run_id', os.path.basename(run_dir))}",
         "",
         f"**HEADLINE STATUS: {report.get('headline_status')}** "
         f"(planned {report.get('planned')}, ok {report['n_ok']}, "
         f"not-ok {report['n_not_ok']} {report.get('not_ok_breakdown')}; "
         f"bracket_valid={report.get('bracket_valid')})",
         "",
-        f"- methodology: {m['methodology_version']} | phase: {m['phase']}",
-        f"- model: {m['model_requested']} | harness: {m['harness_git_sha'][:10]}"
+        f"- methodology: {g('methodology_version')} | type: {g('study_type', g('phase'))}",
+        f"- model: {g('model_requested')} | harness: {str(g('harness_git_sha',''))[:10]}"
         f"{' (dirty)' if m.get('harness_dirty') else ''}",
-        f"- target repo: {m['target_repo_sha'][:10]} | skill zip: {m['skill_zip_sha256'][:12]}",
+        f"- target repo: {str(g('target_repo_sha',''))[:10]} | skill zip: {str(g('skill_zip_sha256',''))[:12]}",
         f"- wiki revision: start={m.get('wiki_revision_at_start')} end={m.get('wiki_revision_at_end')}",
         f"- cells ok/not-ok: {report['n_ok']}/{report['n_not_ok']}",
         "",
@@ -215,6 +286,13 @@ def render_markdown(run_dir: str, report: dict) -> str:
         lines.append(f"| {i} | " + "  ".join(f"{p}:{r}" for p, r in v.items()) + " |")
     lines += ["", "## Negatives (guardrail)",
               f"- false activation: **{report['negatives']['false_activation']}**"]
+    if "generic" in report:
+        g = report["generic"]
+        lines += ["", "## Activation (generic bank, by expect_activation)",
+                  f"- positives activated: **{g['activation_positives']}**",
+                  f"- false activation (negatives): **{g['false_activation_negatives']}**",
+                  "", "| question | activated |", "|---|---|"]
+        lines += [f"| {q} | {v} |" for q, v in g["by_question"].items()]
     if "efficiency_capped" in report:
         e = report["efficiency_capped"]
         lines += ["", f"## Efficiency (capped runs, indicative)",
@@ -243,14 +321,17 @@ def _is_module_synthesis(rel: str) -> bool:
 def effectiveness_report(run_dir: str) -> dict[str, Any]:
     recs = load_records(run_dir)
     ok = [r for r in recs if r.get("status") == "ok"]
-    canonical = True
+    publishable, pub_reasons, bracket_valid = True, [], None
     try:
         with open(os.path.join(run_dir, "manifest.json")) as f:
-            canonical = json.load(f).get("canonical", True)
+            _m = json.load(f)
+        publishable, pub_reasons = _publishable(_m)
+        bracket_valid = _m.get("bracket_valid")
     except Exception:  # noqa: BLE001
         pass
+    publishable, pub_reasons = _gate_publishable(run_dir, publishable, pub_reasons, bracket_valid)
     out: dict[str, Any] = {"n_ok": len(ok), "n_not_ok": len(recs) - len(ok),
-                           "canonical": canonical,
+                           "publishable": publishable, "publishable_reasons": pub_reasons,
                            "positives": {}, "controls": {}, "summary": {}}
     routed = routed_tot = over = ctrl_tot = 0
     for r in ok:
@@ -286,8 +367,9 @@ def effectiveness_report(run_dir: str) -> dict[str, Any]:
 
 def render_effectiveness(run_dir: str, rep: dict) -> str:
     lines = [f"# Effectiveness report — {os.path.basename(run_dir)}", ""]
-    if not rep.get("canonical", True):
-        lines += ["> **NON-CANONICAL (debug_profile run)** — never a publishable headline.", ""]
+    if not rep.get("publishable", True):
+        lines += [f"> **NON-PUBLISHABLE** ({', '.join(rep.get('publishable_reasons') or []) or 'see manifest'}) "
+                  "— never a headline.", ""]
     lines += [f"- ok cells: {rep['n_ok']} (not-ok {rep['n_not_ok']})",
               f"- ROUTED_observed (positives): **{rep['summary']['routed_observed']}**",
               f"- control over-routing: **{rep['summary']['control_over_routing']}**",
@@ -365,12 +447,15 @@ def differential_report(run_dir: str) -> dict[str, Any]:
             planned = len(json.load(f))
     except Exception:  # noqa: BLE001
         pass
-    canonical = True
+    publishable, pub_reasons, bracket_valid = True, [], None
     try:
         with open(os.path.join(run_dir, "manifest.json")) as f:
-            canonical = json.load(f).get("canonical", True)
+            _m = json.load(f)
+        publishable, pub_reasons = _publishable(_m)
+        bracket_valid = _m.get("bracket_valid")
     except Exception:  # noqa: BLE001
         pass
+    publishable, pub_reasons = _gate_publishable(run_dir, publishable, pub_reasons, bracket_valid)
 
     per_question = {q: {a: {"src": _avg([_src_reads(r) for r in rs]),
                             "dur": _avg([r.get("duration_seconds") for r in rs]),
@@ -378,16 +463,17 @@ def differential_report(run_dir: str) -> dict[str, Any]:
                         for a, rs in am.items()}
                     for q, am in per_q.items()}
     return {"n_ok": len(recs), "n_records": len(all_recs), "planned": planned,
-            "canonical": canonical, "arms": arms, "by_arm": agg, "delta": delta,
+            "publishable": publishable, "publishable_reasons": pub_reasons,
+            "arms": arms, "by_arm": agg, "delta": delta,
             "per_question": per_question,
             "note": "efficiency/mechanical only; ANSWER_OK is the external dual-judge layer"}
 
 
 def render_differential(run_dir: str, rep: dict) -> str:
     lines = [f"# Differential report — {os.path.basename(run_dir)}", ""]
-    if not rep["canonical"]:
-        lines += ["> **NON-CANONICAL (debug_profile run)** — efficiency signal only, "
-                  "never a publishable headline.", ""]
+    if not rep.get("publishable", True):
+        lines += [f"> **NON-PUBLISHABLE** ({', '.join(rep.get('publishable_reasons') or []) or 'see manifest'}) "
+                  "— efficiency signal only, never a headline.", ""]
     lines += [f"- ok cells: {rep['n_ok']} / planned {rep['planned']}",
               f"- arms: {', '.join(rep['arms'])}", "",
               "## Per-arm aggregate (efficiency)",

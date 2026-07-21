@@ -26,13 +26,14 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+import urllib.parse
 import zipfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from . import trace_metrics
-from .config import REPO_ROOT, Study, sha256_file
+from .config import REPO_ROOT, Study, sha256_file, resolve_auth
 from .planner import Cell, build_plan, plan_dicts, plan_summary
 
 
@@ -76,14 +77,8 @@ def _wiki_revision(study: Study) -> str:
         return f"unreachable:{e.__class__.__name__}"
 
 
-def read_token(env_file: str) -> str:
-    with open(env_file, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            if line.startswith("CLAUDE_CODE_OAUTH_TOKEN="):
-                tok = line.split("=", 1)[1].strip()
-                if tok:
-                    return tok
-    raise SystemExit(f"{env_file}: CLAUDE_CODE_OAUTH_TOKEN not found/empty")
+# Auth resolution moved to config.resolve_auth (env / --env-file / repo .env.local,
+# returning the env-var NAME + secret + a non-secret source label).
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +139,245 @@ def verify_installed_skill(study: Study) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Skill preparation: resolve (explicit / cached-on-resume / download once),
+# validate, cache by content sha, and install atomically without clobbering a
+# user-managed skill.
+# ---------------------------------------------------------------------------
+
+_SKILL_CACHE = os.path.join(REPO_ROOT, "evals", "local", "cache", "skills")
+_EVAL_MARKER = ".eval-managed"
+
+
+def _assert_zip_safe(zf: zipfile.ZipFile) -> None:
+    """Reject path traversal, absolute paths, and symlinks BEFORE extraction."""
+    for info in zf.infolist():
+        name = info.filename
+        parts = name.replace("\\", "/").split("/")
+        if os.path.isabs(name) or name.startswith("/") or ".." in parts:
+            raise SystemExit(f"unsafe skill-zip member (traversal/absolute): {name!r}")
+        if (info.external_attr >> 16) & 0o170000 == 0o120000:
+            raise SystemExit(f"unsafe skill-zip member (symlink): {name!r}")
+
+
+def _download_skill_zip(study: Study) -> str:
+    """Download the skill package for study.wiki_key from the ALLOWLISTED host,
+    validate it, and cache it by content sha under evals/local/cache/skills/."""
+    host = study.host
+    if host not in study.allowlist:
+        raise SystemExit(f"skill download refused: host {host!r} not in allowlist "
+                         "(pollution firewall)")
+    if not study.wiki_key:
+        raise SystemExit("skill download refused: wiki_key unresolved (pass --wiki-key)")
+    url = (f"{host}/api/wiki/skill-package/{urllib.parse.quote(study.wiki_key)}"
+           f"?server_url={urllib.parse.quote(host, safe='')}")
+    os.makedirs(_SKILL_CACHE, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=_SKILL_CACHE, suffix=".tmp")
+    try:
+        with urllib.request.urlopen(url, timeout=60) as resp:  # noqa: S310 (allowlisted local host)
+            data = resp.read()
+        os.write(fd, data); os.close(fd); fd = None
+        with zipfile.ZipFile(tmp) as zf:
+            _assert_zip_safe(zf)
+        sha = hashlib.sha256(data).hexdigest()
+        final = os.path.join(_SKILL_CACHE, sha + ".zip")
+        if not os.path.exists(final):
+            os.replace(tmp, final); tmp = None
+        return final
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _skill_matches_zip(dest: str, zip_path: str) -> bool:
+    """True iff the tree at dest EXACTLY equals the zip (prelude/ prefix stripped) —
+    same bytes AND no extra files (an extra user file makes it 'foreign', not a match,
+    so install refuses instead of silently deleting it). The eval marker is ignored."""
+    try:
+        want: set[str] = set()
+        with zipfile.ZipFile(zip_path) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                rel = info.filename
+                rel = rel.split("/", 1)[1] if rel.startswith("prelude/") else rel
+                want.add(rel)
+                p = os.path.join(dest, rel)
+                if not os.path.exists(p):
+                    return False
+                with open(p, "rb") as f:
+                    if f.read() != zf.read(info):
+                        return False
+        # reject EXTRA files present in dest but not in the zip (marker excluded)
+        for root, _dirs, files in os.walk(dest):
+            for fn in files:
+                if fn == _EVAL_MARKER and root == dest:
+                    continue
+                rel = os.path.relpath(os.path.join(root, fn), dest)
+                if rel not in want:
+                    return False
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def resolve_skill_zip(study: Study, *, resume_sha: str | None = None) -> str:
+    """Explicit --skill-zip/local.yaml wins; on resume reuse the cached sha (never
+    redownload); otherwise download once and freeze the bytes."""
+    if study.skill_zip:
+        return study.skill_zip
+    if resume_sha:
+        cached = os.path.join(_SKILL_CACHE, resume_sha + ".zip")
+        if not os.path.exists(cached):
+            raise SystemExit(f"resume: cached skill {resume_sha[:12]} missing from {_SKILL_CACHE}")
+        return cached
+    return _download_skill_zip(study)
+
+
+def install_skill(study: Study, zip_path: str) -> None:
+    """Atomically install into <worktree>/.claude/skills/prelude. Replaces an existing
+    skill ONLY if it is eval-managed or already byte-identical; a foreign
+    (user-managed, differing) skill is a hard error — never clobbered."""
+    dest = os.path.join(study.worktree, ".claude", "skills", "prelude")
+    if os.path.isdir(dest):
+        managed = os.path.exists(os.path.join(dest, _EVAL_MARKER))
+        if not managed and not _skill_matches_zip(dest, zip_path):
+            raise SystemExit(
+                f"{dest} exists, is not eval-managed, and differs from the skill under "
+                "test — refusing to overwrite a user-managed skill; move it aside first.")
+    # Build the new tree in a temp dir FIRST; only swap once it is complete (so a
+    # failure mid-extract can't leave the worktree without a skill).
+    tmp = dest + ".tmp-install"
+    if os.path.exists(tmp):
+        shutil.rmtree(tmp)
+    os.makedirs(tmp)
+    with zipfile.ZipFile(zip_path) as zf:
+        _assert_zip_safe(zf)
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            rel = info.filename
+            rel = rel.split("/", 1)[1] if rel.startswith("prelude/") else rel
+            outp = os.path.join(tmp, rel)
+            os.makedirs(os.path.dirname(outp), exist_ok=True)
+            with zf.open(info) as src, open(outp, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            if (info.external_attr >> 16) & 0o111:          # preserve exec bit (scripts)
+                os.chmod(outp, os.stat(outp).st_mode | 0o755)
+    with open(os.path.join(tmp, _EVAL_MARKER), "w") as f:
+        f.write("installed by the evals harness\n")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if os.path.isdir(dest):        # remove the old tree only now that the new one is fully built
+        shutil.rmtree(dest)
+    os.replace(tmp, dest)
+
+
+# ---------------------------------------------------------------------------
+# Target resolution: fill worktree + wiki_key from git + the catalog when absent.
+# Everyday UX: cd into the TARGET repo, run the harness. Ambiguity -> --wiki-key.
+# ---------------------------------------------------------------------------
+
+def _git_out(args: list[str], cwd: str) -> str:
+    try:
+        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                           text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _owner_repo_from_remote(url: str) -> tuple[str | None, str | None]:
+    u = url.strip().rstrip("/")
+    if u.endswith(".git"):
+        u = u[:-4]
+    parts = u.replace(":", "/").split("/")   # git@host:o/r and https://host/o/r both work
+    return (parts[-2], parts[-1]) if len(parts) >= 2 and parts[-2] and parts[-1] else (None, None)
+
+
+def resolve_target(study: Study) -> None:
+    """Fill study.local target.worktree + wiki_key when absent. worktree defaults to
+    the git root of the cwd; wiki_key is auto-selected ONLY on a unique owner/repo +
+    exact-branch catalog match — zero/multiple/detached/scoped-ambiguous -> require
+    --wiki-key. Explicit values (CLI/local.yaml) are left untouched."""
+    tgt = study.local.setdefault("target", {})
+    wt = study.worktree or _git_out(["rev-parse", "--show-toplevel"], os.getcwd())
+    if wt:
+        tgt["worktree"] = wt
+    if study.wiki_key:
+        return
+    if not wt:
+        return   # no worktree + no --wiki-key; validate_study reports it
+    owner, repo = _owner_repo_from_remote(_git_out(["remote", "get-url", "origin"], wt))
+    branch = _git_out(["rev-parse", "--abbrev-ref", "HEAD"], wt)
+    if not owner or not repo or branch in ("", "HEAD"):
+        raise SystemExit("cannot auto-resolve wiki_key (no origin remote / detached HEAD) "
+                         "— pass --wiki-key")
+    host = study.host
+    if host not in study.allowlist:
+        raise SystemExit(f"catalog fetch refused: host {host!r} not in allowlist")
+    try:
+        with urllib.request.urlopen(f"{host}/api/wiki/lookup/list", timeout=20) as r:  # noqa: S310
+            wikis = json.load(r).get("wikis", [])
+    except Exception as e:  # noqa: BLE001
+        raise SystemExit(f"cannot fetch wiki catalog from {host}: {e} — pass --wiki-key")
+    match = [w for w in wikis if w.get("owner", "").lower() == owner.lower()
+             and w.get("repo", "").lower() == repo.lower()]
+    exact = [w for w in match if w.get("branch") == branch]
+    if len(exact) == 1:
+        tgt["wiki_key"] = exact[0]["key"]
+        return
+    cands = sorted({w.get("key") for w in (exact or match)})
+    raise SystemExit(f"wiki_key not uniquely resolvable for {owner}/{repo}@{branch} "
+                     f"(candidates: {cands or 'none'}) — pass --wiki-key")
+
+
+def _catalog_entry(study: Study) -> dict:
+    """The catalog row for study.wiki_key (has the split owner/repo/branch/... fields)."""
+    with urllib.request.urlopen(f"{study.host}/api/wiki/lookup/list", timeout=20) as r:  # noqa: S310
+        wikis = json.load(r).get("wikis", [])
+    e = next((w for w in wikis if w.get("key") == study.wiki_key), None)
+    if e is None:
+        raise SystemExit(f"wiki_key {study.wiki_key!r} not found in the catalog on {study.host}")
+    return e
+
+
+def _wiki_generated_commit(study: Study) -> tuple[str | None, dict]:
+    """The target-repo commit the wiki was generated from (bootstrap git.commit_sha)."""
+    e = _catalog_entry(study)
+    q = urllib.parse.urlencode({
+        "owner": e.get("owner", ""), "repo": e.get("repo", ""),
+        "repo_type": e.get("repo_type", ""), "language": e.get("language", ""),
+        "branch": e.get("branch", ""), "subfolder": e.get("subfolder", "") or "",
+    })
+    with urllib.request.urlopen(f"{study.host}/api/wiki/bootstrap?{q}", timeout=30) as r:  # noqa: S310
+        d = json.load(r) or {}
+    git = d.get("git") or {}
+    return git.get("commit_sha"), {"wiki_revision": d.get("revision"),
+                                   "wiki_branch": e.get("branch"),
+                                   "wiki_generated_at": git.get("generated_at")}
+
+
+def check_source_alignment(study: Study, allow_drift: bool) -> dict:
+    """Fail-closed unless the worktree HEAD == the wiki's generated commit and the
+    worktree is clean. --allow-source-drift may proceed but the result is non-publishable."""
+    wt = study.worktree
+    head = _git_out(["rev-parse", "HEAD"], wt)
+    dirty = bool(_git_out(["status", "--porcelain"], wt))
+    wiki_commit, meta = _wiki_generated_commit(study)
+    aligned = bool(head) and head == wiki_commit and not dirty
+    info = {"worktree_head": head, "wiki_commit": wiki_commit, "worktree_dirty": dirty,
+            "source_aligned": aligned, **meta}
+    if not aligned and not allow_drift:
+        why = "dirty worktree" if dirty else f"HEAD {head[:12]} != wiki commit {str(wiki_commit)[:12]}"
+        raise SystemExit(f"source not aligned ({why}) — check out the wiki's commit + clean "
+                         "the tree, or pass --allow-source-drift to run NON-publishably")
+    info["drift_allowed"] = bool(allow_drift and not aligned)
+    return info
+
+
+# ---------------------------------------------------------------------------
 # Provenance / fingerprint (CR-003)
 # ---------------------------------------------------------------------------
 
@@ -156,10 +390,15 @@ def study_fingerprint(study: Study) -> str:
     h = hashlib.sha256()
     for p in (study.path, study.local_path,
               *(spec.path for spec in study.bank_specs())):
-        h.update(sha256_file(p).encode())
+        # local.yaml is OPTIONAL now — hash "absent" instead of crashing when missing.
+        h.update((sha256_file(p) if os.path.exists(p) else f"absent:{os.path.basename(p)}").encode())
     h.update(study.raw["model"]["id"].encode())
-    h.update(sha256_file(study.skill_zip).encode())
-    h.update(_git(["rev-parse", "HEAD"], study.worktree).encode())
+    # skill_zip + worktree are resolved before this is called in run_study; guard None
+    # defensively so a stray pre-resolution call degrades instead of crashing.
+    h.update((sha256_file(study.skill_zip) if study.skill_zip and os.path.exists(study.skill_zip)
+              else "no-skill-zip").encode())
+    h.update((_git(["rev-parse", "HEAD"], study.worktree) if study.worktree
+              else "no-worktree").encode())
     h.update(EXTRACTOR_SEMANTICS.encode())
     h.update(study.tier.encode())
     # Resolved run method (derived from category, not the raw config text) — so a
@@ -175,7 +414,20 @@ def study_fingerprint(study: Study) -> str:
 
 
 def write_manifest(study: Study, run_dir: str, cells: list[Cell],
-                   skill_prov: dict) -> dict:
+                   skill_prov: dict, *, alignment: dict | None = None,
+                   auth: dict | None = None) -> dict:
+    alignment = alignment or {}
+    auth = auth or {}
+    harness_dirty = bool(_git(["status", "--porcelain"], REPO_ROOT))
+    # Static publishability inputs. Analysis ADDITIONALLY requires complete coverage
+    # and a stable wiki-revision bracket before a run counts as a headline.
+    reasons: list[str] = []
+    if not study.is_canonical:
+        reasons.append("debug_profile run")
+    if alignment and not alignment.get("source_aligned", False):
+        reasons.append("worktree not aligned to the wiki's generated commit")
+    if harness_dirty:
+        reasons.append("harness tree dirty")
     manifest = {
         "run_id": os.path.basename(run_dir),
         "created_at": _now(),
@@ -184,12 +436,17 @@ def write_manifest(study: Study, run_dir: str, cells: list[Cell],
         "study_type": study.study_type,
         "run_profile": study.run_profile,     # resolved (mode/protocol/cap/arms/…)
         "canonical": study.is_canonical,       # False = debug-profile run, never a headline
+        "publishable": not reasons,            # static verdict; analysis ANDs coverage+bracket
+        "publishable_reasons": reasons,
         "tier": study.tier,
         "extractor_semantics": EXTRACTOR_SEMANTICS,
         "study_fingerprint": study_fingerprint(study),
         "harness_git_sha": _git(["rev-parse", "HEAD"], REPO_ROOT),
-        "harness_dirty": bool(_git(["status", "--porcelain"], REPO_ROOT)),
+        "harness_dirty": harness_dirty,
         "target_repo_sha": _git(["rev-parse", "HEAD"], study.worktree),
+        "source_alignment": alignment,         # worktree HEAD vs wiki commit, dirty, drift
+        "auth": {"var": auth.get("var"), "source": auth.get("source")},  # NEVER the secret
+        "allow_source_drift": bool(study.raw.get("runs", {}).get("allow_source_drift")),
         "model_requested": study.raw["model"]["id"],
         "wiki_key": study.wiki_key,
         "wiki_revision_at_start": _wiki_revision(study),
@@ -355,10 +612,10 @@ def run_cell(study: Study, run_dir: str, cell: Cell, home_template: str) -> dict
     shutil.rmtree(run_home)
     shutil.copytree(home_template, run_home)
 
-    token = read_token(study.env_file)
+    auth_name, token, _auth_src = resolve_auth(study)   # token = the secret (used by the redactor)
     env = {k: v for k, v in os.environ.items() if k in _CHILD_ENV_ALLOW}
     env["HOME"] = run_home
-    env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    env[auth_name] = token   # inject under the RESOLVED var name, into the child env only (never argv)
     env["PRELUDE_ANALYTICS_ENABLED"] = str(
         study.raw["pollution_guard"]["analytics_enabled"])
 
@@ -542,7 +799,26 @@ def run_study(study: Study, run_dir: str, progress_cb=print) -> dict:
     cells = build_plan(study)
     os.makedirs(run_dir, exist_ok=True)
     recover_arm_state(study)   # CR-206: heal stale arm-hidden before verifying
+    # Skill: explicit --skill-zip/local.yaml, else reuse the resumed run's cached sha,
+    # else download once. Then install (collision-safe) and byte-verify.
+    _resume_sha = None
+    _mp0 = os.path.join(run_dir, "manifest.json")
+    if os.path.exists(_mp0):
+        try:
+            _resume_sha = json.load(open(_mp0)).get("skill_zip_sha256")
+        except Exception:  # noqa: BLE001
+            pass
+    _zip = resolve_skill_zip(study, resume_sha=_resume_sha)
+    study.local.setdefault("target", {})["skill_zip"] = _zip   # effective zip: verify + fingerprint use it
+    install_skill(study, _zip)
     skill_prov = verify_installed_skill(study)
+
+    # Source alignment (fail-closed) + non-secret auth provenance, for the manifest.
+    _auth_var, _sec, _auth_src = resolve_auth(study)
+    _sec = None  # drop the secret immediately; only var + source go to the manifest
+    _drift_ok = bool(study.raw.get("runs", {}).get("allow_source_drift"))
+    _alignment = check_source_alignment(study, _drift_ok)
+    _auth = {"var": _auth_var, "source": _auth_src}
 
     manifest_path = os.path.join(run_dir, "manifest.json")
     if os.path.exists(manifest_path):
@@ -572,7 +848,8 @@ def run_study(study: Study, run_dir: str, progress_cb=print) -> dict:
             # semantics than the completed records.
             raise SystemExit("resume refused: stored plan differs from rebuilt plan")
     else:
-        manifest = write_manifest(study, run_dir, cells, skill_prov)
+        manifest = write_manifest(study, run_dir, cells, skill_prov,
+                                  alignment=_alignment, auth=_auth)
 
     home_template = make_home_template(run_dir)
     margin = int(study.raw["runs"]["rate_limit_margin_seconds"])
