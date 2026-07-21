@@ -239,8 +239,7 @@ STUDY_TYPES = ("activation", "effectiveness", "differential")
 # measured over a phrasing-diversity bank (per-factor breakdown via diversity_report.py).
 STUDY_TYPE_ALIASES = {"diversity": "activation"}
 PROTOCOLS = ("activation", "full")   # activation = capped+killed-capable; full = uncapped
-ARMS = ("skill", "noskill", "faq_off")
-TIERS = ("smoke", "full")
+ARMS = ("skill", "noskill")   # faq_off removed: no category profile produced it (unsupported)
 
 # --- Run method is a function of the CATEGORY, not a hand-set knob. -----------
 # Single source of truth: each study type maps to exactly one canonical run
@@ -320,9 +319,6 @@ class Study:
     def env_file(self) -> str | None:
         return self.local.get("auth", {}).get("env_file")
 
-    def bank_path(self, name: str) -> str:
-        return os.path.join(REPO_ROOT, self.raw["banks"][name])
-
     @property
     def study_type(self) -> str:
         """Resolved category (aliases collapsed, e.g. diversity->activation).
@@ -333,8 +329,11 @@ class Study:
 
     @property
     def tier(self) -> str:
-        """Which bank tier to run: smoke (cheap subsample) | full | all."""
-        return str(self.raw.get("runs", {}).get("tier", "all"))
+        """Measurement scope: smoke (indicative subset, never headline) | full
+        (authoritative — runs everything; the default). `all` is a DEPRECATED
+        spelling of `full`, canonicalized here so old configs stay publishable."""
+        t = str(self.raw.get("runs", {}).get("tier", "full"))
+        return "full" if t == "all" else t
 
     @property
     def debug_profile(self) -> str | None:
@@ -439,6 +438,10 @@ def load_study(study_path: str, *, overrides: dict | None = None,
                questions: str | None = None) -> Study:
     """Load a preset config. local.yaml is OPTIONAL now; `overrides` (from CLI) win
     over it; `questions` replaces the preset's banks with a single questions bank."""
+    # Anchor a relative preset path (e.g. CATEGORY_PRESETS entries) to REPO_ROOT so the
+    # harness works from ANY cwd (e.g. run from the target repo).
+    if not os.path.isabs(study_path):
+        study_path = os.path.join(REPO_ROOT, study_path)
     raw = load_yaml(study_path)
     local_path = os.path.join(REPO_ROOT, "evals", "local", "local.yaml")
     local = load_yaml(local_path) if os.path.exists(local_path) else {}
@@ -524,9 +527,13 @@ def validate_study(study: Study) -> list[str]:
     # --- category is the single source of truth; enforce canonicalization ----
     sblock = study.raw.get("study", {})
     stype, phase = sblock.get("type"), sblock.get("phase")
-    if stype is None:
+    if stype is None and phase is None:
         problems.append(f"study.type is required (one of {STUDY_TYPES}); "
                         "run method is derived from it")
+    elif stype is None and phase is not None:
+        # legacy phase-only config: accepted as a DEPRECATED alias (study_type resolves it)
+        if phase not in STUDY_TYPES and phase not in STUDY_TYPE_ALIASES:
+            problems.append(f"legacy study.phase {phase!r} is not a known type/alias")
     elif stype not in STUDY_TYPES and stype not in STUDY_TYPE_ALIASES:
         problems.append(f"study.type must be one of {STUDY_TYPES} "
                         f"(or a legacy alias {tuple(STUDY_TYPE_ALIASES)}), got {stype!r}")
@@ -558,17 +565,33 @@ def validate_study(study: Study) -> list[str]:
                 if "arms" in b and tuple(b["arms"]) != prof["arms"]:
                     problems.append(f"bank {b.get('id')}: arms {tuple(b['arms'])} do not match "
                                     f"the resolved arms {prof['arms']} for {study.study_type!r}")
+        # The turn cap is a function of the CANONICAL category, not the resolved
+        # profile: the cap knob is a config-level requirement of the category, and a
+        # debug_profile changes HOW the study runs (e.g. `full` runs an activation bank
+        # uncapped) WITHOUT removing that requirement — so validate the knobs against
+        # the canonical cap or `--debug-profile full` would wrongly reject the activation
+        # preset's required max_turns_activation (CR-102). Reject a mismatched value for
+        # the applicable knob AND any non-null opposite-profile knob (CR-004).
+        canon_cap = CATEGORY_RUN_PROFILE[study.study_type]["cap"]
         mtf = runs.get("max_turns_full")
-        if prof["cap"] == "uncapped" and mtf is not None:
-            problems.append(f"category {study.study_type!r} is uncapped: runs.max_turns_full "
-                            f"must be null/absent, got {mtf!r}")
-        if prof["cap"] == "activation":
-            mta = runs.get("max_turns_activation")
+        mta = runs.get("max_turns_activation")
+        if canon_cap == "uncapped":
+            if mtf is not None:
+                problems.append(f"category {study.study_type!r} is uncapped: runs.max_turns_full "
+                                f"must be null/absent, got {mtf!r}")
+            if mta is not None:
+                problems.append(f"category {study.study_type!r} is uncapped: runs.max_turns_activation "
+                                f"does not apply — drop it, got {mta!r}")
+        else:  # canonical cap == "activation"
             if isinstance(mta, bool) or not isinstance(mta, int) or mta <= 0:
                 problems.append(f"category {study.study_type!r} is capped: "
                                 f"runs.max_turns_activation must be a positive integer, got {mta!r}")
-    if study.tier not in ("smoke", "full", "all"):
-        problems.append(f"runs.tier must be smoke|full|all, got {study.tier!r}")
+            if mtf is not None:
+                problems.append(f"category {study.study_type!r} is capped (activation): "
+                                f"runs.max_turns_full does not apply — drop it, got {mtf!r}")
+    if study.tier not in ("smoke", "full"):   # 'all' is canonicalized to 'full' by Study.tier
+        problems.append(f"runs.tier must be smoke|full (all = deprecated alias of full), "
+                        f"got {study.raw.get('runs', {}).get('tier')!r}")
     # worktree must resolve to a real dir; run_study installs the skill there (no
     # pre-install requirement any more). skill_zip: if EXPLICITLY set it must exist;
     # if None, run_study auto-downloads it — not a validation error.
@@ -587,8 +610,64 @@ def validate_study(study: Study) -> list[str]:
     ga = study.raw.get("pollution_guard", {}).get("analytics_enabled")
     if str(ga) != "0":
         problems.append("pollution_guard.analytics_enabled must be \"0\"")
-    # (physical run mode is derived from the category profile and validated above;
-    # there is no free-standing runs.mode knob to check any more.)
+    # --- runtime-required config, validated NOW (not after skill install / network) ---
+    runs = study.raw.get("runs", {})
+    model = study.raw.get("model", {})
+    if not model.get("id"):
+        problems.append("model.id is required")
+    if not isinstance(model.get("cli_flags", []), list):
+        problems.append("model.cli_flags must be a list")
+    for k in ("seed", "timeout_seconds", "rate_limit_margin_seconds"):
+        v = runs.get(k)
+        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            problems.append(f"runs.{k} must be a non-negative integer, got {v!r}")
+    if not study.raw.get("output", {}).get("runs_dir"):
+        problems.append("output.runs_dir is required")
+
+    def _pos_int(v) -> bool:                       # reject bool (a bool IS an int) + non-int + <= 0
+        return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+    # runs.limit is operational (never publishable) but must still be a real positive
+    # int — negative slices silently drop the LAST cell, bools/strings coerce (CR-002).
+    lim = runs.get("limit")
+    if lim is not None and not _pos_int(lim):
+        problems.append(f"runs.limit must be a positive integer (or absent), got {lim!r}")
+    # reps must be validated on the RAW value: BankSpec coerces with int(), which would
+    # otherwise mask reps: true -> 1, reps: 2.9 -> 2, reps: '2' -> 2 (CR-003).
+    raw_banks = study.raw.get("banks", {})
+    if isinstance(raw_banks, dict):
+        for rk in ("reps_core", "reps_probes", "reps_negatives"):
+            if rk in runs and not _pos_int(runs[rk]):
+                problems.append(f"runs.{rk} must be a positive integer, got {runs[rk]!r}")
+    elif isinstance(raw_banks, list):
+        for b in raw_banks:
+            if "reps" in b and not _pos_int(b["reps"]):
+                problems.append(f"bank {b.get('id')}: reps must be a positive integer, got {b['reps']!r}")
+        if "reps_core" in runs and not _pos_int(runs["reps_core"]):
+            problems.append(f"runs.reps_core must be a positive integer, got {runs['reps_core']!r}")
+    try:
+        from .planner import BUILDERS
+        for spec in study.bank_specs():
+            if spec.kind not in BUILDERS:
+                problems.append(f"bank {spec.id}: unknown kind {spec.kind!r} (known: {sorted(BUILDERS)})")
+    except Exception:  # noqa: BLE001
+        pass
+    # --- category-specific bank shape: a MEASUREMENT effectiveness run needs labeled
+    # positives (else the analyzer reports 0/0). An operational --limit run is exempt
+    # (it's plumbing, not a measurement). ---
+    if study.study_type == "effectiveness" and runs.get("limit") is None:
+        pos = 0
+        try:
+            for spec in study.bank_specs():
+                bank = load_yaml(spec.path) if os.path.exists(spec.path) else {}
+                for q in bank.get("questions", []):
+                    if q.get("label") == "synthesis_required" and q.get("target_page"):
+                        pos += 1
+        except Exception:  # noqa: BLE001
+            pos = -1
+        if pos == 0:
+            problems.append("effectiveness study: no question labelled 'synthesis_required' "
+                            "with a target_page — the analyzer would report 0/0")
     return problems
 
 

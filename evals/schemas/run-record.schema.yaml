@@ -1,20 +1,52 @@
-# Per-cell run record (cells/<qid>/<rep>/record.json), written atomically.
-# Documentation of the shape produced by prelude_bench.runner and consumed
-# by analyze.py. A cell is complete iff record.json exists and parses.
+# Descriptive contract for a per-cell record.json (CURRENT shape). Fields are FLAT
+# (not nested under "activation"). Produced by runner.run_cell + trace_metrics.extract.
+# A cell is complete iff record.json exists, parses, AND status == ok.
 record:
-  cell: {qid: str, rep: int, arm: str, capped: bool}
+  cell:                          # asdict(Cell)
+    qid: str                     # e.g. core:A1 | probe:P2b | neg:N3 | <prefix>:Q1
+    rep: int
+    arm: str                     # skill | noskill
+    capped: bool
+    protocol: str                # activation | full
+    expect_activation: bool
+    stratum: str
+    text: str
+    meta: object                 # arbitrary per-question metadata (bank_id, tier, label, target_page, ...)
+  arm_provenance: object|null    # {arm, hidden} when an arm hid a dir
   status: ok | rejected | infra_error | timeout
+  error: str|null
+  exit_code: int|null
+  run_mode: str                  # full | activation_killed (derived from the category profile)
+  terminated_on_activation: bool # stream-kill fired
   started_at: iso8601
   duration_seconds: number
-  model_resolved: str          # from the stream init event; mismatch aborts
-  cli_version: str
-  activation:
-    skill_invoked: bool        # any prelude.sh invocation observed
-    lifecycle: [str]           # subcommands seen (start/sync/use/...)
-    wiki_pages_read: [str]     # paths under the skill cache (module/page.md)
-    faq_pages_read: [str]      # subset under prelude-faq/
-    source_reads: int
-  usage: {output_tokens: int, cache_read: int, cache_creation: int}
-  rate_limit: {status: str, resets_at: int|null, type: str|null}
+  # --- extracted metrics (trace_metrics.extract) ---
+  skill_invoked: bool            # any prelude.sh invocation observed
+  wiki_consulted: bool           # observed OR reported page read
+  lifecycle: [str]               # subcommands seen (start/sync/use/finish/...)
+  wiki_pages_read: [str]         # legacy union (observed union reported)
+  wiki_pages_read_observed: [str]# pages whose CONTENT was actually read (Read/cat/$VAR)
+  faq_pages_read: [str]          # subset under prelude-faq/
+  pages_reported: [str]          # self-reported via `use --page`
+  consult_via: str|null          # observed | reported | both | null
+  source_reads: int              # legacy count; events[] with kind=source_read & ok is authoritative
+  events: [object]               # ordered ledger; each {kind, ok?, ...} (kind: source_read, ...)
+  answer_text: str               # result.result verbatim, else last assistant text
   answer_chars: int
-  error: str|null
+  num_tool_calls: int
+  activation_signal: str|null    # how activation was detected
+  activation_turn: int|null
+  model_resolved: str            # from the stream init event; mismatch aborts
+  cli_version: str
+  saw_init: bool                 # a stream `init` event was seen
+  saw_result: bool               # a terminal `result` event was seen (false in activation_killed)
+  result_subtype: str|null       # e.g. success | error_max_turns
+  result_is_error: bool
+  usage:                         # shape depends on `source` (a union, NOT fixed fields):
+    source: str                  #   modelUsage | usage | assistant_messages
+    output_tokens: int           # always present
+    cache_read_input_tokens: int # always present
+    cache_creation_input_tokens: int  # always present
+    input_tokens: int            # present ONLY when source == modelUsage
+    per_model: object            # {model: output_tokens}; present ONLY when source == modelUsage
+  rate_limit: {status: str, resets_at: int|null, type: str|null}

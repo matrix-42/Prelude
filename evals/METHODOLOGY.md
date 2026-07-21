@@ -14,25 +14,44 @@ are DERIVED from the category and LOCKED — `validate_study` rejects any config
 value that contradicts the category's profile (source of truth:
 `CATEGORY_RUN_PROFILE` in `prelude_bench/config.py`).
 
+There are THREE categories (`--category`). "Diversity" is NOT a distinct
+category — it is `activation` run over a phrasing-diversity bank, with a
+per-factor breakdown via `scripts/diversity_report.py` (`type: diversity`
+still loads as a deprecated alias of `activation`).
+
 | category | run method | cap | stream-kill | arms | measures |
 |---|---|---|---|---|---|
-| activation | stream-kill | safety cap | yes | skill | ACTIVATED |
-| diversity | stream-kill | safety cap | yes | skill | ACTIVATED across phrasings |
+| activation | stream-kill | safety cap | yes | skill | ACTIVATED (diversity bank → phrasing robustness) |
 | effectiveness | full (uncapped) | none | no | skill | ROUTED + ANSWER_OK |
 | differential | full (uncapped) | none | no | skill, noskill | value vs source-alone |
 
 - **stream-kill** = terminate the run the instant the native `Skill(prelude)`
   tool_use appears — the cheap, correct way to measure activation (≈6s, tens of
-  KB vs hundreds of KB for a full run). It is the ONLY method for
-  activation/diversity; the old capped-full run for activation is retired.
+  KB vs hundreds of KB for a full run). It is the ONLY method for activation;
+  the old capped-full run for activation is retired.
 - **full (uncapped)** = let the run complete so page routing and the answer
   can be observed. `runs.max_turns_full` must be null for these categories.
+- **Two orthogonal axes (see §0b): measurement TIER + operational LIMIT.**
 - The resolved profile enters the run **fingerprint + manifest**, so changing
   the category→method mapping in code correctly invalidates stale run dirs.
 - Escape hatch (never canonical): `run.py --debug-profile full` runs an
-  activation/diversity bank uncapped for inspection. It is marked
-  `canonical: false`, gets a distinct fingerprint + run-id suffix, and can
-  never be a publishable headline.
+  activation bank uncapped for inspection. It is marked `canonical: false`,
+  gets a distinct fingerprint + run-id suffix, and can never be a headline.
+
+## 0b. Tier (measurement) vs --limit (operational) — never conflate
+
+Two DIFFERENT axes (industry norm; cf. Inspect/lm-eval `--limit` "testing only"):
+- **`--tier` = measurement scope.** `full` (default, all questions) = authoritative
+  (publishable if all other checks pass). `smoke` = the frozen tripwire SUBSET
+  (`tier: smoke` tag) = indicative, comparable, but **never a headline**. (`all` is a
+  deprecated alias of `full`.)
+- **`--limit N` = operational cap.** Runs the first N DATA POINTS (a data point is one
+  `(qid, rep)` unit with ALL its arms kept together — for differential the
+  `(skill, noskill)` PAIR is ONE point = 2 cells, never split) to check the harness runs
+  end-to-end (plumbing/debug). A `--limit` run is **never a measurement, never publishable**.
+- **Publishable = full tier AND no --limit AND** canonical + source-aligned + clean harness
+  + complete coverage (by cell identity) + `bracket_valid` true. Every analyzer uses the
+  one shared gate; smoke / --limit / incomplete runs render a NON-PUBLISHABLE banner.
 
 ## v2 changes (vs the 2026-07-19 morning era)
 
@@ -45,9 +64,9 @@ value that contradicts the category's profile (source of truth:
 - **ROUTED split**: `ROUTED_observed` (target page content actually read;
   PRIMARY) vs `ROUTED_reported` (self-report; corroborating only). See the
   Phase-2 preregistration (evals/local/decisions/phase2-prereg.md).
-- **Study types**: activation | diversity | effectiveness | differential —
-  one shared spine (config → plan → run → superset trace extraction →
-  capsule); per-type banks and report renderer. Never blended.
+- **Study types**: activation | effectiveness | differential (diversity = an
+  activation variant, see §0) — one shared spine (config → plan → run → superset
+  trace extraction → capsule); per-type banks and report renderer. Never blended.
 - **Run method is a function of the category, derived and LOCKED** — see §0.
   A config declares only `study.type`; it does NOT choose the run method.
 - **Tiering**: every bank question carries `tier: smoke|full`, smoke ⊂ full,
@@ -110,9 +129,10 @@ schema and an example bank are committed.
 - Arm order deterministic from the plan seed. Rate-limit pauses: the runner
   reads the CLI's rate_limit_event, sleeps to `resetsAt` + margin, resumes;
   completed cells are never re-run (idempotent resume).
-- Target host: local Prelude instance only (allowlist-enforced). Wiki
-  revision is bracketed per question block; a changed bracket invalidates
-  the block.
+- Target host: local Prelude instance only (allowlist-enforced). The wiki
+  revision is bracketed ONCE per run (`wiki_revision_at_start` at manifest
+  write, `wiki_revision_at_end` after the last cell); if the two differ the
+  whole run's headline is invalidated (`bracket_valid` false).
 
 ## 4. Honest-scale statement
 
@@ -126,8 +146,10 @@ questions) are acknowledged; the bank is intended to grow.
 
 - Longitudinal: same frozen bank + same methodology version, capsule vs
   capsule (each capsule records skill hash + wiki revision + model).
-- Baseline arms: `no-skill` (skill directory absent) and `faq-off`
-  (client-side cache with `prelude-faq/` removed) — server state untouched.
+- Baseline arm: `no-skill` (skill directory absent) — the differential
+  category's second arm. Server state is untouched (arms differ only in
+  whether the skill dir is present in the agent's home). A `faq-off` arm was
+  removed: the shipped skill embeds FAQ, so no run profile can produce it.
 - No cross-host A/B: retired 2026-07-19.
 
 ## 6. Judging (phase 2)
@@ -153,11 +175,14 @@ not from wiki pages), with weighted MUST/NICE facts and per-fact evidence.
 - The OAuth token is inherited by the CLI's tool subprocesses (inherent to
   how the CLI authenticates); mitigations are the allowlisted child env and
   exact-secret stream redaction of every stored byte.
-- Consultation is observed via Read tool calls correlated with successful
-  tool_results; file access through Bash/Grep is not counted (undercount,
-  same direction both arms).
-- Coverage gating is plan-count based; per-cell identity reconciliation
-  and run-directory locking are not implemented (single-operator harness).
+- Wiki-page CONTENT consultation is observed via successful `Read` AND Bash
+  `cat` calls; pure search/listing (`grep`/`rg`/`ls`/`find`/`head`) does NOT
+  count as a page-content read but IS recorded as a `source_read` event, as are
+  `Grep`/`Glob`. Any residual undercount is same-direction across both arms.
+- Coverage gating reconciles by **cell identity** (qid, rep, arm) against the
+  plan — a run is publishable only when every planned cell has an `ok` record,
+  not merely when counts match. Run-directory locking is still not implemented
+  (single-operator harness).
 - Frozen banks are enforced via the study fingerprint (bank sha256 baked
   into resume identity), not a separate freeze registry.
 - Activation counts intent-to-invoke (a failed skill-script execution still

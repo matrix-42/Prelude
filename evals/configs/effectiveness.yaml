@@ -11,11 +11,8 @@ model:
   cli_flags: ["--no-session-persistence", "--strict-mcp-config", "--permission-mode", "bypassPermissions"]
 runs:
   # run method (mode=full, uncapped, arms=[skill]) is DERIVED from study.type — never set here.
-  tier: all
+  tier: full
   reps_core: 2
-  reps_probes: 2
-  reps_negatives: 2
-  max_turns_activation: 10
   timeout_seconds: 900
   rate_limit_margin_seconds: 150
   seed: 20260720

@@ -20,13 +20,13 @@ methodology version.
 evals/
 ├── README.md                 this file
 ├── METHODOLOGY.md            frozen methodology (metrics, protocol, caveats)
-├── configs/default.yaml      reproducible defaults (model, reps, phases)
-├── schemas/                  JSON-schema-ish validation for config + banks
-├── prompts/                  judge / reconciliation prompts (phase 2)
-├── fixtures/                 sanitized stream-json traces for self-checks
-├── scripts/                  validate.py · run.py · analyze.py
+├── configs/                  category presets (default/effectiveness/differential/diversity)
+├── schemas/                  JSON-schema-ish contracts for config, banks, manifest, records
+├── scripts/                  validate.py · run.py · analyze.py · diversity_report.py
 ├── prelude_bench/            implementation (pure stdlib python3)
-└── results/<study-id>/       reviewed, DESENSITIZED result capsules (committed)
+└── results/<study-id>/       reviewed, DESENSITIZED result capsules — created when the
+                              first capsule is committed (phase-2 judge prompts + self-check
+                              fixtures land the same way, when that work is built)
 
 evals/local/                  gitignored — everything sensitive or bulky
 ├── banks/                    real question banks + answer keys
@@ -80,6 +80,27 @@ separate **dual-judge overlay**, deliberately NOT auto-scored by the harness.
 - Inspect an activation bank UNCAPPED for debugging with
   `run.py --study evals/configs/default.yaml --debug-profile full` — the run is
   marked non-canonical and can never be a headline.
+
+## Run levels — `--tier` and `--limit`
+
+Two independent, optional knobs:
+
+- `--tier full` (default) runs every bank question — the authoritative measurement.
+  `--tier smoke` runs only the questions tagged `tier: smoke`, a quick tripwire subset;
+  a smoke number is indicative, never a headline.
+- `--limit N` runs only the first N **data points** — cheap plumbing/debug. A data point
+  is one question run once; for `differential` the skill + no-skill **pair** counts as ONE
+  point, so `--limit 1` there runs 2 cells. A limited run is never a headline number.
+
+## When is a result quotable?
+
+`analyze.py` labels each run's headline number trustworthy or not — it's just a "can I
+quote this number?" flag; **nothing is published anywhere.** A number is quotable only if
+the run was full-tier, un-limited, canonical (not `--debug-profile`), on a clean tree
+checked out at the wiki's generated commit, completed every planned cell, and the wiki
+didn't change mid-run. Otherwise the report prints a **NON-PUBLISHABLE** banner listing
+why, so a smoke / limited / debug / source-drifted / incomplete run can't be mistaken for
+the real result. The verdict is recorded in each run's `manifest.json`.
 
 ## Hard rules (enforced by the harness)
 

@@ -3,7 +3,7 @@
 # (machine-specific: paths, host). local.yaml values fill the `local:` refs.
 study:
   id_prefix: activation-baseline
-  methodology_version: v1
+  methodology_version: v2
   type: activation             # category → run method is DERIVED + LOCKED (METHODOLOGY §0)
 
 model:

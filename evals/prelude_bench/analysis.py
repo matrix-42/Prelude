@@ -40,48 +40,53 @@ def _rate(hits: int, total: int) -> str:
 
 
 def _publishable(m: dict) -> tuple[bool, list]:
-    """Static publishability from a manifest. New manifests carry `publishable`;
-    legacy ones are re-derived from recorded fields (so a dirty/non-canonical old
-    capsule is NOT silently treated as publishable)."""
+    """Is this run's number trustworthy enough to quote as a headline result?
+
+    We TRUST the manifest our own runner wrote: at run time it already knows whether the
+    run was canonical (not a debug profile), full-tier (not a smoke subset), un-limited,
+    source-aligned and on a clean tree, and it records that verdict in `publishable` /
+    `publishable_reasons` (including a resume that downgraded to dirty/drifted). So the
+    stored verdict is the source of truth. Older manifests without the field fall back to
+    a couple of provenance checks.
+    """
     if "publishable" in m:
-        return bool(m["publishable"]), list(m.get("publishable_reasons", []))
+        return bool(m.get("publishable")), list(m.get("publishable_reasons", []))
     reasons: list = []
     if not m.get("canonical", True):
-        reasons.append("debug_profile run")
+        reasons.append("debug run")
     if m.get("harness_dirty"):
         reasons.append("harness tree dirty")
     sa = m.get("source_alignment") or {}
-    if sa and not sa.get("source_aligned", True):
-        reasons.append("source not aligned to wiki commit")
+    if not sa.get("source_aligned", True):
+        reasons.append("source not aligned to the wiki commit")
     return (not reasons), reasons
 
 
 def _gate_publishable(run_dir: str, publishable: bool, reasons: list,
                       bracket_valid) -> tuple[bool, list]:
-    """A run is publishable only if statically publishable AND fully covered AND its
-    revision bracket is not invalid. Coverage reconciles the exact planned cell
-    IDENTITIES (qid, rep, arm) against the completed ones — NOT counts (so an
-    unplanned cell substituting for a planned one, or a missing arm, still fails)."""
+    """Add the two facts only known at analysis time to the manifest's stored verdict:
+    the run must be COMPLETE (every planned cell has an ok record) and the wiki revision
+    must not have changed mid-run. Everything else (tier / limit / canonical / dirty /
+    drift / resume) is already reflected in the manifest verdict `_publishable` trusts."""
     reasons = list(reasons)
+    if bracket_valid is not True:
+        publishable = False
+        reasons.append("wiki revision changed during the run")
     try:
         with open(os.path.join(run_dir, "plan.json")) as f:
-            stored = json.load(f)
-        planned_ids = {(c["qid"], c["rep"], c.get("arm", "skill")) for c in stored}
+            planned = {(c["qid"], c["rep"], c.get("arm", "skill")) for c in json.load(f)}
     except Exception:  # noqa: BLE001
-        planned_ids = set()
+        planned = set()
     recs = load_records(run_dir)
     ok = [r for r in recs if r.get("status") == "ok"]
-    have_ids = {(r["cell"]["qid"], r["cell"]["rep"], r["cell"].get("arm", "skill"))
-                for r in ok if r.get("cell")}
-    if not planned_ids or planned_ids != have_ids:
+    have = {(r["cell"]["qid"], r["cell"]["rep"], r["cell"].get("arm", "skill"))
+            for r in ok if r.get("cell")}
+    if not planned or planned != have:
         publishable = False
-        reasons.append("coverage incomplete (planned cell set != completed set)")
-    if len(recs) - len(ok):
+        reasons.append("run incomplete (not every planned cell completed)")
+    if len(recs) != len(ok):
         publishable = False
-        reasons.append("not-ok cells present")
-    if bracket_valid is False:
-        publishable = False
-        reasons.append("invalid revision bracket")
+        reasons.append("some cells did not complete OK")
     return publishable, reasons
 
 
@@ -110,6 +115,7 @@ def activation_report(run_dir: str) -> dict[str, Any]:
     canonical = True
     publishable = None
     pub_reasons: list = []
+    m: dict = {}
     try:
         with open(os.path.join(run_dir, "manifest.json")) as f:
             m = json.load(f)
@@ -122,14 +128,15 @@ def activation_report(run_dir: str) -> dict[str, Any]:
     def kind(r):
         return r["cell"]["qid"].split(":")[0]
 
-    # A run must be publishable (canonical + source-aligned + clean harness) AND have
-    # complete coverage + a stable bracket to be a VALID headline.
-    if publishable is False:
-        headline_status = f"NON-PUBLISHABLE ({', '.join(pub_reasons) or 'see manifest'}) — never a headline"
-    elif coverage_complete and bracket_valid:
+    # ALL analyzers publish through the SAME gate: static publishability (canonical +
+    # aligned + clean harness + full tier + no --limit) AND complete coverage-by-identity
+    # AND zero not-ok AND bracket IS True.
+    tier = m.get("tier", "full") if isinstance(m, dict) else "full"
+    publishable, pub_reasons = _gate_publishable(run_dir, publishable, pub_reasons, bracket_valid)
+    if publishable:
         headline_status = "VALID"
     else:
-        headline_status = "PARTIAL/INVALID — do not publish"
+        headline_status = f"NON-PUBLISHABLE [{tier}] ({', '.join(pub_reasons) or 'see manifest'}) — not a headline"
     out: dict[str, Any] = {
         "planned": planned, "n_ok": len(recs), "n_not_ok": len(bad),
         "not_ok_breakdown": {},
@@ -422,7 +429,6 @@ def differential_report(run_dir: str) -> dict[str, Any]:
 
     # PAIRED delta: only over (qid, rep) present in BOTH arms — comparing each arm's
     # independent mean would bias the delta whenever coverage is unequal.
-    delta = None
     if by_arm.get("skill") and by_arm.get("noskill"):
         def _idx(rs):
             return {(r["cell"]["qid"], r["cell"]["rep"]): r for r in rs}
@@ -440,6 +446,15 @@ def differential_report(run_dir: str) -> dict[str, Any]:
         else:
             delta = {"n_pairs": 0, "unpaired": unpaired,
                      "note": "no paired cells — delta invalid"}
+    else:
+        # An ENTIRE arm is absent (e.g. an orphaned/pre-fix skill-only plan). Never
+        # leave delta null — emit an explicit invalid delta naming the missing arm and
+        # the orphan identities, so the report can never read as "no difference".
+        missing = [a for a in ("skill", "noskill") if not by_arm.get(a)]
+        present = {(r["cell"]["qid"], r["cell"]["rep"])
+                   for a in ("skill", "noskill") for r in by_arm.get(a, [])}
+        delta = {"n_pairs": 0, "unpaired": sorted(present),
+                 "note": f"arm(s) wholly absent: {missing} — delta invalid (orphaned pair)"}
 
     planned = 0
     try:

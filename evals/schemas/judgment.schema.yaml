@@ -7,7 +7,7 @@
 join:
   qid: str            # cell qid, e.g. eff:S3
   rep: int
-  arm: str            # skill | noskill | faq_off
+  arm: str            # skill | noskill
 
 provenance:
   answer_sha256: str  # sha of the judged answer_text (binds judgment to record)

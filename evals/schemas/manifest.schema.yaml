@@ -1,0 +1,54 @@
+# Descriptive contract for a run's manifest.json (CURRENT shape). Written by
+# runner.write_manifest at run start; completed_at + wiki_revision_at_end +
+# bracket_valid are filled at run end. Provenance NEVER contains the token.
+manifest:
+  run_id: str
+  created_at: iso8601
+  status: complete | incomplete       # set at run end: complete iff every cell is ok
+  completed_at: iso8601|null          # ABSENT until (and unless) status == complete
+  methodology_version: str            # comparison era; results comparable only within a version
+  phase: str                          # legacy alias of study_type
+  study_type: activation | effectiveness | differential   # resolved (diversity -> activation)
+  run_profile:                        # resolved from CATEGORY_RUN_PROFILE, LOCKED
+    category: str
+    mode: activation_killed | full
+    protocol: activation | full
+    cap: activation | uncapped
+    arms: [str]                       # skill | (skill, noskill)
+    semantics: str                    # PROFILE_SEMANTICS (enters the fingerprint)
+    canonical: bool
+  canonical: bool                     # false = debug_profile run
+  publishable: bool                   # static verdict; analysis ANDs coverage + bracket
+  publishable_reasons: [str]          # why not (debug / unaligned / dirty / smoke / --limit / ...)
+  tier: smoke | full                  # measurement scope (smoke = indicative subset; "all" canonicalized to full)
+  limit: int|null                     # operational --limit (a limited run is never publishable)
+  extractor_semantics: str
+  study_fingerprint: sha256           # config+banks+model+skill+target+profile+tier+limit+semantics
+  harness_git_sha: str
+  harness_dirty: bool
+  target_repo_sha: str
+  source_alignment:                   # worktree HEAD vs the wiki's generated commit
+    worktree_head: str
+    wiki_commit: str|null
+    worktree_dirty: bool
+    source_aligned: bool
+    drift_allowed: bool
+    wiki_revision: str|null
+    wiki_branch: str|null
+    wiki_generated_at: str|null
+  source_alignment_at_resume: object|null   # set only if a resume downgraded publishability
+  auth: {var: str, source: str}       # env-var NAME + non-secret source label; NEVER the secret
+  allow_source_drift: bool
+  model_requested: str
+  wiki_key: str
+  wiki_revision_at_start: str
+  wiki_revision_at_end: str|null
+  bracket_valid: bool|null            # (start == end); null until the run completes
+  skill_zip_sha256: sha256
+  installed_tree_sha256: sha256       # from verify_installed_skill (skill_prov)
+  bank_sha256: {<bank-id>: sha256}
+  seed: int
+  plan: {data_points: int, cells: int, total: int, by_kind: object, capped: int}
+  #   data_points = --limit unit (distinct (qid,rep), arms grouped); cells = arm-level
+  #   executions (differential: 2 cells/point); total = legacy alias of cells; by_kind/capped arm-level
+  host: str

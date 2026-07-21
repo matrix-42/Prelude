@@ -401,6 +401,7 @@ def study_fingerprint(study: Study) -> str:
               else "no-worktree").encode())
     h.update(EXTRACTOR_SEMANTICS.encode())
     h.update(study.tier.encode())
+    h.update(f"limit={study.raw.get('runs', {}).get('limit')}".encode())   # limited run != full run
     # Resolved run method (derived from category, not the raw config text) — so a
     # change to CATEGORY_RUN_PROFILE in code correctly invalidates stale run dirs
     # even though the config file bytes are unchanged. (CR: resume identity.)
@@ -428,6 +429,13 @@ def write_manifest(study: Study, run_dir: str, cells: list[Cell],
         reasons.append("worktree not aligned to the wiki's generated commit")
     if harness_dirty:
         reasons.append("harness tree dirty")
+    # Measurement axis: only a FULL, un-limited run can be authoritative. A smoke
+    # (indicative subset) or a --limit (operational/debug) run is never a headline.
+    _limit = study.raw.get("runs", {}).get("limit")
+    if study.tier != "full":
+        reasons.append(f"indicative tier ({study.tier}) — not authoritative")
+    if _limit is not None:
+        reasons.append(f"operational --limit {_limit} run — not a measurement")
     manifest = {
         "run_id": os.path.basename(run_dir),
         "created_at": _now(),
@@ -439,6 +447,7 @@ def write_manifest(study: Study, run_dir: str, cells: list[Cell],
         "publishable": not reasons,            # static verdict; analysis ANDs coverage+bracket
         "publishable_reasons": reasons,
         "tier": study.tier,
+        "limit": study.raw.get("runs", {}).get("limit"),
         "extractor_semantics": EXTRACTOR_SEMANTICS,
         "study_fingerprint": study_fingerprint(study),
         "harness_git_sha": _git(["rev-parse", "HEAD"], REPO_ROOT),
@@ -847,6 +856,20 @@ def run_study(study: Study, run_dir: str, progress_cb=print) -> dict:
             # not just identity — else remaining cells run under different
             # semantics than the completed records.
             raise SystemExit("resume refused: stored plan differs from rebuilt plan")
+        # CR: a resume can happen under a NOW-dirty harness or drifted/dirty source.
+        # Provenance only ever DOWNGRADES: if current provenance is worse than what the
+        # stored manifest recorded, permanently mark the run non-publishable (never re-upgrade).
+        _now_reasons: list[str] = []
+        if bool(_git(["status", "--porcelain"], REPO_ROOT)):
+            _now_reasons.append("harness tree dirty at resume")
+        if not _alignment.get("source_aligned", False):
+            _now_reasons.append("worktree not aligned to the wiki commit at resume")
+        if _now_reasons and manifest.get("publishable", True):
+            manifest["publishable"] = False
+            manifest["publishable_reasons"] = list(manifest.get("publishable_reasons", [])) + _now_reasons
+            manifest["source_alignment_at_resume"] = _alignment
+            _atomic_json(manifest_path, manifest)
+            progress_cb(f"resume: provenance downgraded to non-publishable ({'; '.join(_now_reasons)})")
     else:
         manifest = write_manifest(study, run_dir, cells, skill_prov,
                                   alignment=_alignment, auth=_auth)

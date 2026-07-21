@@ -11,6 +11,7 @@ studies (map-shaped banks config) produce byte-identical plans.
 from __future__ import annotations
 
 import random
+from collections import OrderedDict
 from dataclasses import dataclass, asdict, field
 from typing import Any, Callable
 
@@ -27,7 +28,7 @@ class Cell:
     stratum: str
     # --- generic extension fields (defaults keep legacy records/plans valid)
     meta: dict[str, Any] = field(default_factory=dict, compare=False)
-    arm: str = "skill"           # skill | noskill | faq_off
+    arm: str = "skill"           # skill | noskill
     protocol: str = "activation"  # activation (capped/killable) | full (uncapped)
 
     @property
@@ -161,7 +162,25 @@ def build_plan(study: Study, phase: str | None = None) -> list[Cell]:
             raise SystemExit("smoke tier lost ALL negatives/guardrail cells — "
                              "tag at least one negative with tier: smoke")
     rng = random.Random(int(runs["seed"]))
-    rng.shuffle(cells)
+    # Operational --limit: keep the FIRST N DATA POINTS after a deterministic shuffle.
+    # A data point is a (qid, rep) UNIT with ALL its arms kept together — for
+    # differential that is the (skill, noskill) PAIR, which is one point (equivalent to
+    # one activation cell), never two. Truncating the flat arm-expanded list would split
+    # a pair (orphaning an arm, breaking the paired delta) and miscount arms as points.
+    # A limited run is plumbing/debug, never a measurement (non-publishable downstream).
+    lim = runs.get("limit")
+    if lim is not None:
+        units: "OrderedDict[tuple, list[Cell]]" = OrderedDict()
+        for c in cells:
+            units.setdefault((c.qid, c.rep), []).append(c)
+        keys = list(units.keys())
+        rng.shuffle(keys)
+        keys = keys[:int(lim)]
+        if not keys:
+            raise SystemExit("runs.limit produced an EMPTY plan")
+        cells = [c for k in keys for c in units[k]]   # arms of a selected unit stay together
+    else:
+        rng.shuffle(cells)
     return cells
 
 
@@ -170,7 +189,14 @@ def plan_summary(cells: list[Cell]) -> dict:
     for c in cells:
         k = c.qid.split(":")[0]
         by[k] = by.get(k, 0) + 1
-    return {"total": len(cells), "by_kind": by,
+    # Report BOTH units explicitly so the reader never confuses them: `data_points`
+    # is the --limit unit (distinct (qid, rep), arms grouped); `cells` is arm-level
+    # executions (differential = 2 cells per data point). `total` is a legacy alias
+    # of `cells`. by_kind/capped are arm-level.
+    return {"data_points": len({(c.qid, c.rep) for c in cells}),
+            "cells": len(cells),
+            "total": len(cells),
+            "by_kind": by,
             "capped": sum(1 for c in cells if c.capped)}
 
 
