@@ -252,3 +252,7 @@ def _no_token_probe_network(monkeypatch):
     (danger zone D4 hermeticity). Tests that exercise the probe helper
     explicitly delenv this."""
     monkeypatch.setenv("PRELUDE_TOKEN_PROBE_DISABLED", "1")
+    # Same hermeticity rule for the rate-limit reset probe (header-primary
+    # retry_at source): rate-limit classification paths in wiki_llm would
+    # otherwise fire a real /v1/messages probe from unit tests.
+    monkeypatch.setenv("PRELUDE_RESET_PROBE_DISABLED", "1")

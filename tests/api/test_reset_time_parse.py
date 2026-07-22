@@ -121,6 +121,76 @@ def test_weekday_date_beyond_cap_rejected():
     assert got is None
 
 
+# ---- shape E: month+day, NO weekday (live weekly-wall wording) -------------
+# Prod capture 2026-07-22 (job f820d344): the CLI's weekly message carried
+# "resets Jul 26, 12am (America/Los_Angeles)" — no weekday, so shapes B/C
+# never matched and the job degraded to the +24h hint, 66.6h earlier than
+# the true Sunday-midnight reset. These pin the fix.
+
+def test_monthday_live_prod_string_verbatim():
+    # Wall hit 2026-07-22 ~05:22 PDT; true reset Sun 2026-07-26 00:00 PDT.
+    now = utc(la(2026, 7, 22, 5, 22))
+    got = _parse_reset_time(
+        "You've hit your weekly limit · resets Jul 26, 12am "
+        "(America/Los_Angeles)", now=now)
+    assert got == utc(la(2026, 7, 26, 0, 0)) + MARGIN
+
+def test_monthday_full_envelope_via_reset_retry_at():
+    # The whole is_error envelope (as _reset_retry_at receives it) must
+    # parse to the stated reset — NOT the 24h weekly fallback.
+    # _reset_retry_at has no `now` injection point, so build the date
+    # dynamically (2 days out, always within the 8d cap, always future).
+    target = datetime.now(LA) + timedelta(days=2)
+    mon = ("Jan Feb Mar Apr May Jun Jul Aug Sep Oct "
+           "Nov Dec").split()[target.month - 1]
+    sample = ('{"type":"result","subtype":"success","is_error":true,'
+              '"api_error_status":429,"result":"You\'ve hit your weekly '
+              f'limit · resets {mon} {target.day}, 12am '
+              '(America/Los_Angeles)"}')
+    got = _reset_retry_at(sample)
+    assert got is not None
+    # A 24h fallback would land at now+24h (same wall-clock hour); the parse
+    # must land at the stated date's midnight + 5min margin instead.
+    la_got = got.astimezone(LA)
+    assert (la_got.month, la_got.day, la_got.hour, la_got.minute) == (
+        target.month, target.day, 0, 5)
+
+def test_monthday_beyond_cap_rejected():
+    # >8 days out cannot be a 5h/weekly reset — distrust, use fallbacks.
+    now = utc(la(2026, 7, 10, 10, 0))
+    got = _parse_reset_time(
+        "resets Jul 26, 12am (America/Los_Angeles)", now=now)
+    assert got is None
+
+def test_monthday_year_rollover():
+    # Seen late December; "Jan 2, 1am" is next year, within the 8d cap.
+    now = utc(la(2026, 12, 28, 10, 0))
+    got = _parse_reset_time(
+        "resets Jan 2, 1am (America/Los_Angeles)", now=now)
+    assert got == utc(la(2027, 1, 2, 1, 0)) + MARGIN
+
+def test_monthday_invalid_date_rejected():
+    now = utc(la(2026, 2, 25, 10, 0))
+    got = _parse_reset_time(
+        "resets Feb 30, 1am (America/Los_Angeles)", now=now)
+    assert got is None
+
+def test_monthday_dangling_paren_fails_closed():
+    now = utc(la(2026, 7, 22, 5, 22))
+    got = _parse_reset_time(
+        "resets Jul 26, 12am (America/Los_", now=now)
+    assert got is None
+
+def test_monthday_does_not_shadow_weekday_date_mismatch():
+    # Shape C (weekday+date) with a MISMATCHED weekday must still fail
+    # closed — the monthday branch must not rescue a corrupt shape-C string.
+    # 2026-07-21 is a Tuesday, not a Saturday.
+    now = utc(la(2026, 7, 17, 10, 0))
+    got = _parse_reset_time(
+        "resets Saturday, Jul 21, 7:00 AM (America/Los_Angeles)", now=now)
+    assert got is None
+
+
 # ---- shape D: relative -----------------------------------------------------
 
 def test_relative_h_m():

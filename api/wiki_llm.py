@@ -149,7 +149,17 @@ def _is_rate_limit(text: str, strict: bool = False) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Reset-time parsing.
+# Reset-time parsing — the FALLBACK layer.
+#
+# ROLE (2026-07-22): this text parser is the FALLBACK source for retry_at.
+# The PRIMARY source is api.rate_limit_probe — one raw /v1/messages call whose
+# `anthropic-ratelimit-unified-*` response headers state the exact reset epoch
+# (see _retry_at_for_rate_limit below). The CLI's human-readable wording is
+# not a contract: live prod capture 2026-07-22 showed the common weekly form
+# "resets Jul 26, 12am" matching none of the shapes then supported, silently
+# degrading to the +24h hint (66.6h early, 3 futile retries). The probe's
+# headers are undocumented/internal though, so on ANY probe doubt we fall
+# back to this parser — keep it maintained, never delete it.
 #
 # The CLI's limit messages carry the ACTUAL reset moment; parsing it lets the
 # executor schedule the retry at the real boundary instead of the blind
@@ -160,6 +170,8 @@ def _is_rate_limit(text: str, strict: bool = False) -> bool:
 #   B. "resets Thursday 3:00 AM"                  [weekly; weekday + time]
 #   C. "resets Thursday, Oct 24, 3:00 AM"         [weekday + date + time]
 #   D. "resets in 3h 20m" / "resets in 45m"       [relative]
+#   E. "resets Jul 26, 12am"                      [month + day, NO weekday —
+#      the live weekly-wall wording captured in prod 2026-07-22]
 # Anything else → None → the executor's fallback (unchanged behavior).
 # All returned datetimes are UTC-aware and already include the safety margin
 # (never retry at the exact boundary). Fail-open: any parse hiccup → None.
@@ -199,6 +211,13 @@ _TZ = r"(?:\s*\((?P<tz>[^)]+)\))?"
 
 _RESET_DATE_RE = re.compile(
     r"resets?\s+(?:on\s+)?" + _WD + r"\s*,?\s+" + _MO +
+    r"\s+(?P<day>\d{1,2})\s*,?\s+(?:at\s+)?" + _TIME + _TZ, re.I)
+# Shape E: month+day WITHOUT a weekday — "resets Jul 26, 12am (America/…)".
+# This is the CLI's live weekly-wall wording (prod capture 2026-07-22); the
+# weekday-anchored shapes above cannot match it, which is exactly the gap
+# that produced the 66.6h-early retry_at.
+_RESET_MONTHDAY_RE = re.compile(
+    r"resets?\s+(?:on\s+)?" + _MO +
     r"\s+(?P<day>\d{1,2})\s*,?\s+(?:at\s+)?" + _TIME + _TZ, re.I)
 _RESET_WEEKDAY_RE = re.compile(
     r"resets?\s+(?:on\s+)?" + _WD + r"\s*,?\s+(?:at\s+)?" + _TIME + _TZ, re.I)
@@ -323,6 +342,33 @@ def _parse_reset_time(text: str,
                     return got if got <= cap else None
             return None
 
+        m = _RESET_MONTHDAY_RE.search(text)
+        if m:
+            # Shape E (month+day, no weekday). Same year-selection and ≤8d
+            # cap as shape C, minus the weekday cross-check (no weekday to
+            # check against). Invalid dates (Feb 30) skip to the next year
+            # candidate, then fail closed.
+            if _dangling_paren(text, m):
+                return None
+            hm = _hm_from(m)
+            if not hm:
+                return None
+            tz = _tz_from(m)
+            local_now = now_utc.astimezone(tz)
+            mo = _MONTH_NAMES[m.group("month").lower()[:3]]
+            day = int(m.group("day"))
+            for year in (local_now.year, local_now.year + 1):
+                try:
+                    datetime(year, mo, day)
+                except ValueError:
+                    continue
+                cands = _wall_candidates_utc(year, mo, day, *hm, tz)
+                got = _pick(cands, now_utc, margin)
+                if got:
+                    cap = now_utc + timedelta(days=8) + margin
+                    return got if got <= cap else None
+            return None
+
         m = _RESET_WEEKDAY_RE.search(text)
         if m:
             if _dangling_paren(text, m):
@@ -390,8 +436,53 @@ def _parse_reset_time(text: str,
         return None
 
 
+async def _retry_at_for_rate_limit(text: str,
+                                   model: Optional[str]) -> Optional[datetime]:
+    """retry_at for a rate-limit-classified CLI failure — LAYERED source.
+
+    PRIMARY — api.rate_limit_probe: one bounded /v1/messages call whose
+    `anthropic-ratelimit-unified-*` headers state the exact reset epoch.
+    Trusted ONLY when the probe verifies the account is walled right now
+    (unified-status == rejected) — a 529/overload or misclassified failure
+    can therefore never inherit an invented reset time.
+
+    FALLBACK — _reset_retry_at below: regex parsing of the CLI's
+    human-readable message. Fires whenever the probe returns None for any
+    reason (kill-switch, no token, network, header drift, not-walled).
+
+    A material (>1h) disagreement between the two is logged; header wins —
+    it is the API's own accounting, the text is a formatted rendering of it
+    (live capture 2026-07-22: text-parse missed "resets Jul 26, 12am" and
+    was 66.6h early via the 24h weekly hint).
+    """
+    from api import rate_limit_probe
+    margin = int(_pos_env_seconds(
+        "PRELUDE_RATE_LIMIT_RESET_MARGIN_SECONDS",
+        _RESET_MARGIN_DEFAULT).total_seconds())
+    # Explicit-token-only rule (codex): the probe never scrapes the keychain.
+    # A keychain-authenticated deployment simply uses the text fallback.
+    token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or None
+    probed, detail = await asyncio.to_thread(
+        rate_limit_probe.probe_reset_at, token, model, margin)
+    fallback = _reset_retry_at(text)
+    if probed is None:
+        logger.info(f"retry_at source=text-fallback (probe: {detail})")
+        return fallback
+    if fallback is not None and abs((probed - fallback).total_seconds()) > 3600:
+        logger.warning(
+            f"retry_at: header reset {probed.isoformat()} disagrees with "
+            f"text-parsed {fallback.isoformat()} by >1h — trusting header"
+        )
+    logger.info(f"retry_at source=header ({detail})")
+    return probed
+
+
 def _reset_retry_at(text: str) -> Optional[datetime]:
     """retry_at for a rate-limited CLI failure.
+
+    FALLBACK LAYER: called directly only by _retry_at_for_rate_limit above
+    when the header probe yields nothing. Text shapes are evidence-based but
+    not a contract — keep both layers.
 
     Parsed reset moment when the message carries one. A weekly-limit message
     we could NOT parse gets a conservative 24h retry hint instead of the 1h
@@ -550,7 +641,8 @@ async def call_llm(
                 # a quota wall.
                 if _is_rate_limit(combined):
                     raise RateLimitError(
-                        retry_at=_reset_retry_at(combined),
+                        retry_at=await _retry_at_for_rate_limit(
+                            combined, cli_model),
                         scope="provider", provider=provider,
                         message=error_msg,
                     )
@@ -571,8 +663,15 @@ async def call_llm(
                         f"(prompt={len(prompt)} chars) — treating as "
                         f"rate-limit / quota wall"
                     )
+                    # Header probe can turn this heuristic classification
+                    # into a precise one: if the account IS walled, we get
+                    # the exact reset instead of the 1h default; if it is
+                    # NOT walled (CLI bug / auth hiccup), the probe refuses
+                    # (status != rejected) and retry_at stays None as before.
                     raise RateLimitError(
-                        retry_at=None, scope="provider", provider=provider,
+                        retry_at=await _retry_at_for_rate_limit(
+                            "", cli_model),
+                        scope="provider", provider=provider,
                         message=f"silent CLI exit {rc} (likely quota)",
                     )
                 if attempt < MAX_RETRIES:
@@ -667,7 +766,8 @@ async def call_llm(
             if (_env_text is not None and _is_rate_limit(_env_text)) or \
                     _is_rate_limit(response_text[:2000], strict=True):
                 raise RateLimitError(
-                    retry_at=_reset_retry_at(_env_text or response_text[:2000]),
+                    retry_at=await _retry_at_for_rate_limit(
+                        _env_text or response_text[:2000], cli_model),
                     scope="provider", provider=provider,
                     message=response_text[:200],
                 )
