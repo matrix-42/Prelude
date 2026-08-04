@@ -1,5 +1,5 @@
 <!-- Prompt: ARCH_OVERVIEW_REPO_PROMPT -->
-<!-- Variables: {repo_display_name}, {module_roster}, {module_overviews}, {dependency_edges}, {language_name} -->
+<!-- Variables (names only — braces here would be format-substituted): repo_display_name, module_roster, module_overviews, dependency_edges, language_name -->
 <!-- Used for: repo top-level architecture-overview.md. ONE page that -->
 <!-- describes how modules relate to each other, not too detailed. -->
 

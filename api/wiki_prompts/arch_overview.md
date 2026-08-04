@@ -1,5 +1,5 @@
 <!-- Prompt: ARCHITECTURE_OVERVIEW_PROMPT -->
-<!-- Variables: {project_title}, {page_summaries}, {callgraph_summary}, {page_catalog}, {language_name} -->
+<!-- Variables (names only — braces here would be format-substituted): project_title, page_summaries, callgraph_summary, page_catalog, language_name -->
 
 Generate an Architecture Overview context page for the project "{project_title}".
 

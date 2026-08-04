@@ -1,5 +1,5 @@
 <!-- Prompt: ROUND4_COMPOSE_PROMPT -->
-<!-- Variables: {page_title}, {api_analysis}, {data_model_analysis}, {relations_analysis}, {rag_context}, {source_files_list}, {language_name}, {page_catalog} -->
+<!-- Variables (names only — braces here would be format-substituted): page_title, api_analysis, data_model_analysis, relations_analysis, rag_context, source_files_list, language_name, page_catalog -->
 
 You are writing a comprehensive context page for **"{page_title}"**.
 

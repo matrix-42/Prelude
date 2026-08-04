@@ -1,5 +1,5 @@
 <!-- Prompt: REVISE_PAGE_PROMPT -->
-<!-- Variables: {page_title}, {page_content}, {neighbor_facts}, {business_flows_refs}, {page_catalog} -->
+<!-- Variables (names only — braces here would be format-substituted): page_title, page_content, neighbor_facts, business_flows_refs, page_catalog -->
 
 You are revising a context page for **"{page_title}"** to add cross-module awareness.
 

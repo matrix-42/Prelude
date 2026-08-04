@@ -28,7 +28,7 @@ import { type Page, type Route } from '@playwright/test';
 import { test, expect } from '../fixtures/routed';
 import { type Stack } from '../fixtures/server';
 
-// Shared instant_complete stack (fast-routed project). Every backend call this
+// Shared instant_complete stack (fast-instant project). Every backend call this
 // spec asserts on is stubbed in-browser; the fail-closed guard in fixtures/routed
 // catches any unexpected mutating call reaching the shared backend.
 let stack: Stack;

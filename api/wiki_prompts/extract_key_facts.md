@@ -1,5 +1,5 @@
 <!-- Prompt: EXTRACT_KEY_FACTS_PROMPT -->
-<!-- Variables: {page_title}, {page_content} -->
+<!-- Variables (names only — braces here would be format-substituted): page_title, page_content -->
 
 Read this context page for **{page_title}** and extract the most important facts that OTHER modules need to know when interacting with this one.
 

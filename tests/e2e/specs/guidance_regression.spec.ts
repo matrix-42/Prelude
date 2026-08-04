@@ -50,7 +50,7 @@ import { type Page, type Route } from '@playwright/test';
 import { test, expect } from '../fixtures/routed';
 import { type Stack } from '../fixtures/server';
 
-// Shared instant_complete stack (fast-routed project); the fail-closed guard in
+// Shared instant_complete stack (fast-instant project); the fail-closed guard in
 // fixtures/routed catches any unexpected mutating call reaching the backend.
 let stack: Stack;
 
@@ -499,9 +499,9 @@ test.describe('Guidance (d) — fresh-onboard modal-reopen & scoped guidance', (
     test('(a2) filters-only edit + Generate: one generate, modal never re-opens (bug 1)', async ({
         page,
     }) => {
-        // codex flagged that a file-filter flush triggers the SAME
-        // startBackendGeneration re-creation → loader re-fire as a guidance
-        // save, so the one-shot guard must hold on this path too.
+        // A file-filter flush triggers the SAME startBackendGeneration
+        // re-creation → loader re-fire as a guidance save, so the one-shot
+        // guard must hold on this path too.
         const EXCL = 'node_modules\ndist';
         const state = freshState();
         await stubBackend(page, { state, cache: null });
@@ -598,8 +598,7 @@ test.describe('Guidance (d) — fresh-onboard modal-reopen & scoped guidance', (
 
 // ---------------------------------------------------------------------------
 // (e) Guidance CLOBBER GUARD — a late guidance-file load must never wipe
-// text the user is typing (golden-spec discovery under load, 2026-07-09;
-// deterministic here via a promise-gated GET, per the codex test plan).
+// text the user is typing. Made deterministic via a promise-gated GET.
 // ---------------------------------------------------------------------------
 test.describe('Guidance (e) — late load never clobbers concurrent typing', () => {
     test('(e1) typed text survives a slow empty-file load; save still fires on Generate', async ({

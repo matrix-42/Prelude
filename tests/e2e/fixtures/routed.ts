@@ -3,7 +3,7 @@
  * fail-closed API guard.
  *
  * These specs stub every backend call they assert on with `page.route`, and
- * share ONE `instant_complete` backend (the `fast-routed` project). A warm
+ * share ONE `instant_complete` backend (the `fast-instant` project). A warm
  * backend is still required because Next SSR fetches run server-side and are
  * NOT interceptable by `page.route`; the browser-side calls are what the specs
  * stub.
@@ -32,24 +32,33 @@
  */
 import { test as base, expect } from './test';
 import type { Route } from '@playwright/test';
+import { shouldBlock, type Fallthrough } from './routeGuard';
 
-export const test = base.extend<{ allowFallthrough: Array<{ method: string; path: string }> }>({
+export const test = base.extend<{
+    allowFallthrough: Fallthrough[];
+    guardViolations: string[];
+}>({
     // Exact {method, pathname} pairs whose non-GET fallthrough is a known-safe
     // resolve, not a state mutation. Override per spec with
     // test.use({ allowFallthrough: [{ method: 'POST', path: '/api/...' }] }).
     allowFallthrough: [[], { option: true }],
 
+    // Blocked calls recorded during the test, as "<METHOD> <pathname>".
+    // Exposed so the guard's own meta-test can assert WHAT was blocked; a spec
+    // that reads it may drain it to acknowledge an expected block. Ordinary
+    // specs never request this fixture, so the teardown assertion below stays
+    // their fail-closed backstop.
+    guardViolations: async ({}, run) => { await run([]); },
+
     // `run` is Playwright's fixture-use callback (passed positionally); it is
     // NOT React's use() — named `run` to dodge the react-hooks lint rule.
-    page: async ({ page, allowFallthrough }, run) => {
-        const unexpected: string[] = [];
+    page: async ({ page, allowFallthrough, guardViolations }, run) => {
+        const unexpected: string[] = guardViolations;
         await page.route('**/api/**', async (route: Route) => {
             const req = route.request();
             const m = req.method();
             const path = new URL(req.url()).pathname;
-            const mutating = m !== 'GET' && m !== 'HEAD' && m !== 'OPTIONS';
-            const allowed = allowFallthrough.some((a) => a.method === m && a.path === path);
-            if (mutating && !allowed) {
+            if (shouldBlock(m, path, allowFallthrough)) {
                 // Fail CLOSED: block the write so it can't mutate the shared
                 // backend, and record it so teardown fails naming the call.
                 unexpected.push(`${m} ${path}`);

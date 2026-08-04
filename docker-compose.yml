@@ -9,13 +9,17 @@ services:
       context: .
       args:
         NEXT_PUBLIC_BACKEND_PORT: "8001"
-      PRELUDE_BIND_HOST: "127.0.0.1"
     image: prelude:local
     restart: unless-stopped
 
     # Secrets + config come from the environment (shell / --env-file / Jenkins).
     # Never baked into the image. Empty defaults so compose doesn't warn.
     environment:
+      # Backend binds loopback inside the container so the unauthenticated API
+      # is never reachable from the host; the frontend is the sole public
+      # origin. Declared here to match the Jenkins deploy's `docker run -e`;
+      # deploy/supervisord.conf sets the same value per-program.
+      PRELUDE_BIND_HOST: "127.0.0.1"
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
       PRELUDE_CONFLICT_TOKEN: ${PRELUDE_CONFLICT_TOKEN:-}
       PRELUDE_DIAG_TOKEN: ${PRELUDE_DIAG_TOKEN:-}

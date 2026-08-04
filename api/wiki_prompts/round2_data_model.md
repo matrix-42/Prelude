@@ -1,5 +1,5 @@
 <!-- Prompt: ROUND2_DATA_MODEL_PROMPT -->
-<!-- Variables: {page_title}, {entity_content}, {enum_content}, {dto_content} -->
+<!-- Variables (names only — braces here would be format-substituted): page_title, entity_content, enum_content, dto_content -->
 
 You are analyzing the data model for the **{page_title}** module.
 
@@ -19,7 +19,7 @@ Below are the ENTITY classes, ENUMS, and DTOs for this module.
 
 ## Tools available
 
-You have access to **Grep**, **Glob**, **Read**, and **Bash** tools. The content below is only the files we already classified as belonging to this module. It is INCOMPLETE — for sections 5 (reverse references) and 6 (aggregation patterns) you MUST use the tools to search the full codebase. Do not guess; verify by reading files.
+You have access to **Read**, **Grep**, and **Glob** — that is the whole tool surface, with no shell and no tool that writes. The content below is only the files we already classified as belonging to this module. It is INCOMPLETE — for sections 5 (reverse references) and 6 (aggregation patterns) you MUST use the tools to search the full codebase. Do not guess; verify by reading files.
 
 ## Analysis
 

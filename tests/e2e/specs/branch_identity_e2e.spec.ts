@@ -24,7 +24,7 @@ import { type Page, type Route } from '@playwright/test';
 import { test, expect } from '../fixtures/routed';
 import { type Stack } from '../fixtures/server';
 
-// Shared instant_complete stack (fast-routed project). The stub replaces the
+// Shared instant_complete stack (fast-instant project). The stub replaces the
 // real GENERATE_WIKI handler with a no-op so any non-intercepted call still
 // returns a sane completed job (defensive); the fail-closed guard in
 // fixtures/routed catches any unexpected MUTATING call reaching the backend.

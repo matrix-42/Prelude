@@ -1,5 +1,5 @@
 <!-- Prompt: ROUND3_RELATIONS_PROMPT -->
-<!-- Variables: {page_title}, {callgraph_context}, {page_catalog} -->
+<!-- Variables (names only — braces here would be format-substituted): page_title, callgraph_context, page_catalog -->
 
 You are analyzing the cross-module relationships for the **{page_title}** module.
 

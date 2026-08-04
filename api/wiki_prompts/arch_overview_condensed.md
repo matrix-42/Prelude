@@ -1,5 +1,5 @@
 <!-- Prompt: ARCH_OVERVIEW_CONDENSED_PROMPT -->
-<!-- Variables: {project_title}, {page_summaries}, {callgraph_summary}, {page_catalog}, {language_name}, {module_file_count} -->
+<!-- Variables (names only — braces here would be format-substituted): project_title, page_summaries, callgraph_summary, page_catalog, language_name, module_file_count -->
 <!-- Used for: medium-tier modules (30-299 source files). Produces a single -->
 <!-- ~1500-word architecture page that covers everything at a high level. -->
 

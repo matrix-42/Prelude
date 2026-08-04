@@ -72,6 +72,7 @@ export default defineConfig<object, { stackConfig: StackConfig }>({
                 '**/branch_identity_phase2.spec.ts',
                 '**/guidance_regression.spec.ts',
                 '**/token_expiry_ui.spec.ts',
+                '**/routed_guard_meta.spec.ts',
                 '**/_smoke.spec.ts',
                 '**/jobs_page.spec.ts',
                 '**/settings_toggle.spec.ts',

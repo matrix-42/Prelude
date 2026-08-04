@@ -43,6 +43,7 @@
     ".next-e2e/fast-quota-rl/types/**/*.ts"
   ],
   "exclude": [
-    "node_modules"
+    "node_modules",
+    "evals/local"
   ]
 }

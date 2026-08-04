@@ -1,5 +1,5 @@
 <!-- Prompt: DATA_AGGREGATION_PROMPT -->
-<!-- Variables: {project_title}, {page_summaries}, {entity_index}, {page_catalog}, {language_name} -->
+<!-- Variables (names only — braces here would be format-substituted): project_title, page_summaries, entity_index, page_catalog, language_name -->
 
 Generate a **Data Aggregation Patterns** context page for the project "{project_title}".
 
@@ -14,7 +14,7 @@ Generate a **Data Aggregation Patterns** context page for the project "{project_
 
 ## Tools available — USE THEM
 
-You have **Grep**, **Glob**, **Read**, and **Bash** tools. The context above is incomplete — it's a set of summaries, not the actual code. To produce this page accurately you MUST explore the codebase directly.
+You have **Read**, **Grep**, and **Glob** — that is the whole tool surface, with no shell and no tool that writes. The context above is incomplete — it's a set of summaries, not the actual code. To produce this page accurately you MUST explore the codebase directly.
 
 Recommended investigation steps:
 
