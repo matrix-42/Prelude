@@ -60,7 +60,7 @@ if [ -f "$CONFIG_FILE" ]; then
 fi
 
 PRELUDE_SOURCE="${PRELUDE_SOURCE:-http://localhost:8001}"
-PRELUDE_SKILL_VERSION="${PRELUDE_SKILL_VERSION:-2.3.5}"
+PRELUDE_SKILL_VERSION="${PRELUDE_SKILL_VERSION:-2.4.0}"
 PRELUDE_ANALYTICS_ENABLED="${_ENV_ANALYTICS_ENABLED:-${PRELUDE_ANALYTICS_ENABLED:-1}}"
 PRELUDE_DEFAULT_KEY="${_ENV_DEFAULT_KEY:-${PRELUDE_DEFAULT_KEY:-}}"
 PRELUDE_REPO="${_ENV_REPO:-${PRELUDE_REPO:-}}"
@@ -470,7 +470,7 @@ queue_event() {
 # ---------------------------------------------------------------------------
 
 usage() {
-    err "usage: prelude.sh [--key K | --repo R --branch B [--subfolder S]] start|sync|list|use|search|conflict|finish|flush|clean [options]  (see SKILL.md)"
+    err "usage: prelude.sh [--key K | --repo R --branch B [--subfolder S]] [--target-path DIR] [--federated] resolve|start|sync|list|use|search|conflict|finish|flush|clean [options]  (see SKILL.md)"
     exit 2
 }
 
@@ -577,6 +577,9 @@ cmd_start() {
     [ -n "$qfile" ] && [ -f "$qfile" ] && question="$(cat "$qfile")"
     local iid
     iid="$(new_uuid)"
+    # Freeze the interaction's identity (or its federated marker) so every
+    # later command in this interaction resolves to the same wiki.
+    snapshot_save "$iid"
     if telemetry_enabled; then
         git_identity
         question="$(cap_text "$question" "$PRELUDE_MAX_QUESTION_CHARS")"
@@ -841,15 +844,49 @@ fallback_or_fail() {
 }
 
 # bindings.json — the identity->key memory that makes OFFLINE rebinding safe:
-# every successful online resolve records (repo, branch, subfolder) -> key;
-# the offline path answers ONLY exact identity hits. Atomic replace so two
-# concurrent sessions can't torn-write it.
-bindings_record() { # $1=repo $2=branch $3=subfolder $4=key
+# every successful online resolve records the FULL identity -> key; the
+# offline path answers ONLY exact identity hits. The cache key includes
+# owner and repo type: two owners (or two forges) can host same-named
+# repos on the same branch, and a 3-part key would let one overwrite the
+# other and hand back the wrong wiki offline. Entries written by older
+# versions (3-part join) never match a 5-part lookup — they are dead
+# weight, re-resolved online, never a wrong answer.
+#
+# Writers SERIALIZE on a mkdir lock (mkdir is atomic on every POSIX fs;
+# flock(1) does not exist on stock macOS). This is required for
+# correctness, not politeness: the offline lookup walks the working path
+# UP to the repo root, so losing a concurrently-written SCOPED entry while
+# a whole-repo entry survives would make a later offline resolve land on
+# the broader (wrong) wiki instead of re-resolving. Stale locks (a killed
+# writer) are broken after ~2s; lock failure falls back to writing
+# unlocked — availability over strictness, and the window is then no worse
+# than the pre-lock behavior.
+_bindings_lock_acquire() {
+    local lock="$BINDINGS_FILE.lock" i=0
+    while ! mkdir "$lock" 2>/dev/null; do
+        i=$((i + 1))
+        if [ $i -gt 40 ]; then
+            # ~2s of contention: assume a dead holder, break the lock.
+            rm -rf "$lock" 2>/dev/null || true
+            mkdir "$lock" 2>/dev/null && return 0
+            return 1
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+    done
+    return 0
+}
+_bindings_lock_release() { rm -rf "$BINDINGS_FILE.lock" 2>/dev/null || true; }
+
+bindings_record() { # $1=repo $2=branch $3=subfolder $4=key $5=owner $6=repo_type
     ensure_state_dir
-    python3 - "$BINDINGS_FILE" "$1" "$2" "$3" "$4" <<'PY' 2>/dev/null || true
+    local locked=0
+    _bindings_lock_acquire && locked=1
+    python3 - "$BINDINGS_FILE" "$1" "$2" "$3" "$4" "${5:-}" "${6:-}" <<'PY' 2>/dev/null || true
 import json, os, sys
-path, repo, branch, sub, key = sys.argv[1:6]
-k = "\x00".join((repo, branch, sub))
+path, repo, branch, sub, key, owner, rtype = sys.argv[1:8]
+# repo/owner/type lowercased: catalog casing and remote-URL casing differ
+# routinely (MonoRepo vs monorepo.git); branch stays exact.
+k = "\x00".join((rtype.lower(), owner.lower(), repo.lower(), branch, sub))
 # Concurrent read-modify-write can drop the OTHER process's record (never a
 # wrong mapping, only a missing one -> re-resolve later); verify-and-retry
 # once repairs the common case without a lock (codex r3 Med-6).
@@ -873,17 +910,20 @@ for _ in range(2):
     except Exception:
         pass
 PY
+    [ "$locked" = "1" ] && _bindings_lock_release
+    return 0
 }
 
-bindings_lookup() { # $1=repo $2=branch $3=subfolder -> key on stdout ('' miss)
+bindings_lookup() { # $1=repo $2=branch $3=subfolder $4=owner $5=repo_type -> key on stdout ('' miss)
     [ -f "$BINDINGS_FILE" ] || return 0
-    python3 - "$BINDINGS_FILE" "$1" "$2" "$3" <<'PY' 2>/dev/null || true
+    python3 - "$BINDINGS_FILE" "$1" "$2" "$3" "${4:-}" "${5:-}" <<'PY' 2>/dev/null || true
 import json, sys
-path, repo, branch, sub = sys.argv[1:5]
+path, repo, branch, sub, owner, rtype = sys.argv[1:7]
 try:
     with open(path) as f:
         d = json.load(f)
-    print(d.get("\x00".join((repo, branch, sub)), ""))
+    print(d.get("\x00".join((rtype.lower(), owner.lower(), repo.lower(),
+                             branch, sub)), ""))
 except Exception:
     pass
 PY
@@ -917,10 +957,148 @@ single_state_key() {
     printf '%s' "$found"
 }
 
+# Interaction snapshots — one JSON per interaction id, written by `start`,
+# loaded by every later command that names the same interaction. Purpose:
+# the identity chosen when the interaction began is IMMUTABLE for its whole
+# life. Four separate processes (start/sync/use/finish) otherwise each trust
+# whatever flags the agent happens to pass, and a mid-interaction cwd or
+# flag drift would silently re-home the question to another wiki. A corrupt
+# snapshot fails CLOSED (identity must never be guessed); a missing one is
+# normal (pre-snapshot agents, bare invocations) and falls through to flags.
+# Federated snapshots mark the interaction federated but carry no single
+# identity — each candidate is addressed per-command via --federated --key.
+snapshot_save() { # $1=interaction_id
+    ensure_state_dir
+    mkdir -p "$STATE_DIR/interactions" 2>/dev/null || true
+    # Best-effort, but never SILENT: without a snapshot the interaction
+    # falls back to trusting per-command flags (pre-2.4 behavior), and the
+    # operator should know the freeze is off.
+    python3 - "$STATE_DIR/interactions/$1.json" <<'PY' 2>/dev/null || \
+        warn "interaction snapshot could not be written — identity freeze disabled for $1"
+import json, os, sys
+path = sys.argv[1]
+e = os.environ
+d = {
+    "key": e.get("PRELUDE_DEFAULT_KEY") or "",
+    "repo": e.get("PRELUDE_REPO") or "",
+    "branch": e.get("PRELUDE_BRANCH") or "",
+    "subfolder": e.get("PRELUDE_SUBFOLDER") or "",
+    "owner": e.get("PRELUDE_OWNER") or "",
+    "repo_type": e.get("PRELUDE_REPO_TYPE") or "",
+    "language": e.get("PRELUDE_LANGUAGE") or "",
+    "federated": e.get("PRELUDE_FEDERATED") == "1",
+}
+# Newlines in identity fields would break the fixed-order load protocol —
+# such an identity is invalid anyway; refuse to persist it.
+if any("\n" in v for v in d.values() if isinstance(v, str)):
+    raise SystemExit(1)
+tmp = path + ".tmp.%d" % os.getpid()
+with open(tmp, "w") as f:
+    json.dump(d, f)
+os.replace(tmp, path)
+# Bounded growth: keep the newest 500 snapshots.
+snap_dir = os.path.dirname(path)
+names = sorted(os.listdir(snap_dir),
+               key=lambda n: os.path.getmtime(os.path.join(snap_dir, n)))
+for n in names[:-500]:
+    try:
+        os.unlink(os.path.join(snap_dir, n))
+    except OSError:
+        pass
+PY
+}
+
+snapshot_load() { # $1=interaction_id ; 0 = loaded/na, exits 2 on corrupt
+    local f="$STATE_DIR/interactions/$1.json"
+    [ -f "$f" ] || return 0
+    local out
+    out="$(python3 - "$f" <<'PY' 2>/dev/null
+import json, sys
+d = json.load(open(sys.argv[1]))
+if d.get("federated"):
+    print("FEDERATED")
+    raise SystemExit
+for k in ("key", "repo", "branch", "subfolder", "owner",
+          "repo_type", "language"):
+    print(d.get(k) or "")
+PY
+)" || out=""
+    if [ -z "$out" ]; then
+        err "interaction snapshot unreadable: $f"
+        err "refusing to continue with guessed identity (fail closed) — start a new interaction"
+        exit 2
+    fi
+    if [ "$out" = "FEDERATED" ]; then
+        # Identity is per-candidate; the agent addresses each via
+        # --federated --key (sync) or --key (use/finish attribution).
+        # ENFORCED for sync: a keyed sync that forgot --federated would
+        # emit a keyed sync event and let one wiki claim the interaction
+        # before any page is read — exactly what federation exists to
+        # prevent. use/finish/search keep their keys: those are the
+        # attribution channel, emitted after pages were actually read.
+        if [ "${_SNAP_SUBCMD:-}" = "sync" ] && \
+           [ "${PRELUDE_FEDERATED:-0}" != "1" ] && \
+           [ -n "${PRELUDE_DEFAULT_KEY:-}" ]; then
+            warn "interaction $1 is federated — forcing --federated semantics on this sync"
+            _FED_LAYOUT_KEY="$PRELUDE_DEFAULT_KEY"
+            PRELUDE_DEFAULT_KEY=""
+            PRELUDE_FEDERATED=1
+            export PRELUDE_DEFAULT_KEY PRELUDE_FEDERATED 2>/dev/null || true
+        fi
+        return 0
+    fi
+    local s_key s_repo s_branch s_sub s_owner s_type s_lang
+    {
+        IFS= read -r s_key; IFS= read -r s_repo; IFS= read -r s_branch
+        IFS= read -r s_sub; IFS= read -r s_owner; IFS= read -r s_type
+        IFS= read -r s_lang
+    } <<EOF
+$out
+EOF
+    # A snapshot with no identity at all records "started unbound". Later
+    # commands may legitimately carry the freshly-resolved identity (the
+    # projection backfill path) — never wipe their flags with emptiness.
+    if [ -z "$s_key$s_repo$s_branch" ]; then
+        return 0
+    fi
+    PRELUDE_DEFAULT_KEY="$s_key"; PRELUDE_REPO="$s_repo"
+    PRELUDE_BRANCH="$s_branch"; PRELUDE_SUBFOLDER="$s_sub"
+    PRELUDE_OWNER="$s_owner"; PRELUDE_REPO_TYPE="$s_type"
+    PRELUDE_LANGUAGE="$s_lang"
+    export PRELUDE_DEFAULT_KEY PRELUDE_REPO PRELUDE_BRANCH \
+        PRELUDE_SUBFOLDER PRELUDE_OWNER PRELUDE_REPO_TYPE \
+        PRELUDE_LANGUAGE 2>/dev/null || true
+    return 0
+}
+
+# Publish a runtime-resolved key to the telemetry environment. build_envelope
+# runs in a python SUBPROCESS and sees only EXPORTED variables; both blanket
+# export statements execute before subcommand dispatch, so a key resolved
+# inside a subcommand never reaches any envelope unless exported here — the
+# events of a correctly-resolved generic install would all carry a null
+# repo_key, making its usage unattributable and keeping its questions out of
+# every FAQ. Federated mode deliberately stays keyless: when several wikis
+# are synced for one interaction, no single one may claim the interaction
+# before its pages are actually used (`use --key ...` carries attribution).
+adopt_resolved_key() {
+    DEFAULT_KEY="$1"
+    if [ "${PRELUDE_FEDERATED:-0}" != "1" ]; then
+        PRELUDE_DEFAULT_KEY="$1"
+        export PRELUDE_DEFAULT_KEY 2>/dev/null || true
+    fi
+}
+
 resolve_key() {
     # RESOLVE_REFUSED=1 marks identity-level refusals (unbound generic
     # install) — callers must not touch any cache dir on that path.
     RESOLVE_REFUSED=0
+    # Federated invocation: the key on the command line addresses cache
+    # layout ONLY (which pages/<key>/ dir to sync); it is stashed out of
+    # PRELUDE_DEFAULT_KEY at dispatch so envelopes stay keyless.
+    if [ -n "${_FED_LAYOUT_KEY:-}" ]; then
+        DEFAULT_KEY="$_FED_LAYOUT_KEY"
+        return 0
+    fi
     if [ -n "${PRELUDE_DEFAULT_KEY:-}" ]; then
         DEFAULT_KEY="$PRELUDE_DEFAULT_KEY"
         return 0
@@ -944,7 +1122,7 @@ resolve_key() {
         only_key="$(single_state_key)"
         if [ -n "$only_key" ]; then
             warn "PRELUDE_REPO/PRELUDE_BRANCH not set — using the install's only cached key: $only_key"
-            DEFAULT_KEY="$only_key"
+            adopt_resolved_key "$only_key"
             return 0
         fi
         err "PRELUDE_DEFAULT_KEY, PRELUDE_REPO, and PRELUDE_BRANCH are all unset."
@@ -966,16 +1144,32 @@ resolve_key() {
     # shellcheck disable=SC2086
     resolved="$(curl -sf --max-time 10 $CORR_ARGS "$resolve_url" 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin)['key'])" 2>/dev/null || echo '')"
     if [ -n "$resolved" ]; then
-        DEFAULT_KEY="$resolved"
-        bindings_record "$PRELUDE_REPO" "$PRELUDE_BRANCH" "${PRELUDE_SUBFOLDER:-}" "$resolved"
+        # The resolve endpoint matches on repo+branch alone (owner-blind).
+        # When the caller supplied an owner, verify it against the key's
+        # owner segment — two owners can host same-named repos, and
+        # answering from the other owner's wiki is silently wrong.
+        if [ -n "${PRELUDE_OWNER:-}" ]; then
+            local key_owner
+            key_owner="$(printf '%s' "$resolved" | awk -F'__' '{print $2}')"
+            if [ -n "$key_owner" ] && \
+               [ "$(printf '%s' "$key_owner" | tr '[:upper:]' '[:lower:]')" != \
+                 "$(printf '%s' "$PRELUDE_OWNER" | tr '[:upper:]' '[:lower:]')" ]; then
+                err "resolved key belongs to owner '$key_owner', not '$PRELUDE_OWNER' — refusing (same-named repo under a different owner)."
+                return 1
+            fi
+        fi
+        adopt_resolved_key "$resolved"
+        bindings_record "$PRELUDE_REPO" "$PRELUDE_BRANCH" "${PRELUDE_SUBFOLDER:-}" "$resolved" \
+            "${PRELUDE_OWNER:-}" "${PRELUDE_REPO_TYPE:-}"
         return 0
     fi
     # Offline: exact identity hit in bindings.json only — never a foreign key.
     local cached_key
-    cached_key="$(bindings_lookup "$PRELUDE_REPO" "$PRELUDE_BRANCH" "${PRELUDE_SUBFOLDER:-}")"
+    cached_key="$(bindings_lookup "$PRELUDE_REPO" "$PRELUDE_BRANCH" "${PRELUDE_SUBFOLDER:-}" \
+        "${PRELUDE_OWNER:-}" "${PRELUDE_REPO_TYPE:-}")"
     if [ -n "$cached_key" ]; then
         warn "resolve endpoint unreachable — using previously bound key: $cached_key"
-        DEFAULT_KEY="$cached_key"
+        adopt_resolved_key "$cached_key"
         return 0
     fi
     # Legacy allowance: a pre-2.3 bound install (identity from config.env,
@@ -985,7 +1179,7 @@ resolve_key() {
         cached_key="$(awk -F'"' '/"default_key"/ {print $4; exit}' "$LEGACY_SYNC_STATE_FILE" 2>/dev/null || echo '')"
         if [ -n "$cached_key" ]; then
             warn "resolve endpoint unreachable — using cached key (legacy state): $cached_key"
-            DEFAULT_KEY="$cached_key"
+            adopt_resolved_key "$cached_key"
             return 0
         fi
     fi
@@ -1585,8 +1779,12 @@ cmd_sync() {
                 ;;
         esac
         # Cache cap AFTER a successful pull (never mid-failure: an offline
-        # session must not evict wikis it may still need).
-        if [ $rc -eq 0 ] && [ "$SYNC_OUTCOME" != "stale_cache" ]; then
+        # session must not evict wikis it may still need). A FEDERATED sync
+        # never prunes: it protects only its own key, and the interaction's
+        # sibling wiki — synced moments ago — must survive until the union
+        # is read; the next ordinary sync applies the cap.
+        if [ $rc -eq 0 ] && [ "$SYNC_OUTCOME" != "stale_cache" ] \
+            && [ "${PRELUDE_FEDERATED:-0}" != "1" ]; then
             prune_cached_wikis "$DEFAULT_KEY"
         fi
     fi
@@ -1748,6 +1946,641 @@ PYD
 }
 
 # ---------------------------------------------------------------------------
+# resolve — mechanized wiki resolution (SKILL.md Step 0, both install kinds).
+#
+# Derives the checkout's identity from the CALLER's working directory (or
+# --target-path), matches it client-side against the server catalog, and
+# prints a machine-readable verdict the agent copies into flags. The rules
+# live here, in code with tests, because the prose version of this step is
+# skippable and was skipped in the field; and because the resolve endpoint
+# is owner-blind while the catalog carries full identity.
+#
+# Matching deliberately ignores repo_type/forge and compares owner+repo
+# case-insensitively: a wiki onboarded from one forge is routinely consumed
+# from a mirror of the same repository on another forge (observed in
+# production deployments).
+#
+# Verdicts (first line is always `PRELUDE_RESOLVE verdict=<v>`):
+#   resolved      — exactly one wiki fits; FLAGS line is ready to paste.
+#   federated     — position gives nothing (implicit repo root) and 2 wikis
+#                   fit: sync BOTH (each `sync --federated --key <k>`), read
+#                   both indexes, attribute `use` per page's own wiki.
+#   ask           — ambiguous or underivable in a way only the user can
+#                   settle; REASON + CANDIDATE lines carry what to show.
+#   no_wiki       — checkout derived fine but this repo has no wiki at all.
+#   resolved_pin  — nothing derivable (not a checkout / catalog offline)
+#                   and the install carries a pinned key: use the pin.
+# The pin NEVER overrides position evidence: it only answers when there is
+# no checkout to derive from, or breaks a branch-level dead end explicitly
+# surfaced as PIN for the agent to validate against the candidates.
+# ---------------------------------------------------------------------------
+cmd_resolve() {
+    # Accept --target-path AFTER the subcommand too: agents naturally write
+    # `resolve --target-path X`, and silently ignoring a misplaced flag
+    # would resolve against the wrong directory.
+    # --assume-branch <B>: mechanizes the SECOND half of the ancestor rule.
+    # When the checkout's own branch has no wiki and the agent has proven B
+    # a unique true ancestor (merge-base), rerunning with --assume-branch B
+    # lets the SCRIPT redo the whole positional/federation decision on B's
+    # wikis — the agent never hand-picks among B's whole-repo/scoped
+    # entries. The pin is ignored in this mode: the agent already holds
+    # stronger, checkout-specific evidence.
+    local assume_branch=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --target-path)   PRELUDE_TARGET_PATH="${2:?}"; shift 2 ;;
+            --assume-branch) assume_branch="${2:?}"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    local tgt="${PRELUDE_TARGET_PATH:-$PWD}" explicit=0
+    [ -n "${PRELUDE_TARGET_PATH:-}" ] && explicit=1
+    if [ ! -d "$tgt" ]; then
+        echo "PRELUDE_RESOLVE verdict=ask"
+        echo "REASON target path does not exist: $tgt"
+        return 0
+    fi
+    local remote="" branch="" prefix="" in_git=1
+    git -C "$tgt" rev-parse --git-dir >/dev/null 2>&1 || in_git=0
+    if [ "$in_git" = "1" ]; then
+        remote="$(git -C "$tgt" remote get-url origin 2>/dev/null || printf '')"
+        branch="$(git -C "$tgt" rev-parse --abbrev-ref HEAD 2>/dev/null || printf '')"
+        prefix="$(git -C "$tgt" rev-parse --show-prefix 2>/dev/null || printf '')"
+    fi
+    local orig_branch=""
+    if [ -n "$assume_branch" ]; then
+        orig_branch="$branch"
+        branch="$assume_branch"
+        PRELUDE_DEFAULT_KEY=""   # evidence mode: no pin may tiebreak here
+    fi
+    # No checkout evidence at all -> the pin is the only defined answer.
+    if [ "$in_git" = "0" ] || [ -z "$remote" ]; then
+        if [ -n "${PRELUDE_DEFAULT_KEY:-}" ]; then
+            echo "PRELUDE_RESOLVE verdict=resolved_pin"
+            echo "KEY ${PRELUDE_DEFAULT_KEY}"
+            [ "$in_git" = "0" ] \
+                && echo "REASON not a git checkout — using the install's pinned wiki" \
+                || echo "REASON checkout has no 'origin' remote — using the install's pinned wiki"
+            return 0
+        fi
+        echo "PRELUDE_RESOLVE verdict=ask"
+        [ "$in_git" = "0" ] \
+            && echo "REASON not a git checkout and no pinned wiki — ask the user which repository/branch (then rerun with --target-path or pass identity flags from \`list\`)" \
+            || echo "REASON checkout has no 'origin' remote and no pinned wiki — ask the user"
+        return 0
+    fi
+    if ! have_curl || ! have_python; then
+        err "resolve: curl + python3 required"
+        return 1
+    fi
+    local catalog
+    catalog="$(curl -sf --max-time 10 "${PRELUDE_SOURCE%/}/api/wiki/lookup/list" 2>/dev/null || printf '')"
+    if [ -z "$catalog" ]; then
+        # Catalog unreachable: previously-recorded binding for this exact
+        # derived identity, walking the working path from its own scope up
+        # to the repo root (a binding recorded for `svc_repo` answers
+        # `svc_repo/api/src` too); else pin, else ask.
+        local d_owner d_repo walk off_key=""
+        d_owner="$(python3 -c "
+import re, sys
+u = sys.argv[1].strip()
+u = re.sub(r'^ssh://', '', u)
+u = re.sub(r'^[A-Za-z0-9_.-]+@([^:/]+)[:/]', r'\1/', u)
+u = re.sub(r'^https?://', '', u)
+u = re.sub(r'^[^/]+/', '', u, count=1)
+u = u[:-4] if u.endswith('.git') else u
+p = [x for x in u.split('/') if x]
+print(p[-2] if len(p) >= 2 else '')" "$remote" 2>/dev/null || printf '')"
+        d_repo="$(basename "${remote%.git}")"
+        walk="${prefix%/}"
+        while :; do
+            off_key="$(bindings_lookup "$d_repo" "$branch" "$walk" "$d_owner" "")"
+            [ -n "$off_key" ] && break
+            [ -z "$walk" ] && break
+            case "$walk" in
+                */*) walk="${walk%/*}" ;;
+                *)   walk="" ;;
+            esac
+        done
+        if [ -n "$off_key" ]; then
+            # Reconstruct the FLAGS identity from the key's own segments
+            # (type__owner__repo__b-hash__lang) plus the derived branch and
+            # the binding's scope — offline commands then carry the same
+            # telemetry dimensions as online ones.
+            echo "PRELUDE_RESOLVE verdict=resolved"
+            echo "KEY $off_key"
+            python3 -c '
+import shlex, sys
+key, branch, sub = sys.argv[1:4]
+p = key.split("__")
+q = shlex.quote
+print("FLAGS --key %s --repo %s --branch %s --subfolder %s --owner %s"
+      " --repo-type %s --language %s"
+      % (q(key), q(p[2] if len(p) > 2 else ""), q(branch), q(sub),
+         q(p[1] if len(p) > 1 else ""), q(p[0] if p else ""),
+         q(p[4] if len(p) > 4 else "en")))' \
+                "$off_key" "$branch" "$walk" 2>/dev/null \
+                || echo "FLAGS --key $off_key"
+            echo "REASON catalog unreachable — previously-bound identity hit"
+            return 0
+        fi
+        if [ -n "${PRELUDE_DEFAULT_KEY:-}" ]; then
+            # The pin ships with its own identity (config.env). A checkout
+            # that CONTRADICTS it must not be silently answered from the
+            # pin — a bound install invoked from another repository would
+            # otherwise resolve to the wrong wiki whenever the catalog is
+            # down. Same-identity or unknown-identity pins pass through.
+            local drepo dlow plow downer polow
+            drepo="$(basename "${remote%.git}")"
+            dlow="$(printf '%s' "$drepo" | tr '[:upper:]' '[:lower:]')"
+            plow="$(printf '%s' "${PRELUDE_REPO:-}" | tr '[:upper:]' '[:lower:]')"
+            downer="$(basename "$(dirname "${remote%.git}")" | tr '[:upper:]' '[:lower:]')"
+            polow="$(printf '%s' "${PRELUDE_OWNER:-}" | tr '[:upper:]' '[:lower:]')"
+            # A key-only pin (config identity stripped) must not fail open:
+            # the key itself carries owner and repo (type__owner__repo__
+            # b-hash__lang) — recover them for the comparison. The branch
+            # is hashed into the key and stays unverifiable.
+            if [ -z "$plow" ]; then
+                plow="$(printf '%s' "$PRELUDE_DEFAULT_KEY" | awk -F'__' '{print $3}' | tr '[:upper:]' '[:lower:]')"
+            fi
+            if [ -z "$polow" ]; then
+                polow="$(printf '%s' "$PRELUDE_DEFAULT_KEY" | awk -F'__' '{print $2}' | tr '[:upper:]' '[:lower:]')"
+            fi
+            if { [ -n "$plow" ] && [ "$plow" != "$dlow" ]; } || \
+               { [ -n "$polow" ] && [ -n "$downer" ] && [ "$polow" != "$downer" ]; } || \
+               { [ -n "${PRELUDE_BRANCH:-}" ] && [ -n "$branch" ] && \
+                 [ "$branch" != "HEAD" ] && [ "${PRELUDE_BRANCH}" != "$branch" ]; }; then
+                echo "PRELUDE_RESOLVE verdict=ask"
+                echo "REASON catalog unreachable and the checkout ($drepo@$branch) contradicts the pinned wiki (${PRELUDE_REPO:-?}@${PRELUDE_BRANCH:-?}) — ask the user"
+                return 0
+            fi
+            echo "PRELUDE_RESOLVE verdict=resolved_pin"
+            echo "KEY ${PRELUDE_DEFAULT_KEY}"
+            echo "REASON catalog unreachable — falling back to the pinned wiki"
+            return 0
+        fi
+        echo "PRELUDE_RESOLVE verdict=ask"
+        echo "REASON catalog unreachable and this identity was never bound — tell the user the server is unreachable"
+        return 0
+    fi
+    # The heredoc IS python's stdin (the program text), so the catalog must
+    # travel by file, not pipe — piping would race the program for stdin.
+    local cat_file
+    cat_file="$(mktemp "${TMPDIR:-/tmp}/prelude-catalog.XXXXXX" 2>/dev/null)" || {
+        err "resolve: mktemp failed"; return 1; }
+    printf '%s' "$catalog" > "$cat_file"
+    ensure_state_dir
+    python3 - "$remote" "$branch" "$prefix" \
+        "$explicit" "${PRELUDE_DEFAULT_KEY:-}" "$cat_file" \
+        "$PRELUDE_MAX_CACHED_WIKIS" "$BINDINGS_FILE" "$tgt" "$orig_branch" <<'PY'
+import json, os, re, subprocess, sys
+
+(remote, branch, prefix, explicit, pin, cat_file, cache_cap,
+ bindings_file, checkout, orig_branch) = sys.argv[1:11]
+try:
+    cache_cap = int(cache_cap)
+except ValueError:
+    cache_cap = 5
+
+
+def record_binding(owner, repo, entry):
+    """Persist derived-identity -> key so the OFFLINE path can answer the
+    same checkout later. Keyed WITHOUT repo_type: the client cannot derive
+    its forge from a remote URL, so a type-qualified key would never hit;
+    owner (derived, lowercased) already prevents same-named-repo
+    collisions. Repo/owner lowercased — the catalog's casing and the remote
+    URL's casing routinely differ.
+
+    Serialized on the same mkdir lock as bindings_record: the offline
+    lookup walks the working path upward, so a LOST scoped entry while a
+    whole-repo entry survives would resolve a deeper path to the broader
+    (wrong) wiki. Lock failure degrades to an unlocked write."""
+    import time
+    k = "\x00".join(("", owner.lower(), repo.lower(),
+                     entry.get("branch") or "",
+                     entry.get("subfolder") or ""))
+    lock = bindings_file + ".lock"
+    locked = False
+    for _ in range(40):
+        try:
+            os.mkdir(lock)
+            locked = True
+            break
+        except OSError:
+            time.sleep(0.05)
+    if not locked:
+        try:
+            import shutil
+            shutil.rmtree(lock, ignore_errors=True)
+            os.mkdir(lock)
+            locked = True
+        except OSError:
+            pass
+    try:
+        for _ in range(2):
+            try:
+                with open(bindings_file) as f:
+                    d = json.load(f)
+                if not isinstance(d, dict):
+                    d = {}
+            except Exception:
+                d = {}
+            d[k] = entry["key"]
+            tmp = bindings_file + ".tmp.%d" % os.getpid()
+            with open(tmp, "w") as f:
+                json.dump(d, f, indent=2)
+            os.replace(tmp, bindings_file)
+            try:
+                with open(bindings_file) as f:
+                    if json.load(f).get(k) == entry["key"]:
+                        break
+            except Exception:
+                pass
+    except Exception:
+        pass  # binding memory is an optimization, never a blocker
+    finally:
+        if locked:
+            try:
+                import shutil
+                shutil.rmtree(lock, ignore_errors=True)
+            except Exception:
+                pass
+explicit = explicit == "1"
+prefix = prefix.strip("/")
+
+def norm_remote(url):
+    """owner/repo from ssh or https git URL, lowercased; '' on failure."""
+    u = url.strip()
+    u = re.sub(r"^ssh://", "", u)
+    u = re.sub(r"^[A-Za-z0-9_.-]+@([^:/]+)[:/]", r"\1/", u)   # git@host:o/r
+    u = re.sub(r"^https?://", "", u)
+    u = re.sub(r"^[^/]+/", "", u, count=1)                    # drop host
+    u = u[:-4] if u.endswith(".git") else u
+    parts = [p for p in u.split("/") if p]
+    if len(parts) < 2:
+        return "", ""
+    return parts[-2].lower(), parts[-1].lower()
+
+owner, repo = norm_remote(remote)
+if not repo:
+    print("PRELUDE_RESOLVE verdict=ask")
+    print("REASON could not parse owner/repo from remote: %s" % remote)
+    raise SystemExit
+
+try:
+    with open(cat_file) as _f:
+        wikis = json.load(_f).get("wikis") or []
+except Exception:
+    print("PRELUDE_RESOLVE verdict=ask")
+    print("REASON catalog response unparsable — tell the user")
+    raise SystemExit
+
+def flags(e):
+    # The agent pastes this line verbatim into a Bash command — every value
+    # must be shell-quoted (branch names may carry ;, $(), &, spaces...).
+    import shlex
+    q = shlex.quote
+    return ("--key %s --repo %s --branch %s --subfolder %s --owner %s "
+            "--repo-type %s --language %s") % (
+        q(e["key"]), q(e.get("repo") or ""), q(e.get("branch") or ""),
+        q(e.get("subfolder") or ""),
+        q(e.get("owner") or ""), q(e.get("repo_type") or ""),
+        q(e.get("language") or "en"))
+
+def cand_line(e):
+    return "CANDIDATE %s %s/%s branch=%s subfolder=%s" % (
+        e["key"], e.get("owner"), e.get("repo"),
+        e.get("branch"), e.get("subfolder") or "(whole repo)")
+
+# owner+repo, case-insensitive; forge/repo_type deliberately not compared.
+mine = [e for e in wikis
+        if (e.get("repo") or "").lower() == repo
+        and (e.get("owner") or "").lower() == owner]
+if not mine:
+    # Same repo name under a DIFFERENT owner is a trap, not a match.
+    name_only = [e for e in wikis if (e.get("repo") or "").lower() == repo]
+    print("PRELUDE_RESOLVE verdict=no_wiki")
+    print("REASON repository %s/%s has no wiki on this Prelude server%s"
+          % (owner, repo,
+             " (a same-named repo exists under owner '%s' — NOT usable)"
+             % name_only[0].get("owner") if name_only else ""))
+    if pin:
+        print("PIN %s" % pin)
+        print("NOTE the install pins a wiki for a different repository —"
+              " ask the user before answering from it")
+    raise SystemExit
+
+# Entries whose branch/subfolder the server could not read are never
+# auto-picked. When such an entry could PLAUSIBLY be the right answer for
+# this checkout (its branch is unreadable, or it sits on the current
+# branch with an unreadable scope), an auto-pick that ignores it would be
+# a guess — ask instead. Otherwise it is surfaced as a NOTE only.
+null_meta = [e for e in mine if e.get("branch") is None
+             or e.get("subfolder") is None]
+mine = [e for e in mine if e not in null_meta]
+null_blocking = [e for e in null_meta
+                 if e.get("branch") is None or e.get("branch") == branch]
+
+
+def null_gate():
+    """Call before any resolved/federated verdict; asks when a
+    metadata-unreadable entry could alter the decision."""
+    if not null_blocking:
+        return
+    print("PRELUDE_RESOLVE verdict=ask")
+    print("REASON %d catalog entr%s for this repository ha%s unreadable"
+          " metadata and could match this checkout — never auto-pick over"
+          " them; ask the user"
+          % (len(null_blocking),
+             "y" if len(null_blocking) == 1 else "ies",
+             "s" if len(null_blocking) == 1 else "ve"))
+    for e in null_blocking[:4]:
+        print(cand_line(e) + "  (metadata unreadable)")
+    for e in mine[:6]:
+        print(cand_line(e))
+    raise SystemExit
+
+
+def unique_or_none(entries):
+    """Exactly-one wins; a tie broken by the pin ONLY when the pin is one
+    of the tied entries (a tie among equals does not contradict location
+    evidence); otherwise None → the caller must ask."""
+    if len(entries) == 1:
+        return entries[0]
+    if pin:
+        pinned = [e for e in entries if e["key"] == pin]
+        if len(pinned) == 1:
+            return pinned[0]
+    return None
+
+
+def ask_tie(entries, what):
+    print("PRELUDE_RESOLVE verdict=ask")
+    print("REASON %d equally-matching %s entries — catalog order must not"
+          " decide; ask the user" % (len(entries), what))
+    for e in entries[:8]:
+        print(cand_line(e))
+    raise SystemExit
+
+if branch == "HEAD":
+    print("PRELUDE_RESOLVE verdict=ask")
+    print("REASON detached HEAD — no branch to match; ask or use --target-path")
+    for e in mine[:8]:
+        print(cand_line(e))
+    raise SystemExit
+
+same_branch = [e for e in mine if e.get("branch") == branch]
+
+
+def _map_key(b):
+    return "\x00".join(("branch-map", owner, repo.lower(), b))
+
+
+def _map_load(b):
+    try:
+        with open(bindings_file) as f:
+            return json.load(f).get(_map_key(b), "")
+    except Exception:
+        return ""
+
+
+def _map_save(b, eff):
+    """Remember 'personal branch b resolves via catalog branch eff' —
+    a CONFIRMED decision (proven ancestry or an explicit --assume-branch),
+    never a guess. Reused on every later question on the same branch."""
+    try:
+        try:
+            with open(bindings_file) as f:
+                d = json.load(f)
+            if not isinstance(d, dict):
+                d = {}
+        except Exception:
+            d = {}
+        d[_map_key(b)] = eff
+        tmp = bindings_file + ".map.%d" % os.getpid()
+        with open(tmp, "w") as f:
+            json.dump(d, f, indent=2)
+        os.replace(tmp, bindings_file)
+    except Exception:
+        pass
+
+
+# An explicit --assume-branch IS the confirmation — record the mapping.
+if orig_branch and branch != orig_branch:
+    _map_save(orig_branch, branch)
+
+
+def _is_ancestor(b_ref, of="HEAD"):
+    """True iff b_ref's tip is literally in of's history."""
+    try:
+        return subprocess.run(
+            ["git", "-C", checkout, "merge-base", "--is-ancestor",
+             b_ref, of], capture_output=True, timeout=10).returncode == 0
+    except Exception:
+        return False
+
+
+def _qualifying_ref(name):
+    """First ref form of `name` (origin/name, then local name) that BOTH
+    exists and is an ancestor of HEAD. origin/B routinely advances past a
+    fork point — its tip then no longer sits in HEAD's history — while the
+    LOCAL B still marks where the fork happened; either form qualifies."""
+    for ref in ("origin/" + name, name):
+        try:
+            r = subprocess.run(["git", "-C", checkout, "rev-parse",
+                                "--verify", "--quiet", ref + "^{commit}"],
+                               capture_output=True, timeout=10)
+            if r.returncode == 0 and _is_ancestor(ref):
+                return ref
+        except Exception:
+            pass
+    return None
+
+
+if not same_branch and branch and branch != "HEAD":
+    # The checkout's branch has no wiki — the common case on personal /
+    # fix branches. The ancestor rule is pure git mechanics, so the
+    # script runs it instead of prescribing it to the agent: a candidate
+    # branch qualifies ONLY if its tip is in HEAD's history (merge-base
+    # ranking alone can crown a sibling — never used); among qualifiers
+    # the unique NEAREST one (its tip descends from every other
+    # qualifier's tip) is adopted as the effective branch. Ties, zero
+    # qualifiers, or unresolvable refs fall through to ask.
+    cand_branches = sorted({e.get("branch") for e in mine if e.get("branch")})
+    quals = []
+    for b in cand_branches:
+        ref = _qualifying_ref(b)
+        if ref:
+            quals.append((b, ref))
+    nearest = [b_ref for b_ref in quals
+               if all(_is_ancestor(o_ref, b_ref[1])
+                      for o_ref in quals if o_ref is not b_ref)]
+    if len(nearest) == 1:
+        eff = nearest[0][0]
+        same_branch = [e for e in mine if e.get("branch") == eff]
+        ancestor_note = (" (branch '%s' has no wiki; '%s' is its unique"
+                         " nearest ancestor)" % (branch, eff))
+        _map_save(branch, eff)
+        branch = eff
+    else:
+        # Ancestry unprovable (the base advanced past the fork point —
+        # the common case). Fall back to this machine's CONFIRMED mapping
+        # for the same branch, validated against the current catalog.
+        eff = _map_load(branch)
+        if eff and any(e.get("branch") == eff for e in mine):
+            same_branch = [e for e in mine if e.get("branch") == eff]
+            ancestor_note = (" (branch '%s' has no wiki; using its"
+                             " previously confirmed base '%s' — rerun with"
+                             " --assume-branch to override)"
+                             % (branch, eff))
+            branch = eff
+        else:
+            ancestor_note = ""
+else:
+    ancestor_note = ""
+
+if not same_branch:
+    # A SCOPED pin whose scope contains the working path may answer the
+    # BRANCH question when the branch itself has no wiki: position has
+    # already validated the scope, so this cannot cross scopes, and it
+    # spares the ancestor-inference round-trips on every personal-branch
+    # question. A whole-repo pin NEVER shortcuts here — at the repo root
+    # position is uninformative and this would silently reintroduce the
+    # scope-mismatch failure on personal branches.
+    if pin and prefix:
+        pinned = [e for e in mine if e["key"] == pin and e.get("subfolder")
+                  and (prefix == e["subfolder"].strip("/")
+                       or prefix.startswith(e["subfolder"].strip("/") + "/"))]
+        if len(pinned) == 1:
+            e = pinned[0]
+            record_binding(owner, repo, {"key": e["key"], "branch": branch,
+                                         "subfolder": e.get("subfolder")})
+            print("PRELUDE_RESOLVE verdict=resolved")
+            print("KEY %s" % e["key"])
+            print("FLAGS %s" % flags(e))
+            print("REASON branch '%s' has no wiki; the pinned scoped wiki"
+                  " covers the working path '%s' — using it (wiki branch"
+                  " %s). Scope is position-validated; no further checks"
+                  " needed." % (branch, prefix, e.get("branch")))
+            raise SystemExit
+    print("PRELUDE_RESOLVE verdict=ask")
+    print("REASON no wiki for branch '%s' of %s/%s — check candidate"
+          " branches with `git merge-base --is-ancestor <B> HEAD`; when"
+          " exactly one qualifies, rerun `resolve --assume-branch <B>` and"
+          " follow ITS verdict (do NOT pick a key by topic); else ask"
+          % (branch, owner, repo))
+    if pin and any(e["key"] == pin for e in mine):
+        print("PIN %s" % pin)
+    for e in mine[:8]:
+        print(cand_line(e))
+    for e in null_meta[:2]:
+        print(cand_line(e) + "  (metadata unreadable — never auto-pick)")
+    raise SystemExit
+
+whole = [e for e in same_branch if not e.get("subfolder")]
+scoped = [e for e in same_branch if e.get("subfolder")]
+
+def boundary_match(sub):
+    sub = sub.strip("/")
+    return prefix == sub or prefix.startswith(sub + "/")
+
+def emit_resolved(e, reason):
+    null_gate()
+    record_binding(owner, repo, e)
+    print("PRELUDE_RESOLVE verdict=resolved")
+    print("KEY %s" % e["key"])
+    print("FLAGS %s" % flags(e))
+    print("REASON %s%s" % (reason, ancestor_note))
+    raise SystemExit
+
+
+if prefix:
+    hits = sorted((e for e in scoped if boundary_match(e["subfolder"])),
+                  key=lambda e: -len(e["subfolder"]))
+    if hits:
+        best_len = len(hits[0]["subfolder"])
+        top = [e for e in hits if len(e["subfolder"]) == best_len]
+        e = unique_or_none(top)
+        if e is None:
+            ask_tie(top, "scoped")
+        emit_resolved(e, "working path '%s' is inside scope '%s'"
+                      % (prefix, e["subfolder"]))
+    if whole:
+        e = unique_or_none(whole)
+        if e is None:
+            ask_tie(whole, "whole-repo")
+        emit_resolved(e, "working path '%s' is outside every scoped wiki —"
+                      " the whole-repo wiki is the positive match; a pinned"
+                      " scoped wiki must not override this" % prefix)
+    print("PRELUDE_RESOLVE verdict=ask")
+    print("REASON working path '%s' matches no scoped wiki and no"
+          " whole-repo wiki exists on this branch" % prefix)
+    for e in same_branch[:8]:
+        print(cand_line(e))
+    raise SystemExit
+
+# Repo root.
+if explicit:
+    if whole:
+        e = unique_or_none(whole)
+        if e is None:
+            ask_tie(whole, "whole-repo")
+        emit_resolved(e, "target explicitly names the repo root —"
+                      " whole-repo wiki")
+    print("PRELUDE_RESOLVE verdict=ask")
+    print("REASON target names the repo root but this branch has only"
+          " scoped wikis")
+    for e in same_branch[:8]:
+        print(cand_line(e))
+    raise SystemExit
+
+if len(same_branch) == 1:
+    emit_resolved(same_branch[0],
+                  "only wiki for %s/%s@%s" % (owner, repo, branch))
+
+if len(same_branch) == 2:
+    # Implicit repo root with two wikis: the working directory carries no
+    # scope preference, and a download-time pin must not silently decide.
+    # Sync BOTH and let the pages that actually answer attribute the
+    # interaction (whole-repo listed first when present). Federation needs
+    # the cache to HOLD both — a cap below 2 would let the second sync
+    # evict the first before the union is read.
+    if cache_cap < 2:
+        print("PRELUDE_RESOLVE verdict=ask")
+        print("REASON repo root with 2 wikis but PRELUDE_MAX_CACHED_WIKIS=%d"
+              " cannot hold both — ask the user which scope" % cache_cap)
+        for e in same_branch[:8]:
+            print(cand_line(e))
+        raise SystemExit
+    null_gate()
+    ordered = whole + scoped
+    for e in ordered:
+        record_binding(owner, repo, e)
+    print("PRELUDE_RESOLVE verdict=federated")
+    print("KEY %s" % ordered[0]["key"])
+    print("KEY2 %s" % ordered[1]["key"])
+    for e in ordered:
+        print("FLAGS_%s %s" % (e["key"], flags(e)))
+    print("REASON repo root with %d wikis on %s/%s@%s — no positional"
+          " evidence; sync both, read both indexes, attribute by pages"
+          " actually used%s" % (len(same_branch), owner, repo, branch,
+                                ancestor_note))
+    raise SystemExit
+
+print("PRELUDE_RESOLVE verdict=ask")
+print("REASON repo root with %d wikis on this branch — too many to"
+      " federate; ask the user which scope" % len(same_branch))
+if pin and any(e["key"] == pin for e in same_branch):
+    print("PIN %s" % pin)
+for e in same_branch[:8]:
+    print(cand_line(e))
+PY
+    local rc=$?
+    rm -f "$cat_file"
+    return $rc
+}
+
+# ---------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------
 
@@ -1757,6 +2590,8 @@ PYD
 # rule (and the SKILL.md allowed-tools pre-approval) covers all calls.
 # Env-var-prefix invocation still works, but permission patterns match on
 # the command's first word, so flags are the taught form.
+PRELUDE_TARGET_PATH=""
+PRELUDE_FEDERATED=0
 while [ $# -gt 1 ]; do
     case "$1" in
         --key)       PRELUDE_DEFAULT_KEY="${2:?}"; shift 2 ;;
@@ -1766,13 +2601,41 @@ while [ $# -gt 1 ]; do
         --owner)     PRELUDE_OWNER="${2:?}"; shift 2 ;;
         --repo-type) PRELUDE_REPO_TYPE="${2:?}"; shift 2 ;;
         --language)  PRELUDE_LANGUAGE="${2:?}"; shift 2 ;;
+        --target-path) PRELUDE_TARGET_PATH="${2:?}"; shift 2 ;;
+        --federated) PRELUDE_FEDERATED=1; shift ;;
         *) break ;;
     esac
 done
+# Federated calls use --key for cache LAYOUT only: stash it out of the
+# telemetry env so no single wiki claims the interaction before its pages
+# are actually used (attribution arrives later via `use --key ...`).
+# Exported because snapshot_save reads it in a python subprocess.
+export PRELUDE_FEDERATED 2>/dev/null || true
+_FED_LAYOUT_KEY=""
+if [ "$PRELUDE_FEDERATED" = "1" ] && [ -n "${PRELUDE_DEFAULT_KEY:-}" ]; then
+    _FED_LAYOUT_KEY="$PRELUDE_DEFAULT_KEY"
+    PRELUDE_DEFAULT_KEY=""
+fi
 export PRELUDE_DEFAULT_KEY PRELUDE_REPO PRELUDE_BRANCH PRELUDE_SUBFOLDER \
     PRELUDE_OWNER PRELUDE_REPO_TYPE PRELUDE_LANGUAGE 2>/dev/null || true
 subcmd="$1"; shift
+# Load the interaction's frozen identity before dispatch: commands that name
+# an interaction id inherit the identity `start` recorded, so flag drift
+# between the four separate processes cannot re-home the question. `start`
+# itself and identity-free commands are exempt. An explicit --key alongside
+# a federated snapshot stays untouched (that is the attribution channel).
 case "$subcmd" in
+    sync|use|search|conflict|finish)
+        _snap_iid=""; _prev_arg=""; _SNAP_SUBCMD="$subcmd"
+        for _a in "$@"; do
+            [ "$_prev_arg" = "--interaction-id" ] && _snap_iid="$_a"
+            _prev_arg="$_a"
+        done
+        [ -n "$_snap_iid" ] && snapshot_load "$_snap_iid"
+        ;;
+esac
+case "$subcmd" in
+    resolve) cmd_resolve "$@" ;;
     start)   cmd_start "$@" ;;
     sync)    cmd_sync "$@" ;;
     list)    cmd_list "$@" ;;

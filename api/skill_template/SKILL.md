@@ -11,8 +11,8 @@ Pre-generated architectural context lives alongside this skill under
 be cached at once (a generic install serves multiple repositories; the cap
 is `PRELUDE_MAX_CACHED_WIKIS`, least-recently-synced evicted automatically;
 `scripts/prelude.sh clean --all` wipes the cache). The `<wiki-key>` is the
-key you bound in step 0 (or `PRELUDE_DEFAULT_KEY` from `config.env` for a
-pre-bound install) — every `pages/...` path below lives under that
+key step 0's `resolve` verdict chose (a `federated` verdict names TWO keys,
+cached side by side) — every `pages/...` path below lives under that
 directory. Content is produced by the Prelude generator and synced on
 demand. Use it as the fast first-pass answer source, then verify details in
 live source code.
@@ -25,14 +25,14 @@ directory can sit inside a sub-checkout whose outer git root is a different
 directory.
 
 **Invocation shape (required for permission pre-approval to work):** ALL
-commands this skill needs — prelude.sh AND the step-0 git identity
-commands — must each be their OWN Bash command, ONE command per call:
-`bash /abs/path/.../scripts/prelude.sh [global flags] <subcommand> ...`,
-`git remote get-url origin`, `git rev-parse --abbrev-ref HEAD`, ...
+commands this skill needs — prelude.sh AND the step-0 ancestor-check git
+command (`git merge-base --is-ancestor ...`, only on an `ask` verdict) —
+must each be their OWN Bash command, ONE command per call:
+`bash /abs/path/.../scripts/prelude.sh [global flags] <subcommand> ...`.
 NEVER prefix with `cd ... &&`, NEVER chain with `&&`/`;`, NEVER wrap in
 `x="$(...)"` command substitution, NEVER prepend environment variables.
 Chained/composite commands defeat the pre-approval matching and prompt the
-user even though each piece alone is pre-approved. For the git commands,
+user even though each piece alone is pre-approved. For the git command,
 prefer the PLAIN form run from the repo directory (the Bash tool's working
 directory) over `git -C <path>` — the plain form always matches the
 pre-approval pattern. (`start` prints the interaction id — read it from
@@ -46,84 +46,80 @@ answer.**
 
 ## Procedure (follow this for EVERY relevant user message)
 
-### 0. Resolve WHICH wiki (only when this skill is not pre-bound)
+### 0. Resolve WHICH wiki (EVERY install kind, EVERY interaction)
 
-Check `config.env`: if `PRELUDE_DEFAULT_KEY` (or `PRELUDE_REPO` +
-`PRELUDE_BRANCH`) is filled in, this skill is PRE-BOUND to one wiki — skip
-this step entirely and go to step 1.
+This step is one command — run it from the directory the user is working
+in, on bound and generic installs alike (a pre-bound key does NOT skip it;
+the pin is one input to the verdict, never the answer by itself):
 
-If those are EMPTY, this is the GENERIC skill and you must resolve the
-target wiki yourself, locally, before anything else. The rule is: **be dumb
-but never wrong** — when anything is ambiguous, STOP and ask the user;
-never guess, never silently fall back.
+```bash
+bash /abs/path/to/prelude/scripts/prelude.sh resolve
+```
 
-a. Get the catalog:
-   `bash /abs/path/to/prelude/scripts/prelude.sh list`
-   Each line is one wiki: repo_type/owner/repo/branch/subfolder/language.
+If the work is about a DIFFERENT directory than the one you are in, add
+`--target-path <that-dir>` — an explicit target always beats the working
+directory. "About" is judged from everything you know, not only from the
+user's words: the checkout whose files this task reads or edits, the path
+the question names, the workspace you were assigned. If your working
+directory is not inside any checkout but the task's files are, ALWAYS pass
+that checkout via `--target-path` instead of accepting an `ask` verdict.
 
-b. Determine the user's repository: prefer what the user explicitly said;
-   otherwise inspect the directory the user is working in (or asked about):
-   `git remote get-url origin` → derive owner/repo (strip `.git`, handle
-   ssh and https forms); `git rev-parse --abbrev-ref HEAD` → branch.
-   If the path is not a git repo and the user named none — ask.
+`resolve` derives the checkout's identity (owner/repo/branch/working path)
+itself, matches it against the server catalog, and prints a verdict. Act
+on the FIRST line:
 
-c. Match against the catalog, coarse to fine — only as fine as needed:
-   - Filter to entries whose owner/repo match the remote (case-insensitive).
-     ZERO entries → tell the user this repository has no wiki on Prelude
-     yet (suggest onboarding) — this is DIFFERENT from ambiguity; stop.
-   - Set aside entries with a `null` branch or subfolder FIRST: null means
-     the server could not read that wiki's metadata — such an entry is
-     NEVER auto-picked (null is not "" and matches nothing). If, after the
-     rules below, the auto-pick would rest on ignoring a set-aside entry
-     that plausibly matches, ask instead — mention it.
-   - If exactly ONE entry remains → use it. Done — no further checks.
-     If its branch differs from the user's current branch (or its scope
-     from the working path), still use it — one wiki for the repo is an
-     unambiguous pick — but SAY the difference in the one-line statement
-     of 0d (e.g. "using the main wiki; you are on feature-x").
-   - Multiple entries: filter by branch, EXACT match first. No entry for
-     the current branch → look for a TRUE ANCESTOR among the catalog
-     branches before asking blindly. For each candidate branch B (ref
-     `origin/B`, falling back to local `B`): B qualifies ONLY if
-     `git merge-base --is-ancestor <B-ref> HEAD` succeeds — B's tip is
-     literally in your history. (Comparing merge-bases alone is NOT
-     enough: it can crown a sibling feature branch or a branch that is
-     ahead of you — never auto-pick on merge-base ranking.) Among
-     qualifying ancestors, the nearest is the one whose tip descends
-     from every other qualifier's tip. A UNIQUE nearest true ancestor →
-     use its wiki and SAY the basis in 0d ("you are on feature-x, forked
-     from dev — using dev's wiki"). NO qualifier (typical when the base
-     branch has advanced since you forked), a tie, unrelated histories,
-     or unresolvable refs (shallow / single-branch clones) → ask, listing
-     the candidates ranked by merge-base recency where computable (that
-     ranking is good EVIDENCE for the user, just not proof). NEVER pick
-     without an exact match or a unique true ancestor.
-   - Still multiple (same branch, different `subfolder` scopes): compare
-     the user's working path (relative to the repo root) against each
-     entry's `subfolder` using longest boundary-prefix match — path
-     `src/api/x` matches scope `src/api` but NOT `src/api2`; the
-     whole-repo entry (`subfolder` empty) matches everything at lowest
-     priority. Unique winner → use it. Tie or nothing beyond whole-repo
-     while the user is clearly asking about a scoped area → ask.
+- **`verdict=resolved` (or `resolved_pin`)** — copy the printed `FLAGS`
+  line (for `resolved_pin`: `--key <the KEY line's value>`) into **every**
+  subsequent prelude.sh command in this interaction, where the examples
+  below write `[global flags]`. "Every command" means exactly that:
+  `start`, `sync`, `use`, `search`, `conflict`, AND `finish` — a `start`
+  without the flags records the question unattributed to any wiki, so it
+  can never surface in that wiki's FAQ. Before answering, state the chosen
+  wiki and the printed `REASON` to the user in one line, so a wrong pick
+  is immediately visible.
+- **`verdict=federated`** — the working directory is the repo root and
+  BOTH a whole-repo and a scoped wiki exist; nothing (including the pin)
+  may silently decide, so use BOTH:
+  1. `start` with `--federated` and NO identity flags;
+  2. sync EACH printed key:
+     `... --federated --key <KEY> sync --interaction-id <id>` and again
+     with `<KEY2>` (both syncs must run; a failure of one is reported —
+     say so rather than silently answering from the other alone);
+  3. in step 3 read BOTH atlases — `pages/<KEY>/index.md` AND
+     `pages/<KEY2>/index.md` — BEFORE selecting any content page; reading
+     one index and jumping to source loses exactly the wiki that covers
+     the question. Pick pages from whichever wiki covers it.
+  4. report page use per owning wiki: `use --key <that-wiki's-key>
+     --interaction-id <id> --page ...` — one call per wiki whose pages
+     you actually read; `finish` with the key that contributed most
+     pages (that wiki owns the question for FAQ purposes). `--federated`
+     goes ONLY on `start` and the two `sync` calls — never on
+     `use`/`finish`/`conflict` (it would strip their attribution).
+  Tell the user both wikis were consulted and which one answered.
+- **`verdict=ask`** — do NOT guess and do NOT fall back to the pin. Show
+  the user the `REASON` and `CANDIDATE` lines and ask which wiki to use.
+  One agent-side refinement is allowed before asking: when REASON says no
+  wiki exists for the current branch, you may adopt a candidate branch B
+  ONLY if it is a TRUE ANCESTOR — `git merge-base --is-ancestor
+  <origin/B-or-B> HEAD` succeeds — and it is the UNIQUE nearest such
+  ancestor (its tip descends from every other qualifier's tip). Then DO
+  NOT hand-pick among B's wikis: rerun
+  `... resolve --assume-branch <B>` and follow THAT verdict (the script
+  redoes the positional/federation decision on B's entries). Merge-base
+  recency ranking alone is evidence to SHOW the user, never proof to pick
+  by. No qualifier, a tie, unrelated histories, or unresolvable refs →
+  ask, listing candidates.
+- **`verdict=no_wiki`** — tell the user this repository has no wiki on
+  Prelude yet (suggest onboarding) and continue with pure source analysis
+  (step 5). This is different from ambiguity — do not ask which wiki. If a
+  `PIN`/`NOTE` line appears, the install's pinned wiki belongs to a
+  DIFFERENT repository — never answer from it without asking.
 
-d. Bind by the chosen entry's exact `key` — pass it to **EVERY subsequent
-   prelude.sh command in this interaction** via the GLOBAL FLAGS (they go
-   BEFORE the subcommand; the identity flags enrich usage reporting):
-   `--key <key> --repo <repo> --branch <branch> --subfolder <sub> \
-    --owner <owner> --repo-type <type> --language <lang>`
-   "Every command" means exactly that: `start`, `sync`, `use`, `search`,
-   `conflict`, AND `finish` — not just sync. A `start` without the flags
-   records the question unattributed to any wiki, so it can never surface
-   in that wiki's FAQ. The example commands in steps 1–5 below write
-   `[global flags]` where yours go: substitute your step-0d flags there on
-   a generic install; on a pre-bound install omit that segment entirely.
-   Always use this flag form (never an environment-variable prefix like
-   `PRELUDE_DEFAULT_KEY=... bash ...` — commands must START with
-   `bash .../prelude.sh` for the platform's permission rule to match).
-   The key is exact — two owners can have same-named repos, so never bind
-   by repo/branch alone when you already hold the key. State the chosen
-   wiki in one line to the user before answering, so a wrong pick is
-   immediately visible.
+Flags always use this flag form (never an environment-variable prefix like
+`PRELUDE_DEFAULT_KEY=... bash ...` — commands must START with
+`bash .../prelude.sh` for the platform's permission rule to match). The
+key is exact — two owners can host same-named repos, so never bind by
+repo/branch alone when you already hold the key.
 
 ### 1. Start an interaction (every question, including follow-ups)
 
@@ -184,7 +180,10 @@ are optional. Several partial FAQs do not count as a full answer.
 authoritative list of all pages. It lists, with short descriptions, both numbered
 content pages (`<module>/page-N.md`) and synthesis pages (`architecture-overview`,
 `api-reference`, `data-aggregation-patterns`, and `business-flows`). There is no
-per-module index: do **not** read `<module>/index.md`.
+per-module index: do **not** read `<module>/index.md`. On a `federated` verdict
+there are TWO atlases (one per key directory) — read BOTH before selecting
+pages; the two wikis cover DISJOINT module sets, and the one you skip is
+often the one that documents the question.
 
 Treat every atlas-listed page alike. From its descriptions, open only the page(s)
 the question needs — not the whole module or loosely related pages. Pages link to
@@ -195,11 +194,12 @@ identify the exact files to verify in step 4. Report the pages actually read onc
 through the batched `use` command.
 
 **Exact paths — never guess.** The pages live in THIS skill's own `pages/<wiki-key>/`
-directory — i.e. alongside this SKILL.md, under `pages/`. The `<wiki-key>` is
-`PRELUDE_DEFAULT_KEY` from `config.env` (or, if unset, the single directory under
-`pages/` — `ls` it). There is **no `path` (or other) subcommand for this — just read
-the files.** Open the literal paths the atlas links; **never invent page numbers.**
-The layout is FLAT:
+directory — i.e. alongside this SKILL.md, under `pages/`. The `<wiki-key>` is the
+key step 0's `resolve` chose (its `KEY` line / the `--key` in your flags); on a
+`federated` verdict BOTH key directories exist side by side — read both `index.md`
+atlases and take pages from whichever wiki covers the question. There is **no
+`path` (or other) subcommand for this — just read the files.** Open the literal
+paths the atlas links; **never invent page numbers.** The layout is FLAT:
 
 ```
 <wiki-key-dir>/index.md                     ← atlas (the ONLY page list)

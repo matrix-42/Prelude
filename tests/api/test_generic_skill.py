@@ -383,10 +383,12 @@ class _WikiStub(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
-    def do_POST(self):  # noqa: N802 — telemetry is disabled in these tests,
-        # but accept-and-discard keeps a stray POST from hanging curl.
+    def do_POST(self):  # noqa: N802 — accept, RECORD, and ack: telemetry
+        # tests assert what actually reached the server; everything else
+        # just needs the POST not to hang curl.
         length = int(self.headers.get("Content-Length", "0"))
-        self.rfile.read(length)
+        body = self.rfile.read(length)
+        self.server.posts.append((self.path, body))  # type: ignore[attr-defined]
         payload = b'{"accepted": true}'
         self.send_response(202)
         self.send_header("Content-Length", str(len(payload)))
@@ -416,6 +418,7 @@ def stub_server(monkeypatch):
     monkeypatch.setattr(socket, "socket", _real_socket_class())
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _WikiStub)
     srv.gets = []   # type: ignore[attr-defined]
+    srv.posts = []  # type: ignore[attr-defined]
     srv.wiki = {}   # type: ignore[attr-defined]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -506,9 +509,12 @@ def _seed_state(skill: Path, *, key: str,
         "last_pulled": "2026-01-01T00:00:00Z",
     }, indent=2))
     if bind_identity is not None:
+        # bindings.json keys carry the FULL identity (repo_type, owner,
+        # repo, branch, subfolder) — owner/type are empty when the binding
+        # flow passed none, mirroring what bindings_record writes.
         repo, branch, subfolder = bind_identity
         (state / "bindings.json").write_text(json.dumps(
-            {"\x00".join((repo, branch, subfolder)): key}, indent=2))
+            {"\x00".join(("", "", repo, branch, subfolder)): key}, indent=2))
 
 
 def _seed_legacy_flat(skill: Path, *, default_key: str):
@@ -740,7 +746,7 @@ class TestPreludeShGeneric:
         # The online resolve recorded the identity trail in bindings.json.
         bindings = json.loads(
             (skill / ".prelude-state" / "bindings.json").read_text())
-        assert bindings["\x00".join(("ra", "main", ""))] == KEY_A
+        assert bindings["\x00".join(("", "", "ra", "main", ""))] == KEY_A
         # Server goes away; same runtime binding must fall back gracefully.
         stub_server.shutdown()
         stub_server.server_close()
@@ -1112,3 +1118,382 @@ class TestGlobalBindingFlags:
         r2 = _sh(skill, home, "--key", KEY_A, "sync")
         assert r2.returncode == 0, r2.stderr
         assert "up to date" in r2.stderr
+
+
+# ---------------------------------------------------------------------------
+# resolve — the mechanized Step-0 resolver (skill v2.4). Decision-table and
+# adversarial pins; each case is one row of the design's verdict table.
+# ---------------------------------------------------------------------------
+
+K_WHOLE = "github__acme__MonoRepo__b-1111111111111111__en"
+K_SCOPED = "github__acme__MonoRepo__b-2222222222222222__en"
+
+_RESOLVE_CATALOG = json.dumps({"wikis": [
+    {"key": K_WHOLE, "repo_type": "github", "owner": "acme",
+     "repo": "MonoRepo", "branch": "dev_line_8",
+     "branch_id": "b-1111111111111111", "subfolder": "", "language": "en",
+     "multi_module": True},
+    {"key": K_SCOPED, "repo_type": "github", "owner": "acme",
+     "repo": "MonoRepo", "branch": "dev_line_8",
+     "branch_id": "b-2222222222222222", "subfolder": "svc_repo",
+     "language": "en", "multi_module": True},
+]}).encode()
+
+
+def _git_fixture(path: Path, origin: str, branch: str, dirs=()) -> Path:
+    """A minimal real checkout: origin URL + branch + empty dirs."""
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", branch, str(path)],
+                   check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(path), "remote", "add", "origin",
+                    origin], check=True, capture_output=True)
+    for d in dirs:
+        (path / d).mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(path), "-c", "user.email=t@t",
+                    "-c", "user.name=t", "commit", "--allow-empty",
+                    "-m", "init"], check=True, capture_output=True)
+    return path
+
+
+def _sh_at(skill: Path, home: Path, cwd: Path, *args, env=None):
+    """_sh with an explicit working directory (resolve derives from cwd)."""
+    base = {k: v for k, v in os.environ.items()
+            if not k.startswith("PRELUDE_")}
+    base["HOME"] = str(home)
+    base["PRELUDE_ANALYTICS_ENABLED"] = "0"
+    base.update(env or {})
+    return subprocess.run(
+        ["bash", str(skill / "scripts" / "prelude.sh"), *args],
+        capture_output=True, text=True, timeout=60, env=base, cwd=str(cwd))
+
+
+_ORIGIN = "https://git.example.com/acme/monorepo.git"
+
+
+@pytest.mark.api
+class TestResolveSubcommand:
+    """prelude.sh resolve — one test per decision-table row."""
+
+    async def _setup(self, client, stub_server, tmp_path):
+        stub_server.wiki["/api/wiki/lookup/list"] = (200, _RESOLVE_CATALOG)
+        port = stub_server.server_address[1]
+        skill = await _install_generic(client, tmp_path / "gsk",
+                                       f"http://127.0.0.1:{port}")
+        repo = _git_fixture(tmp_path / "co", _ORIGIN, "dev_line_8",
+                            dirs=("svc_repo/api/src",
+                                  "common/src", "svc_repo2/x"))
+        return skill, repo
+
+    async def test_scoped_dir_beats_whole_repo_pin(
+            self, client, stub_server, tmp_path, home):
+        skill, repo = await self._setup(client, stub_server, tmp_path)
+        r = _sh_at(skill, home, repo / "svc_repo" / "api" / "src",
+                   "resolve", env={"PRELUDE_DEFAULT_KEY": K_WHOLE})
+        assert "verdict=resolved" in r.stdout
+        assert f"KEY {K_SCOPED}" in r.stdout
+
+    async def test_outside_scope_dir_beats_scoped_pin(
+            self, client, stub_server, tmp_path, home):
+        skill, repo = await self._setup(client, stub_server, tmp_path)
+        r = _sh_at(skill, home, repo / "common" / "src",
+                   "resolve", env={"PRELUDE_DEFAULT_KEY": K_SCOPED})
+        assert "verdict=resolved" in r.stdout
+        assert f"KEY {K_WHOLE}" in r.stdout
+
+    async def test_implicit_root_federates_regardless_of_pin(
+            self, client, stub_server, tmp_path, home):
+        skill, repo = await self._setup(client, stub_server, tmp_path)
+        r = _sh_at(skill, home, repo, "resolve",
+                   env={"PRELUDE_DEFAULT_KEY": K_WHOLE})
+        assert "verdict=federated" in r.stdout
+        assert f"KEY {K_WHOLE}" in r.stdout
+        assert f"KEY2 {K_SCOPED}" in r.stdout
+
+    async def test_explicit_root_target_resolves_whole_repo(
+            self, client, stub_server, tmp_path, home):
+        skill, repo = await self._setup(client, stub_server, tmp_path)
+        r = _sh_at(skill, home, repo, "--target-path", str(repo), "resolve",
+                   env={"PRELUDE_DEFAULT_KEY": K_SCOPED})
+        assert "verdict=resolved" in r.stdout
+        assert f"KEY {K_WHOLE}" in r.stdout
+
+    async def test_boundary_prefix_not_string_prefix(
+            self, client, stub_server, tmp_path, home):
+        skill, repo = await self._setup(client, stub_server, tmp_path)
+        r = _sh_at(skill, home, repo / "svc_repo2" / "x", "resolve")
+        assert "verdict=resolved" in r.stdout
+        assert f"KEY {K_WHOLE}" in r.stdout
+
+    async def test_fork_owner_is_no_wiki_and_names_the_trap(
+            self, client, stub_server, tmp_path, home):
+        skill, _ = await self._setup(client, stub_server, tmp_path)
+        fork = _git_fixture(tmp_path / "fork",
+                            "https://github.com/someone/monorepo.git",
+                            "dev_line_8", dirs=("x",))
+        r = _sh_at(skill, home, fork, "resolve",
+                   env={"PRELUDE_DEFAULT_KEY": K_WHOLE})
+        assert "verdict=no_wiki" in r.stdout
+        assert "NOT usable" in r.stdout
+        assert f"PIN {K_WHOLE}" in r.stdout   # surfaced, never auto-used
+
+    async def test_unknown_branch_asks_with_candidates(
+            self, client, stub_server, tmp_path, home):
+        skill, _ = await self._setup(client, stub_server, tmp_path)
+        co = _git_fixture(tmp_path / "fb", _ORIGIN, "feature-xyz", dirs=("x",))
+        r = _sh_at(skill, home, co, "resolve")
+        assert "verdict=ask" in r.stdout
+        assert "feature-xyz" in r.stdout
+        assert f"CANDIDATE {K_WHOLE}" in r.stdout
+
+    async def test_detached_head_asks(
+            self, client, stub_server, tmp_path, home):
+        skill, _ = await self._setup(client, stub_server, tmp_path)
+        co = _git_fixture(tmp_path / "dh", _ORIGIN, "dev_line_8")
+        subprocess.run(["git", "-C", str(co), "checkout", "-q", "--detach"],
+                       check=True, capture_output=True)
+        r = _sh_at(skill, home, co, "resolve")
+        assert "verdict=ask" in r.stdout
+        assert "detached" in r.stdout
+
+    async def test_non_git_with_pin_falls_back_to_pin(
+            self, client, stub_server, tmp_path, home):
+        skill, _ = await self._setup(client, stub_server, tmp_path)
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        r = _sh_at(skill, home, plain, "resolve",
+                   env={"PRELUDE_DEFAULT_KEY": K_WHOLE})
+        assert "verdict=resolved_pin" in r.stdout
+        assert f"KEY {K_WHOLE}" in r.stdout
+
+    async def test_non_git_without_pin_asks(
+            self, client, stub_server, tmp_path, home):
+        skill, _ = await self._setup(client, stub_server, tmp_path)
+        plain = tmp_path / "plain2"
+        plain.mkdir()
+        r = _sh_at(skill, home, plain, "resolve")
+        assert "verdict=ask" in r.stdout
+
+    async def test_catalog_offline_with_pin_falls_back_to_pin(
+            self, client, tmp_path, home):
+        skill = await _install_generic(client, tmp_path / "goff",
+                                       "http://127.0.0.1:1")
+        repo = _git_fixture(tmp_path / "co2", _ORIGIN, "dev_line_8",
+                            dirs=("svc_repo",))
+        r = _sh_at(skill, home, repo, "resolve",
+                   env={"PRELUDE_DEFAULT_KEY": K_WHOLE})
+        assert "verdict=resolved_pin" in r.stdout
+        assert "unreachable" in r.stdout
+
+    async def test_resolved_key_reaches_telemetry_envelopes(
+            self, client, stub_server, tmp_path, home):
+        """The export fix: a generic install that resolves its key at sync
+        time must stamp that key into the spooled envelopes — a correct
+        resolve with a null repo_key made generic usage unmeasurable."""
+        port = stub_server.server_address[1]
+        stub_server.wiki["/api/wiki/lookup/resolve?repo=ra&branch=main"] = \
+            (200, json.dumps({"key": KEY_A}).encode())
+        _arm_wiki(stub_server, KEY_A, "rev-1", "ALPHA")
+        skill = await _install_generic(client, tmp_path / "gtel",
+                                       f"http://127.0.0.1:{port}")
+        r = _sh(skill, home, "sync", "--interaction-id", "iid-exp-1",
+                env={"PRELUDE_REPO": "ra", "PRELUDE_BRANCH": "main",
+                     "PRELUDE_ANALYTICS_ENABLED": "1"})
+        assert r.returncode == 0, r.stderr
+        finished = [e for _, body in stub_server.posts
+                    for e in json.loads(body).get("events", [])
+                    if e.get("event_type") == "sync.finished"]
+        assert finished, stub_server.posts
+        assert finished[0]["identity"]["repo_key"] == KEY_A
+
+    async def test_federated_sync_keeps_envelopes_keyless(
+            self, client, stub_server, tmp_path, home):
+        """--federated uses the key for cache layout only: no single wiki
+        may claim the interaction before its pages are used."""
+        port = stub_server.server_address[1]
+        _arm_wiki(stub_server, KEY_A, "rev-1", "ALPHA")
+        skill = await _install_generic(client, tmp_path / "gfed",
+                                       f"http://127.0.0.1:{port}")
+        r = _sh(skill, home, "--federated", "--key", KEY_A, "sync",
+                "--interaction-id", "iid-fed-1",
+                env={"PRELUDE_ANALYTICS_ENABLED": "1"})
+        assert r.returncode == 0, r.stderr
+        assert (skill / "pages" / KEY_A / "index.md").exists()
+        finished = [e for _, body in stub_server.posts
+                    for e in json.loads(body).get("events", [])
+                    if e.get("event_type") == "sync.finished"]
+        assert finished, stub_server.posts
+        assert finished[0]["identity"].get("repo_key") is None
+
+    async def test_interaction_snapshot_pins_identity_against_drift(
+            self, client, stub_server, tmp_path, home):
+        """start freezes the identity; a later sync passing a DIFFERENT
+        --key with the same interaction id is corrected to the frozen one."""
+        port = stub_server.server_address[1]
+        _arm_wiki(stub_server, KEY_A, "rev-1", "ALPHA")
+        _arm_wiki(stub_server, KEY_B, "rev-1", "BETA")
+        skill = await _install_generic(client, tmp_path / "gsnap",
+                                       f"http://127.0.0.1:{port}")
+        r1 = _sh(skill, home, "--key", KEY_A, "start",
+                 "--question", "q")
+        assert r1.returncode == 0, r1.stderr
+        iid = r1.stdout.strip().splitlines()[-1]
+        r2 = _sh(skill, home, "--key", KEY_B, "sync",
+                 "--interaction-id", iid)
+        assert r2.returncode == 0, r2.stderr
+        # The frozen identity (KEY_A) won: its cache dir exists, KEY_B's not.
+        assert (skill / "pages" / KEY_A / "index.md").exists()
+        assert not (skill / "pages" / KEY_B).exists()
+
+    async def test_corrupt_snapshot_fails_closed(
+            self, client, stub_server, tmp_path, home):
+        port = stub_server.server_address[1]
+        _arm_wiki(stub_server, KEY_A, "rev-1", "ALPHA")
+        skill = await _install_generic(client, tmp_path / "gcor",
+                                       f"http://127.0.0.1:{port}")
+        snap_dir = skill / ".prelude-state" / "interactions"
+        snap_dir.mkdir(parents=True)
+        (snap_dir / "iid-x.json").write_text("{not json")
+        r = _sh(skill, home, "--key", KEY_A, "sync",
+                "--interaction-id", "iid-x")
+        assert r.returncode == 2
+        assert "fail closed" in r.stderr
+
+    async def test_offline_pin_contradicting_checkout_asks(
+            self, client, tmp_path, home):
+        """CR-002: catalog down + a pin whose configured identity
+        contradicts the derived checkout must ASK, never answer from the
+        pin — a bound install carried into another repository."""
+        skill = await _install_generic(client, tmp_path / "gcontra",
+                                       "http://127.0.0.1:1")
+        repo = _git_fixture(tmp_path / "other",
+                            "https://git.example.com/team/otherrepo.git",
+                            "main", dirs=("x",))
+        r = _sh_at(skill, home, repo, "resolve",
+                   env={"PRELUDE_DEFAULT_KEY": K_WHOLE,
+                        "PRELUDE_REPO": "MonoRepo",
+                        "PRELUDE_BRANCH": "dev_line_8"})
+        assert "verdict=ask" in r.stdout
+        assert "contradicts" in r.stdout
+
+    async def test_federation_refused_when_cache_cap_below_two(
+            self, client, stub_server, tmp_path, home):
+        """CR-004: a cap of 1 cannot hold both federated wikis — ask."""
+        skill, repo = await self._setup(client, stub_server, tmp_path)
+        r = _sh_at(skill, home, repo, "resolve",
+                   env={"PRELUDE_MAX_CACHED_WIKIS": "1"})
+        assert "verdict=ask" in r.stdout
+        assert "cannot hold both" in r.stdout
+
+    async def test_equal_scope_tie_asks_instead_of_catalog_order(
+            self, client, stub_server, tmp_path, home):
+        """CR-007: two entries with the SAME branch and scope (e.g. two
+        language variants) must never be decided by catalog order."""
+        k_en = "github__acme__MonoRepo__b-3333333333333333__en"
+        k_zh = "github__acme__MonoRepo__b-3333333333333333__zh"
+        stub_server.wiki["/api/wiki/lookup/list"] = (200, json.dumps({
+            "wikis": [
+                {"key": k, "repo_type": "github", "owner": "acme",
+                 "repo": "MonoRepo", "branch": "dev_line_8",
+                 "branch_id": "b-3333333333333333",
+                 "subfolder": "svc_repo", "language": lang,
+                 "multi_module": True}
+                for k, lang in ((k_en, "en"), (k_zh, "zh"))
+            ]}).encode())
+        port = stub_server.server_address[1]
+        skill = await _install_generic(client, tmp_path / "gtie",
+                                       f"http://127.0.0.1:{port}")
+        repo = _git_fixture(tmp_path / "cot", _ORIGIN, "dev_line_8",
+                            dirs=("svc_repo",))
+        r = _sh_at(skill, home, repo / "svc_repo", "resolve")
+        assert "verdict=ask" in r.stdout
+        assert "catalog order" in r.stdout
+        # ...but the pin legitimately breaks a tie among equals:
+        r2 = _sh_at(skill, home, repo / "svc_repo", "resolve",
+                    env={"PRELUDE_DEFAULT_KEY": k_zh})
+        assert "verdict=resolved" in r2.stdout
+        assert f"KEY {k_zh}" in r2.stdout
+
+    async def test_resolve_records_binding_for_offline_reuse(
+            self, client, stub_server, tmp_path, home):
+        """CR-003: a successful resolve persists derived-identity -> key,
+        and a deeper working path still hits it offline (ancestor walk)."""
+        skill, repo = await self._setup(client, stub_server, tmp_path)
+        r = _sh_at(skill, home, repo / "svc_repo", "resolve")
+        assert "verdict=resolved" in r.stdout
+        bindings = json.loads((skill / ".prelude-state" /
+                               "bindings.json").read_text())
+        assert any(v == K_SCOPED for v in bindings.values())
+        # Cut the server off; a DEEPER path resolves from the binding.
+        import re as _re
+        cfg = skill / "config.env"
+        cfg.write_text(_re.sub(r"^PRELUDE_SOURCE=.*$",
+                               "PRELUDE_SOURCE='http://127.0.0.1:1'",
+                               cfg.read_text(), flags=_re.M))
+        r2 = _sh_at(skill, home,
+                    repo / "svc_repo" / "api" / "src", "resolve")
+        assert "verdict=resolved" in r2.stdout
+        assert f"KEY {K_SCOPED}" in r2.stdout
+        assert "previously-bound" in r2.stdout
+
+    async def test_target_path_accepted_after_subcommand(
+            self, client, stub_server, tmp_path, home):
+        """`resolve --target-path X` (flag AFTER the subcommand) must work:
+        agents naturally write it that way, and silently ignoring a
+        misplaced flag resolves against the wrong directory."""
+        skill, repo = await self._setup(client, stub_server, tmp_path)
+        plain = tmp_path / "elsewhere"
+        plain.mkdir()
+        r = _sh_at(skill, home, plain, "resolve",
+                   "--target-path", str(repo / "svc_repo"))
+        assert "verdict=resolved" in r.stdout
+        assert f"KEY {K_SCOPED}" in r.stdout
+
+    async def test_scoped_pin_answers_branch_gap_inside_its_scope(
+            self, client, stub_server, tmp_path, home):
+        """On a branch with no wiki, a SCOPED pin whose scope contains the
+        working path resolves directly (position already validated the
+        scope); a WHOLE-REPO pin never shortcuts the branch gap."""
+        skill, _ = await self._setup(client, stub_server, tmp_path)
+        co = _git_fixture(tmp_path / "pers", _ORIGIN, "dev_line_8_alice_x",
+                          dirs=("svc_repo/api", "common"))
+        r = _sh_at(skill, home, co / "svc_repo" / "api",
+                   "resolve", env={"PRELUDE_DEFAULT_KEY": K_SCOPED})
+        assert "verdict=resolved" in r.stdout
+        assert f"KEY {K_SCOPED}" in r.stdout
+        assert "branch 'dev_line_8_alice_x' has no wiki" in r.stdout
+        # whole-repo pin at the root of the same personal branch → still ask
+        r2 = _sh_at(skill, home, co, "resolve",
+                    env={"PRELUDE_DEFAULT_KEY": K_WHOLE})
+        assert "verdict=ask" in r2.stdout
+        # scoped pin but working path OUTSIDE its scope → still ask
+        r3 = _sh_at(skill, home, co / "common", "resolve",
+                    env={"PRELUDE_DEFAULT_KEY": K_SCOPED})
+        assert "verdict=ask" in r3.stdout
+
+    async def test_branch_gap_ancestor_resolved_by_script(
+            self, client, stub_server, tmp_path, home):
+        """The ancestor rule is mechanized: on a personal branch forked
+        from a catalog branch, resolve adopts the unique nearest ancestor
+        itself — root federates, a scoped path resolves scoped — in ONE
+        call, no agent-side merge-base."""
+        skill, _ = await self._setup(client, stub_server, tmp_path)
+        co = tmp_path / "fork-history"
+        co.mkdir()
+        def g(*a):
+            subprocess.run(["git", "-C", str(co), "-c", "user.email=t@t",
+                            "-c", "user.name=t", *a],
+                           check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", "-b", "dev_line_8", str(co)],
+                       check=True, capture_output=True)
+        g("remote", "add", "origin", _ORIGIN)
+        (co / "svc_repo").mkdir()
+        (co / "common").mkdir()
+        g("commit", "--allow-empty", "-m", "base")
+        g("checkout", "-q", "-b", "fix/ticket-1234")   # personal branch
+        g("commit", "--allow-empty", "-m", "wip")
+        r = _sh_at(skill, home, co, "resolve")
+        assert "verdict=federated" in r.stdout
+        assert "unique nearest ancestor" in r.stdout
+        r2 = _sh_at(skill, home, co / "svc_repo", "resolve")
+        assert "verdict=resolved" in r2.stdout
+        assert f"KEY {K_SCOPED}" in r2.stdout
