@@ -1497,3 +1497,33 @@ class TestResolveSubcommand:
         r2 = _sh_at(skill, home, co / "svc_repo", "resolve")
         assert "verdict=resolved" in r2.stdout
         assert f"KEY {K_SCOPED}" in r2.stdout
+
+    async def test_bindings_file_is_capped(
+            self, client, stub_server, tmp_path, home):
+        """bindings.json must not grow forever: a pipeline that opens a
+        worktree per ticket writes one branch-map entry per branch, and the
+        whole file is parsed on every resolve. Old entries fall off; the
+        identity records survive a flood of branch entries."""
+        skill, repo = await self._setup(client, stub_server, tmp_path)
+        # Seed identity records via a normal resolve.
+        _sh_at(skill, home, repo / "svc_repo", "resolve")
+        bfile = skill / ".prelude-state" / "bindings.json"
+        seeded = json.loads(bfile.read_text())
+        ident = [k for k in seeded if not k.startswith("branch-map\x00")]
+        assert ident, seeded
+        # Flood with 260 branch-map entries.
+        d = dict(seeded)
+        for i in range(260):
+            d[f"branch-map\x00acme\x00monorepo\x00fix/t-{i}"] = "dev_line_8"
+        bfile.write_text(json.dumps(d))
+        # One more write through the script triggers the cap.
+        _sh_at(skill, home, repo / "svc_repo", "resolve")
+        after = json.loads(bfile.read_text())
+        maps = [k for k in after if k.startswith("branch-map\x00")]
+        assert len(maps) <= 200, len(maps)
+        # The newest survived, the oldest were evicted...
+        assert "branch-map\x00acme\x00monorepo\x00fix/t-259" in after
+        assert "branch-map\x00acme\x00monorepo\x00fix/t-0" not in after
+        # ...and identity records were never evicted by the flood.
+        for k in ident:
+            assert k in after, k

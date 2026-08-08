@@ -898,7 +898,19 @@ for _ in range(2):
             d = {}
     except Exception:
         d = {}
+    d.pop(k, None)          # re-insert at the end = most recently written
     d[k] = key
+    # Bounded growth: one branch-map entry accumulates per branch ever
+    # seen (a pipeline that opens a worktree per ticket adds one forever),
+    # and the whole file is parsed on EVERY resolve. Keep the most recently
+    # written entries of each class; dicts preserve insertion order, so
+    # re-inserting a key moves it to the end = least-recently-written falls
+    # off the front. Identity->key and branch-map are capped separately so
+    # a flood of branches can never evict the offline identity records.
+    for pref, cap in ((True, 200), (False, 200)):
+        ks = [x for x in d if x.startswith("branch-map\x00") is pref]
+        for old in ks[:-cap]:
+            del d[old]
     tmp = path + ".tmp.%d" % os.getpid()
     with open(tmp, "w") as f:
         json.dump(d, f, indent=2)
@@ -2143,6 +2155,20 @@ except ValueError:
     cache_cap = 5
 
 
+def _cap_entries(d):
+    """Bounded growth: a branch-map entry accumulates per branch ever seen
+    (a pipeline opening a worktree per ticket adds one forever), and the
+    whole file is parsed on EVERY resolve. Keep the most recently written
+    entries; dicts preserve insertion order, so a re-inserted key moves to
+    the end and the least-recently-written falls off the front.
+    Identity->key and branch-map are capped SEPARATELY so a flood of
+    branches can never evict the offline identity records."""
+    for is_map, cap in ((True, 200), (False, 200)):
+        ks = [x for x in d if x.startswith("branch-map\x00") is is_map]
+        for old in ks[:-cap]:
+            del d[old]
+
+
 def record_binding(owner, repo, entry):
     """Persist derived-identity -> key so the OFFLINE path can answer the
     same checkout later. Keyed WITHOUT repo_type: the client cannot derive
@@ -2185,7 +2211,9 @@ def record_binding(owner, repo, entry):
                     d = {}
             except Exception:
                 d = {}
+            d.pop(k, None)      # re-insert at the end (see _cap below)
             d[k] = entry["key"]
+            _cap_entries(d)
             tmp = bindings_file + ".tmp.%d" % os.getpid()
             with open(tmp, "w") as f:
                 json.dump(d, f, indent=2)
@@ -2356,7 +2384,9 @@ def _map_save(b, eff):
                 d = {}
         except Exception:
             d = {}
+        d.pop(_map_key(b), None)
         d[_map_key(b)] = eff
+        _cap_entries(d)
         tmp = bindings_file + ".map.%d" % os.getpid()
         with open(tmp, "w") as f:
             json.dump(d, f, indent=2)
