@@ -215,7 +215,7 @@ def _bash_source_paths(cmd: str) -> tuple[list[str], bool, bool]:
                 if name_part in _VALUED_LONG.get(head, set()):
                     if "=" not in tok:
                         skip_next = True   # value in the NEXT token
-                    if head == "sed" and name_part in ("--expression", "--file"):
+                    if head in ("sed", "awk") and name_part in ("--expression", "--file"):
                         script_dropped = True
                 continue
             if tok.startswith("-") and len(tok) > 1:
@@ -230,11 +230,15 @@ def _bash_source_paths(cmd: str) -> tuple[list[str], bool, bool]:
             if not script_dropped:
                 script_dropped = True  # sed/awk program (bare or quoted)
                 continue
-            # Remaining tokens are read operands. Wiki-page operands belong
-            # to the page-read accounting (skip entirely); a $VAR operand is
-            # unresolvable unless it is a known wiki-dir variable; a pure
-            # integer is a stray count, never a file.
-            if "/pages/" in tok:
+            # Remaining tokens are read operands. WIKI-page operands belong
+            # to the page-read accounting — but only actual wiki shapes
+            # (skill pages dir, or an .md under a pages/ dir, mirroring
+            # _PAGE_PATH_RE); a source dir literally named pages/
+            # (src/pages/Foo.java) is a normal source read. A $VAR operand
+            # is unresolvable unless it is a known wiki-dir variable; a
+            # pure integer is a stray count, never a file.
+            if "/skills/prelude/pages/" in tok or (
+                    "/pages/" in tok and tok.endswith(".md")):
                 continue
             if "$" in tok:
                 var = re.match(r"^\$\{?(\w+)\}?", tok)

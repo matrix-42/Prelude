@@ -184,6 +184,20 @@ class TestBashAttribution:
         assert r["source_attribution"] == "full"
         assert r["wiki_pages_read_observed"] == ["gui/p.md"]
 
+    def test_source_dir_named_pages_still_counts(self, tmp_path):
+        t = _trace(tmp_path, [
+            {"type": "tool_use", "id": "t1", "name": "Bash",
+             "input": {"command": "cat src/pages/Foo.java"}}])
+        r = trace_metrics.extract(t)
+        assert r["source_files_read"] == ["src/pages/Foo.java"]
+
+    def test_awk_long_file_option_keeps_input(self, tmp_path):
+        t = _trace(tmp_path, [
+            {"type": "tool_use", "id": "t1", "name": "Bash",
+             "input": {"command": "awk --file=prog.awk src/App.java"}}])
+        r = trace_metrics.extract(t)
+        assert r["source_files_read"] == ["src/App.java"]
+
     def test_failed_read_does_not_count(self, tmp_path):
         t = _trace(
             tmp_path,
