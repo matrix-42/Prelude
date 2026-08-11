@@ -526,3 +526,100 @@ ANALYZERS["activation"] = (activation_report, render_markdown)
 ANALYZERS["diversity"] = (activation_report, render_markdown)  # same shape: activation metrics over a phrasing bank
 ANALYZERS["effectiveness"] = (effectiveness_report, render_effectiveness)
 ANALYZERS["differential"] = (differential_report, render_differential)
+
+
+# ---------------------------------------------------------------------------
+# Generic arm-vs-arm paired contrast (A/B wiki variants) — exp/1 plumbing.
+# differential_report stays fixed to skill/noskill; this contrast takes ANY
+# two arm names, pairs by (qid, rep), and quantifies uncertainty with a
+# cluster bootstrap over QUESTIONS (reps stay nested in their question, so
+# repetitions never masquerade as independent tasks).
+# ---------------------------------------------------------------------------
+
+def cluster_bootstrap_ci(deltas_by_qid: dict[str, list[float]],
+                         n_boot: int = 10000, alpha: float = 0.10,
+                         seed: int = 42) -> Optional[dict[str, Any]]:
+    """Two-sided (1-alpha) percentile CI for the mean paired delta.
+
+    Resamples QUESTIONS with replacement; a resampled question contributes
+    all of its per-rep deltas. Deterministic under `seed`.
+    """
+    import random
+    clusters = [v for v in deltas_by_qid.values() if v]
+    if not clusters:
+        return None
+    rng = random.Random(seed)
+    stats: list[float] = []
+    for _ in range(n_boot):
+        sample = [clusters[rng.randrange(len(clusters))] for _ in clusters]
+        flat = [d for cl in sample for d in cl]
+        stats.append(sum(flat) / len(flat))
+    stats.sort()
+    lo = stats[int((alpha / 2) * n_boot)]
+    hi = stats[min(n_boot - 1, int((1 - alpha / 2) * n_boot))]
+    flat_all = [d for cl in clusters for d in cl]
+    return {"mean": round(sum(flat_all) / len(flat_all), 4),
+            "ci_lo": round(lo, 4), "ci_hi": round(hi, 4),
+            "alpha": alpha, "n_boot": n_boot,
+            "n_questions": len(clusters), "n_pairs": len(flat_all),
+            "seed": seed}
+
+
+def _metric_value(rec: dict, metric: str) -> Optional[float]:
+    if metric == "src_reads":
+        return float(_src_reads(rec))
+    if metric == "wiki_pages":
+        return float(len(rec.get("wiki_pages_read_observed", [])))
+    if metric == "output_tokens":
+        u = rec.get("usage") or {}
+        v = u.get("output_tokens")
+        return float(v) if v is not None else None
+    v = rec.get(metric)
+    return float(v) if v is not None else None
+
+
+AB_METRICS = ("src_reads", "duration_seconds", "answer_chars",
+              "wiki_pages", "output_tokens")
+
+
+def ab_contrast_report(run_dir: str, arm_a: str, arm_b: str,
+                       metrics: tuple = AB_METRICS,
+                       seed: int = 42) -> dict[str, Any]:
+    """Paired contrast of two arbitrarily named arms over the SAME
+    (qid, rep) cells. Deltas are B − A. Answer quality (ANSWER_OK) joins
+    via the external dual-judge overlay exactly as in differential runs —
+    this report carries the mechanical metrics plus per-cell pairing so the
+    overlay can reuse it. Cells with source_attribution == 'partial' are
+    EXCLUDED from source-level metrics only (src_reads), never from the
+    others."""
+    recs = [r for r in load_records(run_dir) if r.get("status") == "ok"]
+    idx: dict[str, dict] = {arm_a: {}, arm_b: {}}
+    for r in recs:
+        arm = r["cell"].get("arm")
+        if arm in idx:
+            idx[arm][(r["cell"]["qid"], r["cell"]["rep"])] = r
+    paired = sorted(set(idx[arm_a]) & set(idx[arm_b]))
+    unpaired = sorted(set(idx[arm_a]) ^ set(idx[arm_b]))
+    out: dict[str, Any] = {
+        "arm_a": arm_a, "arm_b": arm_b, "n_pairs": len(paired),
+        "unpaired": [list(k) for k in unpaired], "metrics": {}, "seed": seed,
+    }
+    for metric in metrics:
+        deltas_by_qid: dict[str, list[float]] = {}
+        excluded = 0
+        for (qid, rep) in paired:
+            ra, rb = idx[arm_a][(qid, rep)], idx[arm_b][(qid, rep)]
+            if metric == "src_reads" and (
+                    ra.get("source_attribution") == "partial"
+                    or rb.get("source_attribution") == "partial"):
+                excluded += 1
+                continue
+            va, vb = _metric_value(ra, metric), _metric_value(rb, metric)
+            if va is None or vb is None:
+                continue
+            deltas_by_qid.setdefault(qid, []).append(vb - va)
+        out["metrics"][metric] = {
+            "ci": cluster_bootstrap_ci(deltas_by_qid, seed=seed),
+            "excluded_partial_attribution": excluded,
+        }
+    return out

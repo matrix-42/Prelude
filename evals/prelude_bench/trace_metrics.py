@@ -145,6 +145,47 @@ def _use_report_pages(cmd: str, wiki_key: Optional[str]) -> list[tuple[str, bool
     return out
 
 
+# Reader commands whose file arguments count as SOURCE content reads when the
+# command is not a wiki-page read. Mirrors _READER_HEADS conservatism: search
+# commands (grep/rg/find) are searches, not content reads.
+_SRC_READ_HEADS = ("cat", "head", "tail", "sed", "awk", "less", "more")
+_SRC_PATH_RE = re.compile(r"(?<![\w=])(?:~|\$\w+|\.{0,2})?/?[\w.$~{}-]+(?:/[\w.$~{}-]+)+")
+
+
+def _bash_source_paths(cmd: str) -> list[str]:
+    """File paths whose CONTENT a shell command reads (source files, not wiki
+    pages). Conservative: only reader-command segments contribute; flags and
+    non-path tokens are skipped. An empty result for a command that clearly
+    reads something means the read is UNATTRIBUTABLE (caller marks it)."""
+    out: list[str] = []
+    for seg in re.split(r"[|;&]", cmd):
+        head = seg.strip().split(" ", 1)[0].rsplit("/", 1)[-1]
+        if head not in _SRC_READ_HEADS:
+            continue
+        for m in _SRC_PATH_RE.finditer(seg):
+            tok = m.group(0)
+            if tok.startswith("-") or "/pages/" in tok:
+                continue
+            out.append(tok)
+    return sorted(set(out))
+
+
+def _result_match_paths(text: str, cap: int = 50) -> list[str]:
+    """Matched file paths from a Grep/Glob tool_result body (newline-separated
+    absolute/relative paths; grep content mode yields `path:line:...`)."""
+    paths: list[str] = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith(("Found ", "No files", "No matches")):
+            continue
+        cand = line.split(":", 1)[0] if ":" in line[:200] else line
+        if "/" in cand and " " not in cand:
+            paths.append(cand)
+        if len(paths) >= cap:
+            break
+    return paths
+
+
 def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
     skill_invoked = False
     activation_signal = None   # "skill_tool" (native) or "prelude_sh" (body exec)
@@ -171,6 +212,7 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
     pending_read: dict[str, tuple] = {} # tool_use_id -> (rel, is_faq, is_wiki)
     pending_cat: dict[str, list] = {}   # tool_use_id -> [(rel, is_faq)]  cat/head reads
     pending_use: dict[str, list] = {}   # tool_use_id -> [(rel, is_faq)]  use --page reports
+    pending_search: dict[str, dict] = {}  # tool_use_id -> its event dict (Grep/Glob)
     failed_results: set[str] = set()
     events: list[dict] = []             # ordered ledger: {t, kind, ref, id}
     # CR-201: stream fragments share message.id — group by it so turns,
@@ -259,8 +301,17 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
                         elif sub is None and re.search(
                                 r"\b(find|grep|rg|ls|wc|head|cat|sed|awk)\b", cmd) \
                                 and "/pages/" not in cmd:
-                            events.append({"t": assistant_turns, "kind": "source_read",
-                                           "ref": "bash", "id": tuid})
+                            _ev = {"t": assistant_turns, "kind": "source_read",
+                                   "ref": "bash", "tool": "bash", "id": tuid}
+                            _paths = _bash_source_paths(cmd)
+                            if _paths:
+                                _ev["paths"] = _paths
+                            else:
+                                # A read happened but its target cannot be
+                                # parsed from the command — source-level
+                                # metrics must exclude this cell.
+                                _ev["unattributed"] = True
+                            events.append(_ev)
                     elif name == "Read":
                         fp = inp.get("file_path") or ""
                         if "/skills/prelude/pages/" in fp:
@@ -277,17 +328,46 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
                         else:
                             pending_read[tuid] = ("", False, False)
                             events.append({"t": assistant_turns, "kind": "source_read",
-                                           "ref": "Read", "id": tuid})
+                                           "ref": "Read", "tool": "Read",
+                                           "path": fp, "id": tuid})
                     elif name in ("Grep", "Glob"):
-                        events.append({"t": assistant_turns, "kind": "source_read",
-                                       "ref": name, "id": tuid})
+                        # kind stays "source_read" — changing it would change
+                        # the src_reads metric semantics (methodology bump).
+                        # The `tool` field lets new analyzers separate
+                        # searches from content reads.
+                        _ev = {"t": assistant_turns, "kind": "source_read",
+                               "ref": name, "tool": name,
+                               "query": inp.get("pattern") or inp.get("query") or "",
+                               "id": tuid}
+                        events.append(_ev)
+                        pending_search[tuid] = _ev
             elif t == "user":
                 msg = ev.get("message") or {}
                 content = msg.get("content")
                 if isinstance(content, list):
                     for blk in content:
-                        if blk.get("type") == "tool_result" and blk.get("is_error"):
-                            failed_results.add(blk.get("tool_use_id") or "")
+                        if blk.get("type") != "tool_result":
+                            continue
+                        _rtuid = blk.get("tool_use_id") or ""
+                        if blk.get("is_error"):
+                            failed_results.add(_rtuid)
+                            continue
+                        # Correlate Grep/Glob results back to their event so
+                        # source-level metrics can see MATCHED paths, not
+                        # just the query.
+                        if _rtuid in pending_search:
+                            _rc = blk.get("content")
+                            if isinstance(_rc, list):
+                                _text = "\n".join(
+                                    b.get("text", "") for b in _rc
+                                    if isinstance(b, dict) and b.get("type") == "text")
+                            else:
+                                _text = _rc if isinstance(_rc, str) else ""
+                            _mp = _result_match_paths(_text)
+                            _sev = pending_search[_rtuid]
+                            _sev["match_count"] = len(_mp)
+                            if _mp:
+                                _sev["matches"] = _mp
             elif t == "result":
                 saw_result = True
                 result_subtype = ev.get("subtype")
@@ -342,6 +422,21 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
     # settle event success against correlated tool results
     for e in events:
         e["ok"] = e.pop("id", "") not in failed_results
+    # Source-level rollups (P0-7): the resolved files whose CONTENT was read
+    # (Read tool + parseable shell reads), and whether every content read was
+    # attributable. One unattributed read → "partial": source-level retrieval
+    # metrics must exclude this cell; task-level metrics remain valid.
+    source_files_read: set = set()
+    source_attribution = "full"
+    for e in events:
+        if e.get("kind") != "source_read" or not e.get("ok"):
+            continue
+        if e.get("path"):
+            source_files_read.add(e["path"])
+        for p in e.get("paths", []):
+            source_files_read.add(p)
+        if e.get("unattributed"):
+            source_attribution = "partial"
     # final answer: the result event is authoritative; else the last
     # assistant message's text blocks (concatenated, not overwritten).
     assistant_turns = len(seen_mids)
@@ -389,6 +484,8 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
         "wiki_consulted": bool(observed or reported),
         "consult_via": consult_via,
         "source_reads": source_reads,
+        "source_files_read": sorted(source_files_read),
+        "source_attribution": source_attribution,
         "num_tool_calls": n_tools,
         "events": events,
         "model_resolved": model,
