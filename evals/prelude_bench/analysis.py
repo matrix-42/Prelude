@@ -703,3 +703,44 @@ def ab_contrast_report(run_dir: str, arm_a: str, arm_b: str,
         "skipped_zero_baseline": skipped_zero,
     }
     return out
+
+
+def quality_contrast_report(run_dir: str, arm_a: str, arm_b: str,
+                            seed: int = 42) -> dict[str, Any]:
+    """ANSWER_OK paired contrast over dual-judge consensus values.
+
+    Pairs (qid, rep) cells present in BOTH arms whose consensus is decided
+    (both judges agree, or a reconciliation exists); disagreement cells are
+    counted, never averaged in. Delta unit = PERCENTAGE POINTS (B − A), so
+    the frozen ±20-pt screen reads directly off the CI.
+    """
+    from .judging import answer_ok_value, load_judgments
+    if arm_a == arm_b:
+        raise ValueError("identical arms")
+    judged = load_judgments(run_dir)
+    vals: dict[str, dict[tuple, float]] = {arm_a: {}, arm_b: {}}
+    undecided: list[list] = []
+    single_judge = 0
+    for (qid, rep, arm), by_judge in judged.items():
+        if arm not in vals:
+            continue
+        v = answer_ok_value(by_judge)
+        if v is None:
+            undecided.append([qid, rep, arm])
+            continue
+        if len(by_judge) < 2:
+            single_judge += 1
+        vals[arm][(qid, rep)] = v
+    paired = sorted(set(vals[arm_a]) & set(vals[arm_b]))
+    deltas_by_qid: dict[str, list[float]] = {}
+    for (qid, rep) in paired:
+        deltas_by_qid.setdefault(qid, []).append(
+            (vals[arm_b][(qid, rep)] - vals[arm_a][(qid, rep)]) * 100.0)
+    rates = {a: (round(100.0 * sum(vals[a].values()) / len(vals[a]), 1)
+                 if vals[a] else None) for a in (arm_a, arm_b)}
+    return {"arm_a": arm_a, "arm_b": arm_b,
+            "n_pairs": len(paired),
+            "answer_ok_rate": rates,
+            "delta_pp_ci": cluster_bootstrap_ci(deltas_by_qid, seed=seed),
+            "undecided_cells": undecided,
+            "single_judge_cells": single_judge}
