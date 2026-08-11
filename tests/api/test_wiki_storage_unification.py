@@ -411,3 +411,82 @@ class TestRevisedMarkerReason:
         )
         with open(self._marker_path("page-2"), encoding="utf-8") as f:
             assert f.read() == "skipped:no-neighbors"
+
+
+# ---------------------------------------------------------------------------
+# search_pages — must cover module page dirs, not just root pages/
+# ---------------------------------------------------------------------------
+
+class TestSearchPages:
+    """search_pages walks root pages/ AND every modules/<m>/pages/ dir.
+
+    IDs follow the read_page conventions (bare stem for root pages,
+    `<module>__<stem>` for module pages) so every result is directly
+    openable via the page endpoint. Synthetic modules (prelude-faq) stay
+    searchable — search is part of the serving layer.
+    """
+
+    def _build_wiki(self) -> str:
+        sd = _storage_dir()
+        root_pages = os.path.join(sd, "pages")
+        os.makedirs(root_pages, exist_ok=True)
+        with open(os.path.join(root_pages, "architecture-overview.md"), "w",
+                  encoding="utf-8") as f:
+            f.write("# Architecture Overview\n\nRadiusService handles auth.\n")
+
+        mod_pages = os.path.join(sd, "modules", "webservice", "pages")
+        os.makedirs(mod_pages, exist_ok=True)
+        with open(os.path.join(mod_pages, "page-1.md"), "w", encoding="utf-8") as f:
+            f.write(
+                "<details>\n<summary>Source Files</summary>\n\n"
+                "- `RadiusConfig.java`\n</details>\n\n"
+                "# RADIUS Config\n\n"
+                "RadiusService parses configs. RadiusService validates. "
+                "RadiusService persists.\n"
+            )
+
+        faq_pages = os.path.join(sd, "modules", "prelude-faq", "pages")
+        os.makedirs(faq_pages, exist_ok=True)
+        with open(os.path.join(faq_pages, "how-radius.md"), "w", encoding="utf-8") as f:
+            f.write("# How RADIUS auth works\n\nRadiusService overview.\n")
+        return sd
+
+    def _search(self, query: str = "RadiusService"):
+        return wiki_storage.search_pages(
+            OWNER, REPO, REPO_TYPE, LANG, query, branch=BRANCH)
+
+    def test_module_pages_are_searched(self):
+        self._build_wiki()
+        ids = {r["page_id"] for r in self._search()}
+        assert "webservice__page-1" in ids
+        assert "prelude-faq__how-radius" in ids
+
+    def test_root_page_keeps_bare_id(self):
+        self._build_wiki()
+        ids = {r["page_id"] for r in self._search()}
+        assert "architecture-overview" in ids
+
+    def test_results_sorted_by_match_count(self):
+        self._build_wiki()
+        results = self._search()
+        assert results[0]["page_id"] == "webservice__page-1"
+        assert results[0]["match_count"] == 3
+
+    def test_every_result_id_resolves_via_read_page(self):
+        self._build_wiki()
+        for r in self._search():
+            content = wiki_storage.read_page(
+                OWNER, REPO, REPO_TYPE, LANG, r["page_id"], BRANCH)
+            assert content, f"unresolvable page_id: {r['page_id']}"
+
+    def test_module_hits_survive_missing_root_pages_dir(self):
+        sd = self._build_wiki()
+        import shutil
+        shutil.rmtree(os.path.join(sd, "pages"))
+        ids = {r["page_id"] for r in self._search()}
+        assert "webservice__page-1" in ids
+
+    def test_title_falls_back_to_page_h1(self):
+        self._build_wiki()
+        by_id = {r["page_id"]: r for r in self._search()}
+        assert by_id["webservice__page-1"]["title"] == "RADIUS Config"

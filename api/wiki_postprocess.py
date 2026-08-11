@@ -117,6 +117,81 @@ _BAD_SUMMARY_PREFIXES = (
 )
 
 
+def _iter_prose_lines(page_md: str):
+    """Yield the clean prose lines AFTER the main `# Heading`.
+
+    Skips frontmatter (`<details>…</details>` source-file disclosures),
+    structural markup (headings, blockquotes, tables, fences, bullets),
+    and LLM-narration prefixes. This is the shared filter behind the
+    1-line summary and the multi-line digest.
+    """
+    past_heading = False
+    skip_details = False
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for raw in page_md.split("\n"):
+        line = raw.strip()
+        if not line:
+            continue
+
+        # Elide <details>...</details> blocks (the source-files disclosure).
+        if line.startswith("<details"):
+            skip_details = True
+            continue
+        if skip_details:
+            if "</details>" in line:
+                skip_details = False
+            continue
+
+        # Elide fenced blocks (``` / ~~~) INCLUDING their bodies — Mermaid
+        # diagrams and code samples are not prose. Fence state must be
+        # tracked before the heading check: code comments look like `# x`.
+        # CommonMark rules: a fence delimiter allows AT MOST three leading
+        # spaces (match the RAW line — deeper indentation is content); a
+        # closer must be the same fence character, run length >= the
+        # opener, and nothing else on the line. A shorter run or the other
+        # marker inside a fence is content, not a closer.
+        if not in_fence:
+            m = re.match(r"^ {0,3}(`{3,}|~{3,})", raw)
+            if m:
+                in_fence = True
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                continue
+        else:
+            m = re.match(r"^ {0,3}(`{3,}|~{3,})\s*$", raw)
+            if m and m.group(1)[0] == fence_char and len(m.group(1)) >= fence_len:
+                in_fence = False
+            continue
+
+        # Indented code blocks (4+ leading spaces) are content, not prose —
+        # this also catches over-indented fence markers, which CommonMark
+        # treats as code.
+        if raw.startswith("    "):
+            continue
+
+        # Track when we cross the main `# Heading`. Content before it is
+        # usually LLM chatter.
+        if line.startswith("# ") and not past_heading:
+            past_heading = True
+            continue
+
+        # Skip structural markers.
+        if (line.startswith("#") or line.startswith(">") or line.startswith("|")
+                or line.startswith("<") or line.startswith("- ")
+                or line.startswith("---")):
+            continue
+
+        # Skip known narration prefixes.
+        low = line.lower()
+        if any(low.startswith(p) for p in _BAD_SUMMARY_PREFIXES):
+            continue
+
+        if past_heading:
+            yield line
+
+
 def _extract_page_summary(page_md: str, desc_fallback: str = "") -> str:
     """Pick a sensible 1-line summary from a page's markdown.
 
@@ -130,44 +205,34 @@ def _extract_page_summary(page_md: str, desc_fallback: str = "") -> str:
     if not page_md:
         return desc_fallback
 
-    lines = page_md.split("\n")
-    past_heading = False
-    skip_details = False
-    for raw in lines:
-        line = raw.strip()
-        if not line:
-            continue
-
-        # Track when we cross the main `# Heading`. Content before it is
-        # usually LLM chatter.
-        if line.startswith("# ") and not past_heading:
-            past_heading = True
-            continue
-
-        # Elide <details>...</details> blocks (the source-files disclosure).
-        if line.startswith("<details"):
-            skip_details = True
-            continue
-        if skip_details:
-            if "</details>" in line:
-                skip_details = False
-            continue
-
-        # Skip structural markers.
-        if (line.startswith("#") or line.startswith(">") or line.startswith("|")
-                or line.startswith("```") or line.startswith("<") or line.startswith("- ")
-                or line.startswith("---")):
-            continue
-
-        # Skip known narration prefixes.
-        low = line.lower()
-        if any(low.startswith(p) for p in _BAD_SUMMARY_PREFIXES):
-            continue
-
-        if past_heading:
-            return line[:180].rstrip() + ("…" if len(line) > 180 else "")
+    for line in _iter_prose_lines(page_md):
+        return line[:180].rstrip() + ("…" if len(line) > 180 else "")
 
     return desc_fallback
+
+
+def extract_page_digest(page_md: str, max_chars: int = 500) -> str:
+    """Multi-line semantic digest of a page, for synthesis-prompt inputs.
+
+    Joins the page's clean prose lines (same filter as the 1-line summary)
+    up to `max_chars`. Head-slicing a page yields its `<details>` source-file
+    list rather than a summary — this is the correct way to feed a page's
+    substance to a downstream prompt. Returns '' when the page contains no
+    usable prose; the caller chooses its own fallback.
+    """
+    if not page_md:
+        return ""
+
+    out = ""
+    for line in _iter_prose_lines(page_md):
+        candidate = f"{out} {line}".strip()
+        if len(candidate) > max_chars:
+            # A single overlong first line still yields a truncated digest.
+            if not out:
+                out = line[:max_chars].rstrip() + "…"
+            break
+        out = candidate
+    return out
 
 
 def generate_index_page(
