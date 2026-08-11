@@ -1122,11 +1122,18 @@ async def generate_cross_references(
             return True
         return False
 
+    from api.wiki_postprocess import extract_page_digest
+
+    # Semantic digest per page — a head slice would return the page's
+    # leading <details> source-file list, not its substance.
     page_summaries = []
     for pid, ps in job.pages.items():
         if ps.status == "completed" and ps.content:
-            summary = ps.content[:500].replace('\n', ' ')
-            page_summaries.append(f"- **{ps.title}**: {summary}...")
+            digest = extract_page_digest(ps.content, max_chars=500)
+            if digest:
+                page_summaries.append(f"- **{ps.title}**: {digest}")
+            else:
+                page_summaries.append(f"- **{ps.title}**")
 
     # Build catalog text for prompts
     catalog_text = ""
@@ -1349,14 +1356,15 @@ async def _generate_data_aggregation_page(
     for pid, ps in job.pages.items():
         if ps.status != "completed" or not ps.content:
             continue
-        # Use first 400 chars after any "data model" heading, else first 300 chars
+        # Use text anchored at a "data model" heading when present; otherwise
+        # a semantic digest (a head slice would be the <details> file list).
         content = ps.content
         marker_idx = content.lower().find("data model")
         if marker_idx > 0:
-            snippet = content[marker_idx:marker_idx + 800]
+            snippet = content[marker_idx:marker_idx + 800].replace("\n", " ")[:400]
         else:
-            snippet = content[:400]
-        snippet = snippet.replace("\n", " ")[:400]
+            from api.wiki_postprocess import extract_page_digest
+            snippet = extract_page_digest(content, max_chars=400)
         entity_index_lines.append(f"- {ps.title}: {snippet}...")
     entity_index = "\n".join(entity_index_lines)
 

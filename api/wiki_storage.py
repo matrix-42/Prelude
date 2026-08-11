@@ -1380,45 +1380,66 @@ def search_pages(
     Phase 3/4: branch-aware when `branch` is provided. `subfolder` (default '')
     scopes the identity dir.
     """
-    # Branch-aware path resolution. The pages dir lives at storage/pages but
-    # multi-module wikis store under storage/modules/<m>/pages; search needs
-    # both. We point storage_dir at the branch-aware root and walk from there.
     storage_dir = get_storage_dir(owner, repo, repo_type, language, branch, subfolder)
-    pages_dir = os.path.join(storage_dir, "pages")
-    if not os.path.isdir(pages_dir):
-        return []
 
     manifest = read_manifest(owner, repo, repo_type, language, branch, subfolder) or {}
     structure_pages = {p["id"]: p for p in manifest.get("wiki_structure", {}).get("pages", [])}
 
+    # Search targets: repo-level pages/ (bare stems — read_page resolves them
+    # via its bare-ID fallback) plus every modules/<m>/pages/ dir (namespaced
+    # <module>__<stem> IDs, same convention as read_manifest/read_page).
+    # Synthetic modules (e.g. prelude-faq) stay searchable: search belongs to
+    # the serving layer, which deliberately ships them to skills.
+    scan_dirs = []  # (dir_path, id_prefix)
+    pages_dir = os.path.join(storage_dir, "pages")
+    if os.path.isdir(pages_dir):
+        scan_dirs.append((pages_dir, ""))
+    modules_dir = os.path.join(storage_dir, "modules")
+    if os.path.isdir(modules_dir):
+        for mod in sorted(os.listdir(modules_dir)):
+            mod_pages = os.path.join(modules_dir, mod, "pages")
+            if os.path.isdir(mod_pages):
+                scan_dirs.append((mod_pages, f"{mod}__"))
+
     query_lower = query.lower()
     results = []
 
-    for fname in os.listdir(pages_dir):
-        if not fname.endswith('.md'):
-            continue
-        page_id = os.path.splitext(fname)[0]
-        try:
-            with open(os.path.join(pages_dir, fname), 'r', encoding='utf-8') as f:
-                content = f.read()
-            content_lower = content.lower()
-            count = content_lower.count(query_lower)
-            if count == 0:
+    for dir_path, id_prefix in scan_dirs:
+        for fname in sorted(os.listdir(dir_path)):
+            if not fname.endswith('.md'):
                 continue
-            # Find the first occurrence and grab a snippet
-            idx = content_lower.find(query_lower)
-            start = max(0, idx - 80)
-            end = min(len(content), idx + len(query) + 80)
-            snippet = content[start:end].replace('\n', ' ')
-            page_info = structure_pages.get(page_id, {})
-            results.append({
-                "page_id": page_id,
-                "title": page_info.get("title", page_id),
-                "match_count": count,
-                "snippet": f"...{snippet}...",
-            })
-        except Exception as e:
-            logger.warning(f"Failed to search {fname}: {e}")
+            stem = os.path.splitext(fname)[0]
+            page_id = f"{id_prefix}{stem}"
+            fp = os.path.join(dir_path, fname)
+            try:
+                with open(fp, 'r', encoding='utf-8') as f:
+                    content = f.read()
+                content_lower = content.lower()
+                count = content_lower.count(query_lower)
+                if count == 0:
+                    continue
+                # Find the first occurrence and grab a snippet
+                idx = content_lower.find(query_lower)
+                start = max(0, idx - 80)
+                end = min(len(content), idx + len(query) + 80)
+                snippet = content[start:end].replace('\n', ' ')
+                # The page's own H1 is the authoritative display title —
+                # read_manifest synthesizes stem-derived titles for root
+                # pages, which would otherwise mask the real heading.
+                # (Manifest keys repo-level pages as __repo__<stem>; search
+                # emits them bare, so try both key forms.)
+                page_info = (structure_pages.get(page_id)
+                             or structure_pages.get(f"__repo__{page_id}") or {})
+                title = (_extract_h1(fp) or page_info.get("title")
+                         or stem.replace("-", " ").title())
+                results.append({
+                    "page_id": page_id,
+                    "title": title,
+                    "match_count": count,
+                    "snippet": f"...{snippet}...",
+                })
+            except Exception as e:
+                logger.warning(f"Failed to search {fname}: {e}")
 
     results.sort(key=lambda r: r["match_count"], reverse=True)
     return results[:max_results]
