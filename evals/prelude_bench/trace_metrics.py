@@ -164,11 +164,22 @@ def _bash_source_paths(cmd: str) -> tuple[list[str], bool, bool]:
     operand is unresolvable — reported via the third flag, never emitted as a
     literal path. Search-only commands yield (no paths, False, False): a
     search is not a content read and must not poison attribution."""
+    import shlex
+    # Flags that consume a VALUE operand, per reader head. Consuming a
+    # sed -e/-f or awk -f value also satisfies the program slot.
+    _VALUED_FLAGS = {"head": {"-n", "-c"}, "tail": {"-n", "-c"},
+                     "sed": {"-e", "-f"}, "awk": {"-f", "-v", "-F"}}
     paths: list[str] = []
     had_reader = False
     had_unresolved = False
     for seg in re.split(r"\|\||&&|[|;\n]", cmd):
-        toks = seg.strip().split()
+        seg = seg.strip()
+        if not seg:
+            continue
+        try:
+            toks = shlex.split(seg, posix=True)
+        except ValueError:
+            toks = seg.split()
         if not toks:
             continue
         head = toks[0].rsplit("/", 1)[-1]
@@ -191,19 +202,20 @@ def _bash_source_paths(cmd: str) -> tuple[list[str], bool, bool]:
                 continue
             if tok == "<":
                 continue  # next token is a read operand — fall through
-            if tok.startswith("-"):
-                if head == "sed" and tok in ("-e", "-f") or head == "awk" and tok == "-f":
-                    skip_next = True
-                continue
-            tok = tok.strip("'\"")
-            if not tok:
+            if tok.startswith("-") and len(tok) > 1:
+                flag = tok[:2]
+                if flag in _VALUED_FLAGS.get(head, set()) and tok == flag:
+                    skip_next = True   # value in the NEXT token
+                    if head in ("sed", "awk") and flag in ("-e", "-f"):
+                        script_dropped = True  # program consumed via flag
                 continue
             if not script_dropped:
-                script_dropped = True  # sed/awk program (quoted or bare)
+                script_dropped = True  # sed/awk program (bare or quoted)
                 continue
             # Every remaining token is a read operand: a $VAR is
             # unresolvable; anything else is taken literally (covers
-            # extensionless names like Makefile).
+            # extensionless names like Makefile and quoted paths — shlex
+            # keeps a quoted path with spaces as ONE token).
             seg_operands += 1
             if "$" in tok:
                 seg_unresolved = True
@@ -213,6 +225,20 @@ def _bash_source_paths(cmd: str) -> tuple[list[str], bool, bool]:
             had_reader = True
             had_unresolved = had_unresolved or seg_unresolved
     return sorted(set(paths)), had_reader, had_unresolved
+
+
+def _bash_has_source_search(cmd: str) -> bool:
+    """True when any pipeline segment runs a search/listing command over
+    NON-wiki targets — evaluated per segment, so a wiki-page read or a
+    prelude.sh call elsewhere in the same command cannot suppress it."""
+    for seg in re.split(r"\|\||&&|[|;\n]", cmd):
+        seg = seg.strip()
+        if not seg or "/pages/" in seg:
+            continue
+        head = seg.split(" ", 1)[0].rsplit("/", 1)[-1]
+        if head in ("find", "grep", "rg", "ls", "wc"):
+            return True
+    return False
 
 
 def _result_match_paths(text: str, cap: int = 50) -> tuple[list[str], bool]:
@@ -352,9 +378,10 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
                         # cat a wiki page AND a source file.
                         _src, _had_reader, _unres = _bash_source_paths(cmd)
                         _src = [p for p in _src if "/pages/" not in p]
-                        _searchish = (sub is None and not cats
-                                      and "/pages/" not in cmd
-                                      and re.search(r"\b(find|grep|rg|ls|wc)\b", cmd))
+                        # Per-SEGMENT search detection: a wiki read or a
+                        # prelude.sh call in the same command must not
+                        # suppress a genuine source search beside it.
+                        _searchish = _bash_has_source_search(cmd)
                         if _src:
                             _ev = {"t": assistant_turns, "kind": "source_read",
                                    "ref": "bash", "tool": "bash",
@@ -533,7 +560,7 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
                  "source": "modelUsage"}
     elif usage_flat:
         usage = {k: usage_flat.get(k) for k in
-                 ("output_tokens", "cache_read_input_tokens",
+                 ("output_tokens", "input_tokens", "cache_read_input_tokens",
                   "cache_creation_input_tokens")}
         usage["source"] = "usage"
     else:

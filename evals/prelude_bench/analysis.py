@@ -644,8 +644,10 @@ def ab_contrast_report(run_dir: str, arm_a: str, arm_b: str,
             cov["missing"] = sorted(
                 list(k) for k in (planned[arm] - seen_all[arm]))
         coverage[arm] = cov
+    # SET equality, not count equality: {planned q0} vs {ok q1} must read
+    # as incomplete even though the counts match.
     coverage_complete = (
-        all(len(idx[a]) == len(planned[a]) for a in (arm_a, arm_b))
+        all(set(idx[a]) == planned[a] for a in (arm_a, arm_b))
         if plan_known else None)
     paired = sorted(set(idx[arm_a]) & set(idx[arm_b]))
     unpaired = sorted(set(idx[arm_a]) ^ set(idx[arm_b]))

@@ -130,6 +130,32 @@ class TestBashAttribution:
         r = trace_metrics.extract(t)
         assert r["source_files_read"] == ["src/main/App.java"]
 
+    def test_flag_values_are_not_paths(self, tmp_path):
+        t = _trace(tmp_path, [
+            {"type": "tool_use", "id": "t1", "name": "Bash",
+             "input": {"command": "head -n 5 src/App.java"}}])
+        r = trace_metrics.extract(t)
+        assert r["source_files_read"] == ["src/App.java"]
+
+    def test_sed_e_flag_keeps_the_input_file(self, tmp_path):
+        t = _trace(tmp_path, [
+            {"type": "tool_use", "id": "t1", "name": "Bash",
+             "input": {"command": "sed -e s/foo/bar/ src/App.java"}}])
+        r = trace_metrics.extract(t)
+        assert r["source_files_read"] == ["src/App.java"]
+
+    def test_wiki_read_does_not_suppress_sibling_search(self, tmp_path):
+        cmd = ("cat /h/.claude/skills/prelude/pages/k/gui/p.md; "
+               "rg RadiusService src/")
+        t = _trace(tmp_path, [
+            {"type": "tool_use", "id": "t1", "name": "Bash",
+             "input": {"command": cmd}}])
+        r = trace_metrics.extract(t, wiki_key="k")
+        kinds = [(e["kind"], e.get("tool")) for e in r["events"]]
+        assert ("page_read", None) in kinds
+        assert ("source_read", "bash") in kinds
+        assert r["source_attribution"] == "full"
+
     def test_failed_read_does_not_count(self, tmp_path):
         t = _trace(
             tmp_path,
@@ -209,6 +235,14 @@ class TestAbContrast:
         # duration metric keeps all 3 pairs
         assert rep["metrics"]["duration_seconds"]["ci"]["n_pairs"] == 3
 
+    def test_coverage_compares_sets_not_counts(self, tmp_path):
+        rd = str(tmp_path)
+        _write_record(rd, "q1", 0, "A")   # ran the WRONG cell
+        _write_record(rd, "q0", 0, "B")
+        _write_plan(rd, [("q0", 0, "A"), ("q0", 0, "B")])
+        rep = ab_contrast_report(rd, "A", "B")
+        assert rep["coverage_complete"] is False
+
     def test_single_question_yields_no_inferential_ci(self, tmp_path):
         rd = str(tmp_path)
         for rep_i in range(3):
@@ -218,6 +252,19 @@ class TestAbContrast:
         ci = rep["metrics"]["duration_seconds"]["ci"]
         assert ci.get("insufficient_clusters") == 1
         assert "ci_lo" not in ci
+
+
+class TestUsageExtraction:
+    def test_flat_usage_keeps_input_tokens(self, tmp_path):
+        lines = [
+            {"type": "system", "subtype": "init", "model": "sonnet"},
+            {"type": "result", "subtype": "success", "result": "ans",
+             "usage": {"input_tokens": 100, "output_tokens": 10}},
+        ]
+        p = tmp_path / "t.jsonl"
+        p.write_text("\n".join(json.dumps(x) for x in lines))
+        r = trace_metrics.extract(str(p))
+        assert r["usage"]["input_tokens"] == 100
 
 
 class TestClusterBootstrap:
