@@ -156,6 +156,34 @@ class TestBashAttribution:
         assert ("source_read", "bash") in kinds
         assert r["source_attribution"] == "full"
 
+    def test_attached_and_long_flag_values(self, tmp_path):
+        for cmd in ("sed -es/foo/bar/ src/App.java",
+                    "head --lines 5 src/App.java",
+                    "head -n5 src/App.java"):
+            t = _trace(tmp_path, [
+                {"type": "tool_use", "id": "t1", "name": "Bash",
+                 "input": {"command": cmd}}])
+            r = trace_metrics.extract(t)
+            assert r["source_files_read"] == ["src/App.java"], cmd
+
+    def test_wiki_read_does_not_mask_unresolved_source_read(self, tmp_path):
+        cmd = ("cat /h/.claude/skills/prelude/pages/k/gui/p.md; cat $SRC")
+        t = _trace(tmp_path, [
+            {"type": "tool_use", "id": "t1", "name": "Bash",
+             "input": {"command": cmd}}])
+        r = trace_metrics.extract(t, wiki_key="k")
+        assert r["source_attribution"] == "partial"
+        assert r["wiki_pages_read_observed"] == ["gui/p.md"]
+
+    def test_wiki_var_read_stays_clean(self, tmp_path):
+        cmd = ("P=/h/.claude/skills/prelude/pages/k; cat $P/gui/p.md")
+        t = _trace(tmp_path, [
+            {"type": "tool_use", "id": "t1", "name": "Bash",
+             "input": {"command": cmd}}])
+        r = trace_metrics.extract(t, wiki_key="k")
+        assert r["source_attribution"] == "full"
+        assert r["wiki_pages_read_observed"] == ["gui/p.md"]
+
     def test_failed_read_does_not_count(self, tmp_path):
         t = _trace(
             tmp_path,

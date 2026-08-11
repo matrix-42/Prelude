@@ -165,10 +165,18 @@ def _bash_source_paths(cmd: str) -> tuple[list[str], bool, bool]:
     literal path. Search-only commands yield (no paths, False, False): a
     search is not a content read and must not poison attribution."""
     import shlex
-    # Flags that consume a VALUE operand, per reader head. Consuming a
-    # sed -e/-f or awk -f value also satisfies the program slot.
+    # Short flags that consume a VALUE operand (separate `-n 5` or attached
+    # `-n5`), per reader head. A sed -e/-f or awk -f value also satisfies
+    # the program slot. Long GNU forms are listed separately.
     _VALUED_FLAGS = {"head": {"-n", "-c"}, "tail": {"-n", "-c"},
                      "sed": {"-e", "-f"}, "awk": {"-f", "-v", "-F"}}
+    _VALUED_LONG = {"head": {"--lines", "--bytes"},
+                    "tail": {"--lines", "--bytes"},
+                    "sed": {"--expression", "--file"},
+                    "awk": {"--file"}}
+    # Wiki-page dir variables (P=…/pages/<key>): a $P operand is the wiki
+    # read that _bash_page_reads already counts, not an unresolved source.
+    wiki_vars = {v for v, _ in re.findall(r"(\w+)=([^\s;|&]*/pages/[^\s;|&]*)", cmd)}
     paths: list[str] = []
     had_reader = False
     had_unresolved = False
@@ -202,25 +210,43 @@ def _bash_source_paths(cmd: str) -> tuple[list[str], bool, bool]:
                 continue
             if tok == "<":
                 continue  # next token is a read operand — fall through
+            if tok.startswith("--"):
+                name_part = tok.split("=", 1)[0]
+                if name_part in _VALUED_LONG.get(head, set()):
+                    if "=" not in tok:
+                        skip_next = True   # value in the NEXT token
+                    if head == "sed" and name_part in ("--expression", "--file"):
+                        script_dropped = True
+                continue
             if tok.startswith("-") and len(tok) > 1:
                 flag = tok[:2]
-                if flag in _VALUED_FLAGS.get(head, set()) and tok == flag:
-                    skip_next = True   # value in the NEXT token
+                if flag in _VALUED_FLAGS.get(head, set()):
+                    if tok == flag:
+                        skip_next = True   # separate value (-n 5)
+                    # attached value (-n5, -es/foo/bar/) consumes itself
                     if head in ("sed", "awk") and flag in ("-e", "-f"):
                         script_dropped = True  # program consumed via flag
                 continue
             if not script_dropped:
                 script_dropped = True  # sed/awk program (bare or quoted)
                 continue
-            # Every remaining token is a read operand: a $VAR is
-            # unresolvable; anything else is taken literally (covers
-            # extensionless names like Makefile and quoted paths — shlex
-            # keeps a quoted path with spaces as ONE token).
-            seg_operands += 1
+            # Remaining tokens are read operands. Wiki-page operands belong
+            # to the page-read accounting (skip entirely); a $VAR operand is
+            # unresolvable unless it is a known wiki-dir variable; a pure
+            # integer is a stray count, never a file.
+            if "/pages/" in tok:
+                continue
             if "$" in tok:
+                var = re.match(r"^\$\{?(\w+)\}?", tok)
+                if var and var.group(1) in wiki_vars:
+                    continue
+                seg_operands += 1
                 seg_unresolved = True
-            else:
-                paths.append(tok)
+                continue
+            if tok.isdigit():
+                continue
+            seg_operands += 1
+            paths.append(tok)
         if seg_operands:
             had_reader = True
             had_unresolved = had_unresolved or seg_unresolved
@@ -376,8 +402,11 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
                         # Source aspects parse INDEPENDENTLY of wiki reads and
                         # lifecycle commands sharing the call: a command may
                         # cat a wiki page AND a source file.
+                        # Wiki operands and wiki-dir $VARs are excluded
+                        # INSIDE the parser, so a sibling wiki read can
+                        # never mask an unresolved SOURCE read ($SRC) in
+                        # the same command.
                         _src, _had_reader, _unres = _bash_source_paths(cmd)
-                        _src = [p for p in _src if "/pages/" not in p]
                         # Per-SEGMENT search detection: a wiki read or a
                         # prelude.sh call in the same command must not
                         # suppress a genuine source search beside it.
@@ -386,13 +415,10 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
                             _ev = {"t": assistant_turns, "kind": "source_read",
                                    "ref": "bash", "tool": "bash",
                                    "paths": _src, "id": tuid}
-                            # Wiki-var reads ($P/page.md) resolve via cats —
-                            # only an unresolved NON-wiki operand degrades
-                            # attribution.
-                            if _unres and not cats:
+                            if _unres:
                                 _ev["unattributed"] = True
                             events.append(_ev)
-                        elif _had_reader and not cats:
+                        elif _had_reader:
                             # A content reader ran but nothing attributable
                             # was parsed — source-level metrics must exclude
                             # this cell.
