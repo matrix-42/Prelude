@@ -296,6 +296,45 @@ class TestAbContrast:
         assert "ci_lo" not in ci
 
 
+class TestMergeAbRuns:
+    def _mk_run(self, base, name, arm_cells):
+        rd = os.path.join(str(base), name)
+        for (q, rep, arm) in arm_cells:
+            d = os.path.join(rd, "cells", q, f"arm-{arm}", f"r{rep}")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "record.json"), "w") as f:
+                json.dump({"status": "ok",
+                           "cell": {"qid": q, "rep": rep, "arm": arm},
+                           "usage": {"input_tokens": 10, "output_tokens": 1},
+                           "duration_seconds": 1.0, "answer_chars": 10,
+                           "source_attribution": "full", "events": [],
+                           "wiki_pages_read_observed": []}, f)
+        return rd
+
+    def test_merge_relabels_and_reconciles(self, tmp_path):
+        sys.path.insert(0, os.path.abspath(
+            os.path.join(_EVALS, "scripts")))
+        import merge_ab_runs
+        ra = self._mk_run(tmp_path, "runA",
+                          [("q0", 0, "skill"), ("q0", 0, "noskill")])
+        rb = self._mk_run(tmp_path, "runB", [("q0", 0, "skill")])
+        out = os.path.join(str(tmp_path), "merged")
+        counts = merge_ab_runs.merge(ra, "armA", rb, "armB", out)
+        assert counts == {"armA": 1, "armB": 1, "noskill": 1}
+        rep = ab_contrast_report(out, "armA", "armB")
+        assert rep["n_pairs"] == 1
+        assert rep["coverage_complete"] is True
+
+    def test_merge_refuses_same_arm_and_dirty_out(self, tmp_path):
+        ra = self._mk_run(tmp_path, "runA", [("q0", 0, "skill")])
+        sys.path.insert(0, os.path.abspath(
+            os.path.join(_EVALS, "scripts")))
+        import merge_ab_runs
+        with pytest.raises(SystemExit):
+            merge_ab_runs.merge(ra, "same", ra, "same",
+                                os.path.join(str(tmp_path), "m1"))
+
+
 class TestUsageExtraction:
     def test_flat_usage_keeps_input_tokens(self, tmp_path):
         lines = [
