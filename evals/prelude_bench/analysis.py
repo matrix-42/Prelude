@@ -526,3 +526,221 @@ ANALYZERS["activation"] = (activation_report, render_markdown)
 ANALYZERS["diversity"] = (activation_report, render_markdown)  # same shape: activation metrics over a phrasing bank
 ANALYZERS["effectiveness"] = (effectiveness_report, render_effectiveness)
 ANALYZERS["differential"] = (differential_report, render_differential)
+
+
+# ---------------------------------------------------------------------------
+# Generic arm-vs-arm paired contrast (A/B wiki variants) — exp/1 plumbing.
+# differential_report stays fixed to skill/noskill; this contrast takes ANY
+# two arm names, pairs by (qid, rep), and quantifies uncertainty with a
+# cluster bootstrap over QUESTIONS (reps stay nested in their question, so
+# repetitions never masquerade as independent tasks).
+# ---------------------------------------------------------------------------
+
+def cluster_bootstrap_ci(deltas_by_qid: dict[str, list[float]],
+                         n_boot: int = 10000, alpha: float = 0.10,
+                         seed: int = 42) -> Optional[dict[str, Any]]:
+    """Two-sided (1-alpha) percentile CI for the mean paired delta.
+
+    Resamples QUESTIONS with replacement; a resampled question contributes
+    all of its per-rep deltas. Deterministic under `seed`.
+    """
+    import random
+    clusters = [v for v in deltas_by_qid.values() if v]
+    if not clusters:
+        return None
+    flat_all = [d for cl in clusters for d in cl]
+    if len(clusters) < 2:
+        # One question cannot estimate task-population uncertainty — every
+        # resample is the same cluster and the CI collapses to the mean.
+        return {"mean": round(sum(flat_all) / len(flat_all), 4),
+                "insufficient_clusters": len(clusters),
+                "n_questions": len(clusters), "n_pairs": len(flat_all),
+                "seed": seed}
+    rng = random.Random(seed)
+    stats: list[float] = []
+    for _ in range(n_boot):
+        sample = [clusters[rng.randrange(len(clusters))] for _ in clusters]
+        flat = [d for cl in sample for d in cl]
+        stats.append(sum(flat) / len(flat))
+    stats.sort()
+    lo = stats[int((alpha / 2) * n_boot)]
+    hi = stats[min(n_boot - 1, int((1 - alpha / 2) * n_boot))]
+    return {"mean": round(sum(flat_all) / len(flat_all), 4),
+            "ci_lo": round(lo, 4), "ci_hi": round(hi, 4),
+            "alpha": alpha, "n_boot": n_boot,
+            "n_questions": len(clusters), "n_pairs": len(flat_all),
+            "seed": seed}
+
+
+def _metric_value(rec: dict, metric: str) -> Optional[float]:
+    if metric == "src_reads":
+        return float(_src_reads(rec))
+    if metric == "wiki_pages":
+        return float(len(rec.get("wiki_pages_read_observed", [])))
+    if metric == "output_tokens":
+        u = rec.get("usage") or {}
+        v = u.get("output_tokens")
+        return float(v) if v is not None else None
+    if metric == "input_tokens_total":
+        u = rec.get("usage") or {}
+        parts = [u.get("input_tokens"), u.get("cache_creation_input_tokens"),
+                 u.get("cache_read_input_tokens")]
+        vals = [v for v in parts if v is not None]
+        return float(sum(vals)) if vals else None
+    v = rec.get(metric)
+    return float(v) if v is not None else None
+
+
+AB_METRICS = ("src_reads", "duration_seconds", "answer_chars",
+              "wiki_pages", "output_tokens", "input_tokens_total")
+
+
+def ab_contrast_report(run_dir: str, arm_a: str, arm_b: str,
+                       metrics: tuple = AB_METRICS,
+                       seed: int = 42) -> dict[str, Any]:
+    """Paired contrast of two arbitrarily named arms over the SAME
+    (qid, rep) cells. Deltas are B − A. Answer quality (ANSWER_OK) joins
+    via the external dual-judge overlay exactly as in differential runs —
+    this report carries the mechanical metrics plus per-cell pairing so the
+    overlay can reuse it. Cells with source_attribution == 'partial' are
+    EXCLUDED from source-level metrics only (src_reads), never from the
+    others."""
+    if arm_a == arm_b:
+        raise ValueError(f"ab_contrast_report: identical arms {arm_a!r}")
+    all_recs = load_records(run_dir)
+    recs = [r for r in all_recs if r.get("status") == "ok"]
+    idx: dict[str, dict] = {arm_a: {}, arm_b: {}}
+    seen_all: dict[str, set] = {arm_a: set(), arm_b: set()}
+    for r in all_recs:
+        arm = r["cell"].get("arm")
+        if arm in idx:
+            seen_all[arm].add((r["cell"]["qid"], r["cell"]["rep"]))
+    for r in recs:
+        arm = r["cell"].get("arm")
+        if arm in idx:
+            idx[arm][(r["cell"]["qid"], r["cell"]["rep"])] = r
+    # Coverage reconciliation against the PLAN: survivor-only analysis can
+    # fabricate a clean-looking contrast when whole cells died. A missing or
+    # unparseable plan leaves planned=None and coverage_complete=None
+    # (unknown), never a silent pass.
+    planned: dict[str, set] = {arm_a: set(), arm_b: set()}
+    plan_known = False
+    try:
+        with open(os.path.join(run_dir, "plan.json")) as f:
+            for entry in json.load(f):
+                cell = entry.get("cell", entry)
+                arm = cell.get("arm")
+                if arm in planned and cell.get("qid") is not None:
+                    planned[arm].add((cell["qid"], cell.get("rep", 0)))
+                    plan_known = True
+    except Exception:  # noqa: BLE001
+        pass
+    coverage = {}
+    for arm in (arm_a, arm_b):
+        cov = {"ok": len(idx[arm]),
+               "not_ok": len(seen_all[arm]) - len(idx[arm])}
+        if plan_known:
+            cov["planned"] = len(planned[arm])
+            cov["missing"] = sorted(
+                list(k) for k in (planned[arm] - seen_all[arm]))
+        coverage[arm] = cov
+    # SET equality, not count equality: {planned q0} vs {ok q1} must read
+    # as incomplete even though the counts match.
+    coverage_complete = (
+        all(set(idx[a]) == planned[a] for a in (arm_a, arm_b))
+        if plan_known else None)
+    paired = sorted(set(idx[arm_a]) & set(idx[arm_b]))
+    unpaired = sorted(set(idx[arm_a]) ^ set(idx[arm_b]))
+    out: dict[str, Any] = {
+        "arm_a": arm_a, "arm_b": arm_b, "n_pairs": len(paired),
+        "unpaired": [list(k) for k in unpaired],
+        "coverage": coverage, "coverage_complete": coverage_complete,
+        "metrics": {}, "seed": seed,
+    }
+    for metric in metrics:
+        deltas_by_qid: dict[str, list[float]] = {}
+        excluded_partial = 0
+        excluded_unknown = 0
+        for (qid, rep) in paired:
+            ra, rb = idx[arm_a][(qid, rep)], idx[arm_b][(qid, rep)]
+            if metric == "src_reads":
+                # Source-level metrics demand EXPLICIT full attribution on
+                # both sides; legacy/malformed records (no field) are
+                # excluded as unknown, not treated as attributable.
+                atts = (ra.get("source_attribution"),
+                        rb.get("source_attribution"))
+                if "partial" in atts:
+                    excluded_partial += 1
+                    continue
+                if atts != ("full", "full"):
+                    excluded_unknown += 1
+                    continue
+            va, vb = _metric_value(ra, metric), _metric_value(rb, metric)
+            if va is None or vb is None:
+                continue
+            deltas_by_qid.setdefault(qid, []).append(vb - va)
+        out["metrics"][metric] = {
+            "ci": cluster_bootstrap_ci(deltas_by_qid, seed=seed),
+            "excluded_partial_attribution": excluded_partial,
+            "excluded_unknown_attribution": excluded_unknown,
+        }
+    # Preregistered token gate input: per-pair RELATIVE input reduction
+    # (A − B)/A over input_tokens_total, cluster-bootstrapped. Zero/absent
+    # baselines are skipped and counted — they cannot define a reduction.
+    red_by_qid: dict[str, list[float]] = {}
+    skipped_zero = 0
+    for (qid, rep) in paired:
+        va = _metric_value(idx[arm_a][(qid, rep)], "input_tokens_total")
+        vb = _metric_value(idx[arm_b][(qid, rep)], "input_tokens_total")
+        if va is None or vb is None:
+            continue
+        if va <= 0:
+            skipped_zero += 1
+            continue
+        red_by_qid.setdefault(qid, []).append((va - vb) / va)
+    out["input_reduction"] = {
+        "ci": cluster_bootstrap_ci(red_by_qid, seed=seed),
+        "skipped_zero_baseline": skipped_zero,
+    }
+    return out
+
+
+def quality_contrast_report(run_dir: str, arm_a: str, arm_b: str,
+                            seed: int = 42) -> dict[str, Any]:
+    """ANSWER_OK paired contrast over dual-judge consensus values.
+
+    Pairs (qid, rep) cells present in BOTH arms whose consensus is decided
+    (both judges agree, or a reconciliation exists); disagreement cells are
+    counted, never averaged in. Delta unit = PERCENTAGE POINTS (B − A), so
+    the frozen ±20-pt screen reads directly off the CI.
+    """
+    from .judging import answer_ok_value, load_judgments
+    if arm_a == arm_b:
+        raise ValueError("identical arms")
+    judged = load_judgments(run_dir)
+    vals: dict[str, dict[tuple, float]] = {arm_a: {}, arm_b: {}}
+    undecided: list[list] = []
+    single_judge = 0
+    for (qid, rep, arm), by_judge in judged.items():
+        if arm not in vals:
+            continue
+        v = answer_ok_value(by_judge)
+        if v is None:
+            undecided.append([qid, rep, arm])
+            continue
+        if len(by_judge) < 2:
+            single_judge += 1
+        vals[arm][(qid, rep)] = v
+    paired = sorted(set(vals[arm_a]) & set(vals[arm_b]))
+    deltas_by_qid: dict[str, list[float]] = {}
+    for (qid, rep) in paired:
+        deltas_by_qid.setdefault(qid, []).append(
+            (vals[arm_b][(qid, rep)] - vals[arm_a][(qid, rep)]) * 100.0)
+    rates = {a: (round(100.0 * sum(vals[a].values()) / len(vals[a]), 1)
+                 if vals[a] else None) for a in (arm_a, arm_b)}
+    return {"arm_a": arm_a, "arm_b": arm_b,
+            "n_pairs": len(paired),
+            "answer_ok_rate": rates,
+            "delta_pp_ci": cluster_bootstrap_ci(deltas_by_qid, seed=seed),
+            "undecided_cells": undecided,
+            "single_judge_cells": single_judge}

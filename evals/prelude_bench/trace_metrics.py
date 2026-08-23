@@ -145,6 +145,152 @@ def _use_report_pages(cmd: str, wiki_key: Optional[str]) -> list[tuple[str, bool
     return out
 
 
+# Reader commands whose file arguments count as SOURCE content reads when the
+# command is not a wiki-page read. Mirrors _READER_HEADS conservatism: search
+# commands (grep/rg/find/ls/wc) are searches/listings, not content reads.
+_SRC_READ_HEADS = ("cat", "head", "tail", "sed", "awk", "less", "more")
+# Operand looks like a file: has a directory separator, or a bare
+# name.extension shape (relative single-segment reads like `sed -n 1p Foo.java`).
+_FILEISH_RE = re.compile(r"^(?:[\w.~-]+/)*[\w.-]+\.\w{1,10}$|^(?:~|\.{1,2})?/[\w./~-]+$")
+
+
+def _bash_source_paths(cmd: str) -> tuple[list[str], bool, bool]:
+    """Operand-aware extraction of the file paths a shell command READS.
+
+    Returns (paths, had_reader_segment, had_unresolved_operand). Parses each
+    reader-command segment's OPERANDS: flags are skipped, sed/awk drop their
+    first non-flag operand (the script/expression), redirection targets after
+    `>`/`>>` are writes (skipped) while `<` sources are reads, and any `$VAR`
+    operand is unresolvable — reported via the third flag, never emitted as a
+    literal path. Search-only commands yield (no paths, False, False): a
+    search is not a content read and must not poison attribution."""
+    import shlex
+    # Short flags that consume a VALUE operand (separate `-n 5` or attached
+    # `-n5`), per reader head. A sed -e/-f or awk -f value also satisfies
+    # the program slot. Long GNU forms are listed separately.
+    _VALUED_FLAGS = {"head": {"-n", "-c"}, "tail": {"-n", "-c"},
+                     "sed": {"-e", "-f"}, "awk": {"-f", "-v", "-F"}}
+    _VALUED_LONG = {"head": {"--lines", "--bytes"},
+                    "tail": {"--lines", "--bytes"},
+                    "sed": {"--expression", "--file"},
+                    "awk": {"--file"}}
+    # Wiki-page dir variables (P=…/pages/<key>): a $P operand is the wiki
+    # read that _bash_page_reads already counts, not an unresolved source.
+    wiki_vars = {v for v, _ in re.findall(r"(\w+)=([^\s;|&]*/pages/[^\s;|&]*)", cmd)}
+    paths: list[str] = []
+    had_reader = False
+    had_unresolved = False
+    for seg in re.split(r"\|\||&&|[|;\n]", cmd):
+        seg = seg.strip()
+        if not seg:
+            continue
+        try:
+            toks = shlex.split(seg, posix=True)
+        except ValueError:
+            toks = seg.split()
+        if not toks:
+            continue
+        head = toks[0].rsplit("/", 1)[-1]
+        if head not in _SRC_READ_HEADS:
+            continue
+        script_dropped = head not in ("sed", "awk")  # sed/awk: 1st operand = program
+        skip_next = False
+        redirect_out = False
+        seg_operands = 0  # a reader with NO file operands is a stdin filter
+        seg_unresolved = False
+        for tok in toks[1:]:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in (">", ">>"):
+                redirect_out = True
+                continue
+            if redirect_out:
+                redirect_out = False
+                continue
+            if tok == "<":
+                continue  # next token is a read operand — fall through
+            if tok.startswith("--"):
+                name_part = tok.split("=", 1)[0]
+                if name_part in _VALUED_LONG.get(head, set()):
+                    if "=" not in tok:
+                        skip_next = True   # value in the NEXT token
+                    if head in ("sed", "awk") and name_part in ("--expression", "--file"):
+                        script_dropped = True
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                flag = tok[:2]
+                if flag in _VALUED_FLAGS.get(head, set()):
+                    if tok == flag:
+                        skip_next = True   # separate value (-n 5)
+                    # attached value (-n5, -es/foo/bar/) consumes itself
+                    if head in ("sed", "awk") and flag in ("-e", "-f"):
+                        script_dropped = True  # program consumed via flag
+                continue
+            if not script_dropped:
+                script_dropped = True  # sed/awk program (bare or quoted)
+                continue
+            # Remaining tokens are read operands. WIKI-page operands belong
+            # to the page-read accounting — but only actual wiki shapes
+            # (skill pages dir, or an .md under a pages/ dir, mirroring
+            # _PAGE_PATH_RE); a source dir literally named pages/
+            # (src/pages/Foo.java) is a normal source read. A $VAR operand
+            # is unresolvable unless it is a known wiki-dir variable; a
+            # pure integer is a stray count, never a file.
+            if "/skills/prelude/pages/" in tok or (
+                    "/pages/" in tok and tok.endswith(".md")):
+                continue
+            if "$" in tok:
+                var = re.match(r"^\$\{?(\w+)\}?", tok)
+                if var and var.group(1) in wiki_vars:
+                    continue
+                seg_operands += 1
+                seg_unresolved = True
+                continue
+            if tok.isdigit():
+                continue
+            seg_operands += 1
+            paths.append(tok)
+        if seg_operands:
+            had_reader = True
+            had_unresolved = had_unresolved or seg_unresolved
+    return sorted(set(paths)), had_reader, had_unresolved
+
+
+def _bash_has_source_search(cmd: str) -> bool:
+    """True when any pipeline segment runs a search/listing command over
+    NON-wiki targets — evaluated per segment, so a wiki-page read or a
+    prelude.sh call elsewhere in the same command cannot suppress it."""
+    for seg in re.split(r"\|\||&&|[|;\n]", cmd):
+        seg = seg.strip()
+        if not seg or "/pages/" in seg:
+            continue
+        head = seg.split(" ", 1)[0].rsplit("/", 1)[-1]
+        if head in ("find", "grep", "rg", "ls", "wc"):
+            return True
+    return False
+
+
+def _result_match_paths(text: str, cap: int = 50) -> tuple[list[str], bool]:
+    """Unique matched file paths from a Grep/Glob tool_result body, plus a
+    truncation flag when more than `cap` distinct paths existed (grep content
+    mode repeats a path per matching line — deduplicated here)."""
+    seen: dict[str, None] = {}
+    truncated = False
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith(("Found ", "No files", "No matches")):
+            continue
+        cand = line.split(":", 1)[0] if ":" in line[:200] else line
+        if "/" in cand and " " not in cand:
+            if cand not in seen:
+                if len(seen) >= cap:
+                    truncated = True
+                    continue
+                seen[cand] = None
+    return list(seen), truncated
+
+
 def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
     skill_invoked = False
     activation_signal = None   # "skill_tool" (native) or "prelude_sh" (body exec)
@@ -171,6 +317,7 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
     pending_read: dict[str, tuple] = {} # tool_use_id -> (rel, is_faq, is_wiki)
     pending_cat: dict[str, list] = {}   # tool_use_id -> [(rel, is_faq)]  cat/head reads
     pending_use: dict[str, list] = {}   # tool_use_id -> [(rel, is_faq)]  use --page reports
+    pending_search: dict[str, dict] = {}  # tool_use_id -> its event dict (Grep/Glob)
     failed_results: set[str] = set()
     events: list[dict] = []             # ordered ledger: {t, kind, ref, id}
     # CR-201: stream fragments share message.id — group by it so turns,
@@ -256,11 +403,40 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
                             for rel, _fq in cats:
                                 events.append({"t": assistant_turns, "kind": "page_read",
                                                "ref": rel, "id": tuid})
-                        elif sub is None and re.search(
-                                r"\b(find|grep|rg|ls|wc|head|cat|sed|awk)\b", cmd) \
-                                and "/pages/" not in cmd:
-                            events.append({"t": assistant_turns, "kind": "source_read",
-                                           "ref": "bash", "id": tuid})
+                        # Source aspects parse INDEPENDENTLY of wiki reads and
+                        # lifecycle commands sharing the call: a command may
+                        # cat a wiki page AND a source file.
+                        # Wiki operands and wiki-dir $VARs are excluded
+                        # INSIDE the parser, so a sibling wiki read can
+                        # never mask an unresolved SOURCE read ($SRC) in
+                        # the same command.
+                        _src, _had_reader, _unres = _bash_source_paths(cmd)
+                        # Per-SEGMENT search detection: a wiki read or a
+                        # prelude.sh call in the same command must not
+                        # suppress a genuine source search beside it.
+                        _searchish = _bash_has_source_search(cmd)
+                        if _src:
+                            _ev = {"t": assistant_turns, "kind": "source_read",
+                                   "ref": "bash", "tool": "bash",
+                                   "paths": _src, "id": tuid}
+                            if _unres:
+                                _ev["unattributed"] = True
+                            events.append(_ev)
+                        elif _had_reader:
+                            # A content reader ran but nothing attributable
+                            # was parsed — source-level metrics must exclude
+                            # this cell.
+                            events.append({"t": assistant_turns,
+                                           "kind": "source_read", "ref": "bash",
+                                           "tool": "bash", "unattributed": True,
+                                           "id": tuid})
+                        elif _searchish:
+                            # Search/listing only: a legitimate source_read
+                            # event (legacy metric) but NOT an attribution
+                            # failure — searches read no file content.
+                            events.append({"t": assistant_turns,
+                                           "kind": "source_read", "ref": "bash",
+                                           "tool": "bash", "id": tuid})
                     elif name == "Read":
                         fp = inp.get("file_path") or ""
                         if "/skills/prelude/pages/" in fp:
@@ -277,17 +453,48 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
                         else:
                             pending_read[tuid] = ("", False, False)
                             events.append({"t": assistant_turns, "kind": "source_read",
-                                           "ref": "Read", "id": tuid})
+                                           "ref": "Read", "tool": "Read",
+                                           "path": fp, "id": tuid})
                     elif name in ("Grep", "Glob"):
-                        events.append({"t": assistant_turns, "kind": "source_read",
-                                       "ref": name, "id": tuid})
+                        # kind stays "source_read" — changing it would change
+                        # the src_reads metric semantics (methodology bump).
+                        # The `tool` field lets new analyzers separate
+                        # searches from content reads.
+                        _ev = {"t": assistant_turns, "kind": "source_read",
+                               "ref": name, "tool": name,
+                               "query": inp.get("pattern") or inp.get("query") or "",
+                               "id": tuid}
+                        events.append(_ev)
+                        pending_search[tuid] = _ev
             elif t == "user":
                 msg = ev.get("message") or {}
                 content = msg.get("content")
                 if isinstance(content, list):
                     for blk in content:
-                        if blk.get("type") == "tool_result" and blk.get("is_error"):
-                            failed_results.add(blk.get("tool_use_id") or "")
+                        if blk.get("type") != "tool_result":
+                            continue
+                        _rtuid = blk.get("tool_use_id") or ""
+                        if blk.get("is_error"):
+                            failed_results.add(_rtuid)
+                            continue
+                        # Correlate Grep/Glob results back to their event so
+                        # source-level metrics can see MATCHED paths, not
+                        # just the query.
+                        if _rtuid in pending_search:
+                            _rc = blk.get("content")
+                            if isinstance(_rc, list):
+                                _text = "\n".join(
+                                    b.get("text", "") for b in _rc
+                                    if isinstance(b, dict) and b.get("type") == "text")
+                            else:
+                                _text = _rc if isinstance(_rc, str) else ""
+                            _mp, _trunc = _result_match_paths(_text)
+                            _sev = pending_search[_rtuid]
+                            _sev["match_count"] = len(_mp)
+                            if _mp:
+                                _sev["matches"] = _mp
+                            if _trunc:
+                                _sev["matches_truncated"] = True
             elif t == "result":
                 saw_result = True
                 result_subtype = ev.get("subtype")
@@ -342,6 +549,21 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
     # settle event success against correlated tool results
     for e in events:
         e["ok"] = e.pop("id", "") not in failed_results
+    # Source-level rollups (P0-7): the resolved files whose CONTENT was read
+    # (Read tool + parseable shell reads), and whether every content read was
+    # attributable. One unattributed read → "partial": source-level retrieval
+    # metrics must exclude this cell; task-level metrics remain valid.
+    source_files_read: set = set()
+    source_attribution = "full"
+    for e in events:
+        if e.get("kind") != "source_read" or not e.get("ok"):
+            continue
+        if e.get("path"):
+            source_files_read.add(e["path"])
+        for p in e.get("paths", []):
+            source_files_read.add(p)
+        if e.get("unattributed"):
+            source_attribution = "partial"
     # final answer: the result event is authoritative; else the last
     # assistant message's text blocks (concatenated, not overwritten).
     assistant_turns = len(seen_mids)
@@ -368,7 +590,7 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
                  "source": "modelUsage"}
     elif usage_flat:
         usage = {k: usage_flat.get(k) for k in
-                 ("output_tokens", "cache_read_input_tokens",
+                 ("output_tokens", "input_tokens", "cache_read_input_tokens",
                   "cache_creation_input_tokens")}
         usage["source"] = "usage"
     else:
@@ -389,6 +611,8 @@ def extract(jsonl_path: str, wiki_key: Optional[str] = None) -> dict[str, Any]:
         "wiki_consulted": bool(observed or reported),
         "consult_via": consult_via,
         "source_reads": source_reads,
+        "source_files_read": sorted(source_files_read),
+        "source_attribution": source_attribution,
         "num_tool_calls": n_tools,
         "events": events,
         "model_resolved": model,
