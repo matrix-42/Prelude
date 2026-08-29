@@ -310,3 +310,249 @@ def build_tree_index(worktree: str) -> tuple[dict, dict]:
             except OSError:
                 pass
     return idx, counts
+
+
+# ---------------------------------------------------------------------------
+# Strata (§3) — mechanical, precedence-ordered, exhaustive over the
+# eligible population. v3's design let an LLM annotate strata as "recorded
+# labels"; a pattern classifier is strictly stronger on the review's own
+# axis (a frozen enumeration that regeneration actually reproduces), so the
+# LLM's pre-judging role is dropped entirely and recorded as a refinement.
+# ---------------------------------------------------------------------------
+
+STRATA = ("reverse_refs", "endpoints", "cross_module", "invariants",
+          "flows", "other")
+
+_S_REVREF = re.compile(
+    r"\bused by\b|\bcallers?\b|\bcalled (?:from|by)\b|\binvoked by\b"
+    r"|\bconsumed by\b|reverse reference|\breferences? (?:it|this)\b"
+    r"|\bdepends? on\b|\bdependents?\b", re.I)
+_S_ENDPOINT = re.compile(
+    r"\b(?:GET|POST|PUT|DELETE|PATCH)\s+/|/api/|\bendpoints?\b|\bREST\b", re.I)
+_S_INVARIANT = re.compile(
+    r"\balways\b|\bnever\b|\bmust(?:\s+not)?\b|\bonly\b|\bevery time\b"
+    r"|\bdefaults?\s+to\b|\bexactly\s+\d|\bat (?:most|least)\b"
+    r"|\b\d+(?:\.\d+)?\s*(?:seconds?|minutes?|hours?|ms)\b", re.I)
+_S_FLOW = re.compile(
+    r"\bthen\b|\bstep\s+\d|\bsequence\b|\bafter (?:the|a|it)\b"
+    r"|\bbefore (?:the|a|it)\b|\bfirst\b.*\bthen\b|\bworkflow\b|\bflow\b",
+    re.I)
+
+
+def classify_stratum(text: str, module_names: list[str]) -> str:
+    """First match wins, so strata are mutually exclusive (§3). The
+    `cross_module` test needs the corpus's module names: a unit naming two
+    DIFFERENT modules asserts a cross-module relationship."""
+    if _S_REVREF.search(text):
+        return "reverse_refs"
+    if _S_ENDPOINT.search(text):
+        return "endpoints"
+    low = text.lower()
+    named = [m for m in module_names if m.lower() in low]
+    if len(set(named)) >= 2 or re.search(r"cross-module|other modules?",
+                                         text, re.I):
+        return "cross_module"
+    if _S_INVARIANT.search(text):
+        return "invariants"
+    if _S_FLOW.search(text):
+        return "flows"
+    return "other"
+
+
+def enumerate_population(wiki_dir: str, worktree: str) -> dict[str, Any]:
+    """Build the frozen enumeration over the numbered content pages (§1-§4).
+
+    Returns {"units": [...], "strata_counts": {...}, "module_names": [...]}
+    where each unit record carries uid, kind, text, stratum, eligibility,
+    citation scoping and resolution status — everything sampling and
+    bundling need, computed once.
+    """
+    import glob as _glob
+    import json as _json
+
+    module_names = sorted(
+        os.path.basename(d)
+        for d in _glob.glob(os.path.join(wiki_dir, "modules", "*"))
+        if os.path.isdir(d) and os.path.basename(d) != "prelude-faq")
+    tree_index, line_counts = build_tree_index(worktree)
+
+    records: list[dict] = []
+    for f in sorted(_glob.glob(os.path.join(wiki_dir, "modules", "*",
+                                            "pages", "page-*.md"))):
+        module = os.path.basename(os.path.dirname(os.path.dirname(f)))
+        if module == "prelude-faq":
+            continue
+        page = f"{module}/{os.path.basename(f)[:-3]}"
+        body = open(f, encoding="utf-8", errors="replace").read()
+        header = []
+        m = re.search(r"<details>.*?</details>", body, re.S)
+        if m:
+            header = [l.strip().lstrip("- ").strip("`")
+                      for l in m.group(0).split("\n")
+                      if l.strip().startswith("- ")]
+        units = split_units(page, body)
+        scoped = scope_citations(body, units)
+        for u in units:
+            if not is_eligible(u.text):
+                continue
+            cites = []
+            status = "uncited"
+            if u.uid in scoped:
+                all_resolved = True
+                for line in scoped[u.uid]:
+                    for c in parse_citation_line(line):
+                        c = resolve_citation(c, header, tree_index,
+                                             line_counts)
+                        cites.append({"raw": c.raw, "name": c.name,
+                                      "ranges": c.ranges,
+                                      "path": c.resolved_path,
+                                      "status": c.status})
+                        if c.status != "resolved":
+                            all_resolved = False
+                status = ("judgeable" if cites and all_resolved
+                          else "unresolvable" if cites else "uncited")
+            records.append({
+                "uid": u.uid, "page": page, "kind": u.kind, "text": u.text,
+                "char_span": list(u.char_span),
+                "stratum": classify_stratum(u.text, module_names),
+                "identifier_anchored": has_identifier(u.text),
+                "status": status, "citations": cites,
+            })
+    counts: dict[str, dict] = {}
+    for r in records:
+        s = counts.setdefault(r["stratum"], {"total": 0, "judgeable": 0})
+        s["total"] += 1
+        if r["status"] == "judgeable":
+            s["judgeable"] += 1
+    return {"units": records, "strata_counts": counts,
+            "module_names": module_names}
+
+
+def draw_sample(enum: dict[str, Any], per_stratum: int = 20,
+                seed: int = 20260826) -> dict[str, Any]:
+    """Seeded, stratified sample over the frozen enumeration (§3).
+
+    Shortfall contributes everything and is recorded; no backfilling. The
+    sampling fraction per stratum is recorded for the inverse-probability
+    statistics.
+    """
+    import random
+    by: dict[str, list] = {s: [] for s in STRATA}
+    for r in enum["units"]:
+        by[r["stratum"]].append(r)
+    rng = random.Random(seed)
+    sample: list[dict] = []
+    meta: dict[str, dict] = {}
+    for s in STRATA:
+        pool = sorted(by[s], key=lambda r: r["uid"])
+        rng.shuffle(pool)
+        take = pool[:per_stratum]
+        meta[s] = {"candidates": len(pool), "sampled": len(take),
+                   "shortfall": max(0, per_stratum - len(pool)),
+                   "sampling_fraction": (len(take) / len(pool))
+                   if pool else 0.0}
+        sample.extend(take)
+    return {"seed": seed, "per_stratum": per_stratum,
+            "strata": meta, "units": sample}
+
+
+# ---------------------------------------------------------------------------
+# Evidence bundles (§5) and verdict folding (§6)
+# ---------------------------------------------------------------------------
+
+BUNDLE_CAP_LINES = 700
+PAD = 20
+HEADLESS_LINES = 120
+
+
+def build_bundle(unit: dict, worktree: str) -> dict[str, Any]:
+    """0-hop bundle for a judgeable unit: cited ranges padded ±20; a
+    range-less citation contributes the file head AND records truncation
+    whenever the file is longer (§5 — head-only evidence is the §6
+    truncation case). Global cap 700 lines: cited ranges survive first in
+    citation order, padding trimmed next, whole later citations dropped
+    last, everything recorded."""
+    pieces = []
+    truncated = False
+    for c in unit["citations"]:
+        if c["status"] != "resolved":
+            continue
+        path = os.path.join(worktree, c["path"])
+        try:
+            lines = open(path, encoding="utf-8",
+                         errors="replace").read().split("\n")
+        except OSError:
+            truncated = True
+            continue
+        n = len(lines)
+        if c["ranges"]:
+            for a, b in c["ranges"]:
+                lo, hi = max(1, a - PAD), min(n, b + PAD)
+                pieces.append({"path": c["path"], "cited": [a, b],
+                               "span": [lo, hi],
+                               "text": "\n".join(lines[lo - 1:hi])})
+        else:
+            hi = min(n, HEADLESS_LINES)
+            if n > HEADLESS_LINES:
+                truncated = True
+            pieces.append({"path": c["path"], "cited": None,
+                           "span": [1, hi], "headless": True,
+                           "text": "\n".join(lines[:hi])})
+    total = sum(p["span"][1] - p["span"][0] + 1 for p in pieces)
+    dropped = 0
+    while total > BUNDLE_CAP_LINES and pieces:
+        # trim padding from the last piece first, then drop it whole
+        p = pieces[-1]
+        if p.get("cited") and p["span"] != [p["cited"][0], p["cited"][1]]:
+            a, b = p["cited"]
+            p["text"] = "\n".join(
+                p["text"].split("\n")[p["span"][0] - a if a >= p["span"][0]
+                                      else 0:])
+            p["span"] = [a, min(b, a + BUNDLE_CAP_LINES)]
+            truncated = truncated or (b - a + 1) > BUNDLE_CAP_LINES
+        else:
+            pieces.pop()
+            dropped += 1
+            truncated = True
+        total = sum(q["span"][1] - q["span"][0] + 1 for q in pieces)
+    return {"pieces": pieces, "lines": total,
+            "truncated": truncated, "dropped_citations": dropped}
+
+
+AUDIT_PROMPT = """You are auditing ONE claim from a generated wiki against source evidence. Output ONLY a JSON object.
+
+## Claim (from page {page})
+{claim}
+
+## Evidence (from the exact source revision the wiki was generated from)
+{evidence}
+
+Return five INDEPENDENT binary checks, each true/false:
+- "name": every code identifier the claim names exists in the evidence.{name_na}
+- "context": the evidence is actually about the claim's subject (not a look-alike).
+- "coverage": the evidence contains material that ADDRESSES the asserted behaviour or shape — not merely the named identifier.
+- "type_shape": kinds/signatures/cardinalities asserted by the claim match the evidence.
+- "functionality": the behaviour the claim asserts is what the evidence shows.
+
+Judge ONLY against the evidence given. JSON shape:
+{{"name": true, "context": true, "coverage": true, "type_shape": true, "functionality": true}}"""
+
+
+def fold_verdict(binaries: dict, identifier_anchored: bool,
+                 truncated: bool) -> str:
+    """The §6 table. `binaries` holds majority-folded booleans; N may be
+    None for identifier-free units (recorded n/a, never defaulted)."""
+    n = binaries.get("name")
+    c = binaries.get("context")
+    v = binaries.get("coverage")
+    t = binaries.get("type_shape")
+    f = binaries.get("functionality")
+    if identifier_anchored and n is False:
+        return "contradicted" if not truncated else "unverifiable_name"
+    if c is False:
+        return "unverifiable_context"
+    if v is False:
+        return "unverifiable_coverage"
+    if (t is False) or (f is False):
+        return "unverifiable_truncated" if truncated else "contradicted"
+    return "supported"

@@ -184,3 +184,144 @@ class TestScoping:
         scoped = ca.scope_citations(md, units)
         u = next(x for x in units if "FooBar" in x.text)
         assert u.uid in scoped
+
+
+class TestStrata:
+    MODS = ["alpha", "beta", "gamma"]
+
+    @pytest.mark.parametrize("text,want", [
+        ("`PolicyService` is used by the enforcement layer.", "reverse_refs"),
+        ("GET /api/v2/hosts returns the host list.", "endpoints"),
+        ("The alpha module forwards events to the beta module.",
+         "cross_module"),
+        ("`RetryPolicy` defaults to 3 attempts.", "invariants"),
+        ("First the request is validated, then `FooBar` persists it.",
+         "flows"),
+        ("`FooService` stores the current status.", "other"),
+    ])
+    def test_precedence_first_match_wins(self, text, want):
+        assert ca.classify_stratum(text, self.MODS) == want
+
+    def test_reverse_ref_outranks_endpoint(self):
+        t = "GET /api/x is called by `GatewayService`."
+        assert ca.classify_stratum(t, self.MODS) == "reverse_refs"
+
+    def test_strata_registry_is_exhaustive(self):
+        assert ca.STRATA[-1] == "other"
+
+
+class TestBundle:
+    def _unit(self, tmp_path, ranges, n_lines=60, name="A.java"):
+        src = tmp_path / "wt" / "src" / name
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_text("\n".join(f"line{i}" for i in range(1, n_lines + 1)))
+        return {"citations": [{"status": "resolved", "path": f"src/{name}",
+                               "ranges": ranges}]}, str(tmp_path / "wt")
+
+    def test_range_padded_both_sides(self, tmp_path):
+        u, wt = self._unit(tmp_path, [(30, 32)])
+        b = ca.build_bundle(u, wt)
+        assert b["pieces"][0]["span"] == [10, 52]
+        assert not b["truncated"]
+
+    def test_headless_citation_records_truncation(self, tmp_path):
+        u, wt = self._unit(tmp_path, [], n_lines=500)
+        b = ca.build_bundle(u, wt)
+        assert b["pieces"][0]["headless"] is True
+        assert b["pieces"][0]["span"] == [1, 120]
+        assert b["truncated"] is True    # unseen remainder => §6 guard
+
+    def test_short_headless_file_is_not_truncated(self, tmp_path):
+        u, wt = self._unit(tmp_path, [], n_lines=80)
+        b = ca.build_bundle(u, wt)
+        assert b["truncated"] is False
+
+    def test_global_cap_drops_later_citations_and_records_it(self, tmp_path):
+        u, wt = self._unit(tmp_path, [(1, 400)], n_lines=900)
+        u["citations"].append({"status": "resolved", "path": "src/A.java",
+                               "ranges": [(500, 900)]})
+        b = ca.build_bundle(u, wt)
+        assert b["lines"] <= ca.BUNDLE_CAP_LINES
+        assert b["truncated"] is True
+        assert b["dropped_citations"] >= 1
+
+    def test_unresolved_citations_contribute_nothing(self, tmp_path):
+        u, wt = self._unit(tmp_path, [(1, 5)])
+        u["citations"].append({"status": "unresolved", "path": None,
+                               "ranges": []})
+        b = ca.build_bundle(u, wt)
+        assert len(b["pieces"]) == 1
+
+
+class TestFoldVerdict:
+    ALL = {"name": True, "context": True, "coverage": True,
+           "type_shape": True, "functionality": True}
+
+    def _v(self, truncated=False, ident=True, **over):
+        b = dict(self.ALL, **over)
+        return ca.fold_verdict(b, ident, truncated)
+
+    def test_all_pass_is_supported(self):
+        assert self._v() == "supported"
+
+    def test_functionality_fail_untruncated_is_contradicted(self):
+        assert self._v(functionality=False) == "contradicted"
+
+    def test_functionality_fail_truncated_downgrades(self):
+        assert self._v(truncated=True, functionality=False) == \
+            "unverifiable_truncated"
+
+    def test_coverage_fail_is_never_contradicted(self):
+        # The bundle merely lacks the relevant code — the review's central
+        # objection to v2's table.
+        assert self._v(coverage=False, functionality=False) == \
+            "unverifiable_coverage"
+
+    def test_context_fail_beats_coverage(self):
+        assert self._v(context=False, coverage=False) == \
+            "unverifiable_context"
+
+    def test_name_fail_untruncated_is_fabrication(self):
+        assert self._v(name=False) == "contradicted"
+
+    def test_name_fail_truncated_is_unverifiable(self):
+        assert self._v(truncated=True, name=False) == "unverifiable_name"
+
+    def test_identifier_free_unit_ignores_name(self):
+        # "retried every 30 seconds" vs code specifying 60: contradicted,
+        # not unverifiable_name.
+        assert self._v(ident=False, name=None, functionality=False) == \
+            "contradicted"
+
+    def test_shape_fail_untruncated_is_contradicted(self):
+        assert self._v(type_shape=False) == "contradicted"
+
+
+class TestSamplingDeterminism:
+    def _enum(self):
+        units = [{"uid": f"m/p#{i}", "stratum": s, "status": "judgeable",
+                  "page": "m/p", "kind": "sentence", "text": "t",
+                  "char_span": [0, 1], "identifier_anchored": True,
+                  "citations": []}
+                 for i, s in enumerate(
+                     ["reverse_refs"] * 30 + ["endpoints"] * 5 +
+                     ["other"] * 50)]
+        return {"units": units, "strata_counts": {}, "module_names": []}
+
+    def test_same_seed_same_sample(self):
+        e = self._enum()
+        a = ca.draw_sample(e, per_stratum=3, seed=7)
+        b = ca.draw_sample(e, per_stratum=3, seed=7)
+        assert [u["uid"] for u in a["units"]] == [u["uid"] for u in b["units"]]
+
+    def test_shortfall_recorded_never_backfilled(self):
+        s = ca.draw_sample(self._enum(), per_stratum=10, seed=7)
+        m = s["strata"]["endpoints"]
+        assert (m["sampled"], m["shortfall"]) == (5, 5)
+        assert len([u for u in s["units"]
+                    if u["stratum"] == "endpoints"]) == 5
+
+    def test_sampling_fraction_recorded(self):
+        s = ca.draw_sample(self._enum(), per_stratum=3, seed=7)
+        assert s["strata"]["reverse_refs"]["sampling_fraction"] == \
+            pytest.approx(0.1)
