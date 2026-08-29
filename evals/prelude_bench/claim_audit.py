@@ -677,3 +677,129 @@ def audit_report(enumeration: dict, stage2: dict,
             "verdicts_by_stratum": per_stratum,
             "weighted_overall_contradicted": overall_contradicted,
             "hot_pages": hot[:15]}
+
+
+# ---------------------------------------------------------------------------
+# Sub-experiment arms (§5 question 2): file-level import graph + equal-token
+# control. analyze_callgraph is package-level and unusable here.
+# ---------------------------------------------------------------------------
+
+_IMPORT = re.compile(r"^\s*import\s+(?:static\s+)?([\w.]+)\s*;", re.M)
+NEIGHBOUR_FILES = 3
+NEIGHBOUR_LINES = 120
+
+
+def build_import_graph(worktree: str) -> dict[str, Any]:
+    """Mechanical Java/Kotlin file-level import graph over the pinned tree.
+
+    Returns {"class_to_file": {fqcn: rel_path}, "imports": {rel_path:
+    [fqcn,...]}}. Deterministic: files walked in sorted order; a duplicate
+    FQCN (same class declared twice) keeps the lexicographically first path
+    and records the collision.
+    """
+    class_to_file: dict[str, str] = {}
+    imports: dict[str, list] = {}
+    collisions: list = []
+    for root, dirs, files in os.walk(worktree):
+        dirs[:] = sorted(d for d in dirs if d != ".git")
+        for f in sorted(files):
+            if not (f.endswith(".java") or f.endswith(".kt")):
+                continue
+            rel = os.path.relpath(os.path.join(root, f), worktree)
+            try:
+                text = open(os.path.join(root, f), encoding="utf-8",
+                            errors="replace").read()
+            except OSError:
+                continue
+            pm = re.search(r"^\s*package\s+([\w.]+)\s*;", text, re.M)
+            if pm:
+                fqcn = f"{pm.group(1)}.{os.path.splitext(f)[0]}"
+                if fqcn in class_to_file:
+                    collisions.append(fqcn)
+                else:
+                    class_to_file[fqcn] = rel
+            imports[rel] = _IMPORT.findall(text)
+    return {"class_to_file": class_to_file, "imports": imports,
+            "collisions": sorted(set(collisions))}
+
+
+def import_neighbours(path: str, graph: dict,
+                      cap: int = NEIGHBOUR_FILES) -> list[str]:
+    """Files the cited file imports plus files importing it, deterministic
+    order: shared-import count descending, then path."""
+    c2f = graph["class_to_file"]
+    imp = graph["imports"]
+    mine = set(imp.get(path, []))
+    out_files = {c2f[f] for f in mine if f in c2f}
+    in_files = {p for p, fq in imp.items()
+                if any(c2f.get(f) == path for f in fq)}
+    cands = (out_files | in_files) - {path}
+
+    def weight(p):
+        return len(mine & set(imp.get(p, [])))
+    ranked = sorted(cands, key=lambda p: (-weight(p), p))
+    return ranked[:cap]
+
+
+def build_arm_bundle(unit: dict, worktree: str, arm: str,
+                     graph: Optional[dict] = None,
+                     seed: int = 20260826) -> dict[str, Any]:
+    """0hop / 1hop_imports / control bundles (§5).
+
+    1hop adds up to 3 neighbour-file heads (120 lines each) to the 0-hop
+    bundle. control adds the SAME budget filled with seeded-random
+    same-module files — without it, "1-hop helps" is indistinguishable
+    from "more context helps". The random pool excludes the cited files
+    and the 1-hop neighbours so the control is genuinely topology-free.
+    """
+    base = build_bundle(unit, worktree)
+    if arm == "0hop":
+        return base
+    cited = [c["path"] for c in unit["citations"]
+             if c["status"] == "resolved"]
+    if not cited:
+        return base
+    if graph is None:
+        raise ValueError("1hop/control need the import graph")
+    neigh: list[str] = []
+    seen = set()
+    for p in cited:
+        for n in import_neighbours(p, graph):
+            if n not in seen and n not in cited:
+                seen.add(n)
+                neigh.append(n)
+    neigh = neigh[:NEIGHBOUR_FILES]
+
+    if arm == "1hop_imports":
+        extra = neigh
+    elif arm == "control":
+        import random as _random
+        module_dir = os.path.dirname(cited[0])
+        pool = sorted(p for p in graph["imports"]
+                      if p.startswith(module_dir.split("/")[0])
+                      and p not in cited and p not in neigh)
+        rng = _random.Random(f"{seed}:{unit['uid']}")
+        rng.shuffle(pool)
+        # EQUAL token budget means equal to what 1-hop actually added: when
+        # the graph found no neighbours, the control adds nothing either —
+        # otherwise the "control" carries more context than the arm it
+        # controls for, inverting the confound it exists to remove.
+        extra = pool[:len(neigh)]
+    else:
+        raise ValueError(f"unknown arm {arm!r}")
+
+    for p in extra:
+        try:
+            lines = open(os.path.join(worktree, p), encoding="utf-8",
+                         errors="replace").read().split("\n")
+        except OSError:
+            continue
+        hi = min(len(lines), NEIGHBOUR_LINES)
+        base["pieces"].append({"path": p, "cited": None,
+                               "span": [1, hi], "neighbour": arm,
+                               "text": "\n".join(lines[:hi])})
+    base["lines"] = sum(p["span"][1] - p["span"][0] + 1
+                        for p in base["pieces"])
+    base["arm"] = arm
+    base["neighbour_files"] = extra
+    return base
