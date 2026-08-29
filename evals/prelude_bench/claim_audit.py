@@ -556,3 +556,124 @@ def fold_verdict(binaries: dict, identifier_anchored: bool,
     if (t is False) or (f is False):
         return "unverifiable_truncated" if truncated else "contradicted"
     return "supported"
+
+
+# ---------------------------------------------------------------------------
+# Statistics (§3, §7): Wilson CIs, weighted overall, exposure-normalised
+# hot-spots via inverse-probability weighting.
+# ---------------------------------------------------------------------------
+
+def wilson_ci(k: int, n: int, z: float = 1.6449) -> tuple:
+    """Two-sided 90% Wilson interval (z=1.6449)."""
+    if n == 0:
+        return (0.0, 0.0, 0.0)
+    p = k / n
+    d = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / d
+    half = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / d
+    return (round(p, 4), round(max(0.0, centre - half), 4),
+            round(min(1.0, centre + half), 4))
+
+
+def fold_all(judgment_dir: str, arm: str = "0hop",
+             min_repeats: int = 3) -> dict[str, dict]:
+    """uid -> {verdict, binaries, stratum, page, repeats}. A unit short of
+    `min_repeats` folds to verdict `incomplete` — never decided (exp/2's
+    coverage lesson)."""
+    import glob as _glob
+    import json as _json
+    from collections import defaultdict
+    by: dict[str, list] = defaultdict(list)
+    for p in _glob.glob(os.path.join(judgment_dir, f"*.{arm}.r*.json")):
+        with open(p) as f:
+            by_j = _json.load(f)
+        by[by_j["unit"]["uid"]].append(by_j)
+    out: dict[str, dict] = {}
+    for uid, js in by.items():
+        u = js[0]["unit"]
+        if len(js) < min_repeats:
+            out[uid] = {"verdict": "incomplete", "stratum": u["stratum"],
+                        "page": u["page"], "repeats": len(js)}
+            continue
+        maj: dict[str, Any] = {}
+        for k in ("name", "context", "coverage", "type_shape",
+                  "functionality"):
+            vals = [j["binaries"].get(k) for j in js]
+            real = [v for v in vals if v is not None]
+            maj[k] = ((sum(1 for v in real if v) > len(real) / 2)
+                      if real else None)
+        trunc = any(j["bundle"]["truncated"] for j in js)
+        out[uid] = {"verdict": fold_verdict(maj, u["identifier_anchored"],
+                                            trunc),
+                    "binaries": maj, "stratum": u["stratum"],
+                    "page": u["page"], "repeats": len(js),
+                    "truncated": trunc}
+    return out
+
+
+def audit_report(enumeration: dict, stage2: dict,
+                 folded: dict[str, dict]) -> dict[str, Any]:
+    """§7 outputs 1 and 3 (machine side): per-stratum verdict rates with
+    Wilson CIs over the judged sample, the status distribution over the
+    frozen enumeration, and IPW page hot-spots."""
+    from collections import Counter, defaultdict
+    strata_counts = enumeration["strata_counts"]
+
+    status_rates = {}
+    for s, c in strata_counts.items():
+        # status distribution comes from the FULL enumeration — it is a
+        # census, not a sample, so no CI is needed.
+        total = c["total"]
+        judgeable = c["judgeable"]
+        status_rates[s] = {"total": total, "judgeable": judgeable,
+                           "judgeable_rate": round(judgeable / total, 4)
+                           if total else 0.0}
+
+    per_stratum: dict[str, dict] = {}
+    verdict_names = ("supported", "contradicted", "unverifiable_name",
+                     "unverifiable_context", "unverifiable_coverage",
+                     "unverifiable_truncated", "incomplete")
+    for s, meta in stage2["strata"].items():
+        vs = [f for f in folded.values() if f["stratum"] == s]
+        n = len(vs)
+        counts = Counter(f["verdict"] for f in vs)
+        per_stratum[s] = {"judged": n,
+                          "sampling_fraction": meta["sampling_fraction"],
+                          "candidates": meta["candidates"]}
+        for v in verdict_names:
+            k = counts.get(v, 0)
+            per_stratum[s][v] = {"count": k, "ci": wilson_ci(k, n)}
+
+    # Weighted overall contradicted rate over the JUDGEABLE population:
+    # weight = the stratum's judgeable candidate count.
+    num = den = 0.0
+    for s, meta in stage2["strata"].items():
+        vs = [f for f in folded.values() if f["stratum"] == s]
+        if not vs:
+            continue
+        w = meta["candidates"]
+        num += w * sum(1 for f in vs if f["verdict"] == "contradicted") / len(vs)
+        den += w
+    overall_contradicted = round(num / den, 4) if den else None
+
+    # IPW hot-spots: sum of 1/fraction per contradicted unit, over the
+    # page's candidate count in the enumeration.
+    page_candidates: dict[str, int] = defaultdict(int)
+    for r in enumeration["units"]:
+        if r["status"] == "judgeable":
+            page_candidates[r["page"]] += 1
+    frac = {s: m["sampling_fraction"] for s, m in stage2["strata"].items()}
+    page_hat: dict[str, float] = defaultdict(float)
+    for f in folded.values():
+        if f["verdict"] == "contradicted" and frac.get(f["stratum"]):
+            page_hat[f["page"]] += 1.0 / frac[f["stratum"]]
+    hot = [{"page": p, "est_contradicted_rate":
+            round(page_hat[p] / page_candidates[p], 4),
+            "judgeable_candidates": page_candidates[p]}
+           for p in page_hat if page_candidates[p] >= 5]
+    hot.sort(key=lambda x: -x["est_contradicted_rate"])
+
+    return {"status_by_stratum": status_rates,
+            "verdicts_by_stratum": per_stratum,
+            "weighted_overall_contradicted": overall_contradicted,
+            "hot_pages": hot[:15]}

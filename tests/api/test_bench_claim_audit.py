@@ -325,3 +325,73 @@ class TestSamplingDeterminism:
         s = ca.draw_sample(self._enum(), per_stratum=3, seed=7)
         assert s["strata"]["reverse_refs"]["sampling_fraction"] == \
             pytest.approx(0.1)
+
+
+class TestStatistics:
+    def test_wilson_bounds_are_ordered_and_clamped(self):
+        p, lo, hi = ca.wilson_ci(0, 20)
+        assert (p, lo) == (0.0, 0.0) and 0 < hi < 0.2
+        p, lo, hi = ca.wilson_ci(20, 20)
+        assert (p, hi) == (1.0, 1.0) and 0.8 < lo < 1.0
+
+    def test_wilson_empty_sample(self):
+        assert ca.wilson_ci(0, 0) == (0.0, 0.0, 0.0)
+
+    def _folded(self):
+        return {
+            "a#1": {"verdict": "contradicted", "stratum": "endpoints",
+                    "page": "m/p1"},
+            "a#2": {"verdict": "supported", "stratum": "endpoints",
+                    "page": "m/p1"},
+            "b#1": {"verdict": "supported", "stratum": "other",
+                    "page": "m/p2"},
+            "b#2": {"verdict": "supported", "stratum": "other",
+                    "page": "m/p2"},
+        }
+
+    def _enum(self):
+        units = []
+        for i in range(10):
+            units.append({"page": "m/p1", "stratum": "endpoints",
+                          "status": "judgeable"})
+        for i in range(100):
+            units.append({"page": "m/p2", "stratum": "other",
+                          "status": "judgeable"})
+        return {"units": units,
+                "strata_counts": {"endpoints": {"total": 20, "judgeable": 10},
+                                  "other": {"total": 400, "judgeable": 100}}}
+
+    def _stage2(self):
+        return {"strata": {
+            "endpoints": {"candidates": 10, "sampled": 2, "shortfall": 0,
+                          "sampling_fraction": 0.2},
+            "other": {"candidates": 100, "sampled": 2, "shortfall": 0,
+                      "sampling_fraction": 0.02}}}
+
+    def test_weighted_overall_uses_judgeable_candidate_weights(self):
+        rep = ca.audit_report(self._enum(), self._stage2(), self._folded())
+        # endpoints rate 0.5 weighted 10; other rate 0 weighted 100
+        assert rep["weighted_overall_contradicted"] == pytest.approx(
+            (10 * 0.5) / 110, abs=1e-4)
+
+    def test_hot_pages_use_inverse_probability_weighting(self):
+        rep = ca.audit_report(self._enum(), self._stage2(), self._folded())
+        hot = {h["page"]: h for h in rep["hot_pages"]}
+        # one contradicted at fraction .2 -> weight 5, over 10 candidates
+        assert hot["m/p1"]["est_contradicted_rate"] == pytest.approx(0.5)
+        assert "m/p2" not in hot           # nothing contradicted there
+
+    def test_incomplete_units_never_decide(self, tmp_path):
+        import json as _json
+        d = tmp_path / "j"
+        d.mkdir()
+        rec = {"unit": {"uid": "x#1", "page": "m/p", "stratum": "other",
+                        "identifier_anchored": True, "text": "t"},
+               "binaries": {"name": True, "context": True, "coverage": True,
+                            "type_shape": True, "functionality": True},
+               "bundle": {"truncated": False}}
+        for r in range(2):     # only 2 of the required 3 repeats
+            (d / f"x_1.0hop.r{r}.json").write_text(_json.dumps(
+                dict(rec, repeat=r)))
+        folded = ca.fold_all(str(d))
+        assert folded["x#1"]["verdict"] == "incomplete"
