@@ -80,10 +80,15 @@ def main() -> int:
              if not strata or u["stratum"] in strata]
     os.makedirs(a.out, exist_ok=True)
 
+    graph = None
+    if a.arm != "0hop":
+        graph = ca.build_import_graph(a.worktree)
+
     work = []
     skipped = 0
     for u in units:
-        bundle = ca.build_bundle(u, a.worktree)
+        bundle = (ca.build_bundle(u, a.worktree) if a.arm == "0hop"
+                  else ca.build_arm_bundle(u, a.worktree, a.arm, graph))
         if not bundle["pieces"]:
             skipped += 1
             continue
@@ -91,6 +96,9 @@ def main() -> int:
             f"--- {p['path']} lines {p['span'][0]}-{p['span'][1]}"
             f"{' (file head only)' if p.get('headless') else ''} ---\n"
             f"{p['text']}" for p in bundle["pieces"])
+        if a.arm != "0hop" and not bundle.get("neighbour_files"):
+            skipped += 1      # arms identical to 0hop contribute no flips
+            continue
         name_na = ("" if u["identifier_anchored"] else
                    ' The claim names no identifier — return "name": null.')
         prompt = ca.AUDIT_PROMPT.format(page=u["page"], claim=u["text"],
