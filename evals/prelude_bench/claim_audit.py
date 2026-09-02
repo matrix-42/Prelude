@@ -50,6 +50,24 @@ _QUANT = re.compile(
 _SENT_SPLIT = re.compile(r"(?<=[.;])\s+(?=[A-Z`])")
 
 
+def _sentence_spans(line: str) -> list[tuple[int, int]]:
+    """(start, end) offsets of each sentence within `line`, whitespace
+    excluded. A terminator splits only OUTSIDE backtick spans, so
+    `Foo; Bar` stays one unit."""
+    cuts = [(m.start(), m.end()) for m in _SENT_SPLIT.finditer(line)
+            if line.count("`", 0, m.start()) % 2 == 0]
+    spans = []
+    start = 0
+    for a, b in cuts + [(len(line), len(line))]:
+        seg = line[start:a]
+        if seg.strip():
+            lead = len(seg) - len(seg.lstrip())
+            trail = len(seg) - len(seg.rstrip())
+            spans.append((start + lead, a - trail))
+        start = b
+    return spans
+
+
 @dataclass(frozen=True)
 class Unit:
     page: str            # module-qualified page id, e.g. "alpha/page-3"
@@ -105,7 +123,8 @@ def _blocks(page_md: str):
 
 
 def split_units(page: str, page_md: str) -> list[Unit]:
-    """Mechanical unit extraction. Excluded line kinds never become units."""
+    """Mechanical unit extraction. Excluded line kinds never become units.
+    Every unit's char_span recovers its text exactly from the page."""
     out: list[Unit] = []
     for bi, boff, block in _blocks(page_md):
         ui = 0
@@ -113,29 +132,27 @@ def split_units(page: str, page_md: str) -> list[Unit]:
         for line in block.split("\n"):
             stripped = line.strip()
             advance = len(line) + 1
+            lead = len(line) - len(line.lstrip())
             if (not stripped or _CITE_LINE.match(stripped)
                     or _HEADING.match(stripped) or _TABLE_SEP.match(stripped)
                     or _LINK_ONLY.match(stripped) or _BANNER.match(stripped)):
                 loff += advance
                 continue
             if stripped.startswith("|"):
-                out.append(Unit(page, bi, ui, (loff, loff + len(line)),
+                out.append(Unit(page, bi, ui,
+                                (loff + lead, loff + lead + len(stripped)),
                                 "table_row", stripped))
                 ui += 1
             elif re.match(r"^[-*+]\s|^\d+\.\s", stripped):
-                out.append(Unit(page, bi, ui, (loff, loff + len(line)),
+                out.append(Unit(page, bi, ui,
+                                (loff + lead, loff + lead + len(stripped)),
                                 "list_item", stripped))
                 ui += 1
             else:
-                pos = 0
-                for sent in _SENT_SPLIT.split(stripped):
-                    sent = sent.strip()
-                    if sent:
-                        out.append(Unit(page, bi, ui,
-                                        (loff + pos, loff + pos + len(sent)),
-                                        "sentence", sent))
-                        ui += 1
-                        pos += len(sent) + 1
+                for a, b in _sentence_spans(line):
+                    out.append(Unit(page, bi, ui, (loff + a, loff + b),
+                                    "sentence", line[a:b]))
+                    ui += 1
             loff += advance
     return out
 
@@ -176,6 +193,9 @@ def parse_citation_line(line: str) -> list[Citation]:
     """
     body = re.sub(r"^\**\s*Sources?\s*:\s*", "", line.strip(), flags=re.I)
     body = body.rstrip("*").strip()
+    # Adjacent backticked tokens separated only by whitespace or a bullet
+    # glyph ("`a.h` `b.h`", "`a.h` · `b.h`") are distinct citations.
+    body = re.sub(r"`\s*[·•]?\s*`", "`, `", body)
     parts = []
     depth = 0
     cur = ""
@@ -227,26 +247,39 @@ def resolve_citation(c: Citation, header_files: list[str],
                      line_counts: Optional[dict] = None) -> Citation:
     """Fail-closed resolution (§4).
 
-    Order: exact path in the tree; page-header "Relevant source files"
-    match on basename; unique basename in the tree. Ambiguity, absence,
-    malformed or out-of-range lines all leave status `unresolved` — the
-    audit refuses to guess which of 1,920 duplicated basenames was meant.
+    A written path resolves only by component-boundary suffix match in the
+    tree. A bare basename resolves through the page-header "Relevant source
+    files" list, then by being unique in the tree. Ambiguity, absence, a
+    path that matches nothing, malformed or out-of-range lines all leave
+    status `unresolved` — the audit refuses to guess which of 1,920
+    duplicated basenames was meant.
     """
     if any(b < a or a < 1 for a, b in c.ranges):
         return c
     base = os.path.basename(c.name)
     candidates: list[str] = []
+
+    def _in_tree(rel: str) -> list[str]:
+        # A written path may omit leading directories (the module prefix)
+        # but must match on a component boundary: `src/A.java` never
+        # resolves to `barsrc/A.java`.
+        return [p for p in tree_index.get(base, [])
+                if p == rel or p.endswith("/" + rel)]
+
     if "/" in c.name:
-        candidates = [p for p in tree_index.get(base, []) if p.endswith(c.name)]
-    if not candidates:
+        # A written path that matches nothing is a mismatch, not a hint:
+        # it never falls back to basename guessing.
+        candidates = _in_tree(c.name)
+    else:
         hdr = [h for h in header_files if os.path.basename(h) == base]
         if len(hdr) == 1:
-            candidates = [p for p in tree_index.get(base, [])
-                          if p.endswith(hdr[0])] or hdr
-    if not candidates:
-        tree = tree_index.get(base, [])
-        if len(tree) == 1:
-            candidates = tree
+            # The header entry only disambiguates; it must itself name a
+            # file that exists in the tree.
+            candidates = _in_tree(hdr[0])
+        if not candidates:
+            tree = tree_index.get(base, [])
+            if len(tree) == 1:
+                candidates = tree
     if len(candidates) != 1:
         return c
     path = candidates[0]
@@ -322,6 +355,8 @@ def build_tree_index(worktree: str) -> tuple[dict, dict]:
 
 STRATA = ("reverse_refs", "endpoints", "cross_module", "invariants",
           "flows", "other")
+# Per-stratum census columns: the three statuses partition `total`.
+STATUSES = ("total", "judgeable", "uncited", "unresolvable")
 
 _S_REVREF = re.compile(
     r"\bused by\b|\bcallers?\b|\bcalled (?:from|by)\b|\binvoked by\b"
@@ -420,25 +455,30 @@ def enumerate_population(wiki_dir: str, worktree: str) -> dict[str, Any]:
             })
     counts: dict[str, dict] = {}
     for r in records:
-        s = counts.setdefault(r["stratum"], {"total": 0, "judgeable": 0})
+        s = counts.setdefault(r["stratum"], {st: 0 for st in STATUSES})
         s["total"] += 1
-        if r["status"] == "judgeable":
-            s["judgeable"] += 1
+        s[r["status"]] += 1
     return {"units": records, "strata_counts": counts,
             "module_names": module_names}
 
 
 def draw_sample(enum: dict[str, Any], per_stratum: int = 20,
-                seed: int = 20260826) -> dict[str, Any]:
+                seed: int = 20260826,
+                status: Optional[str] = None) -> dict[str, Any]:
     """Seeded, stratified sample over the frozen enumeration (§3).
 
-    Shortfall contributes everything and is recorded; no backfilling. The
-    sampling fraction per stratum is recorded for the inverse-probability
-    statistics.
+    Stage 1 (`status=None`) pools every eligible unit; stage 2
+    (`status="judgeable"`, §3.5) pools only units of that status. The stage
+    and population are recorded so a sample file states what it was drawn
+    from. Shortfall contributes everything and is recorded; no backfilling.
+    The sampling fraction per stratum is recorded for the
+    inverse-probability statistics.
     """
     import random
     by: dict[str, list] = {s: [] for s in STRATA}
     for r in enum["units"]:
+        if status is not None and r["status"] != status:
+            continue
         by[r["stratum"]].append(r)
     rng = random.Random(seed)
     sample: list[dict] = []
@@ -452,7 +492,9 @@ def draw_sample(enum: dict[str, Any], per_stratum: int = 20,
                    "sampling_fraction": (len(take) / len(pool))
                    if pool else 0.0}
         sample.extend(take)
-    return {"seed": seed, "per_stratum": per_stratum,
+    return {"stage": 1 if status is None else 2,
+            "population": status or "eligible",
+            "seed": seed, "per_stratum": per_stratum,
             "strata": meta, "units": sample}
 
 
@@ -465,57 +507,75 @@ PAD = 20
 HEADLESS_LINES = 120
 
 
+def _total_lines(pieces: list[dict]) -> int:
+    return sum(p["span"][1] - p["span"][0] + 1 for p in pieces)
+
+
+def _slice(path: str, lines: list[str], cited, lo: int, hi: int,
+           **extra) -> dict:
+    """A piece whose text is always the exact `lines` covered by its span."""
+    return {"path": path, "cited": cited, "span": [lo, hi],
+            "text": "\n".join(lines[lo - 1:hi]), **extra}
+
+
 def build_bundle(unit: dict, worktree: str) -> dict[str, Any]:
     """0-hop bundle for a judgeable unit: cited ranges padded ±20; a
     range-less citation contributes the file head AND records truncation
     whenever the file is longer (§5 — head-only evidence is the §6
-    truncation case). Global cap 700 lines: cited ranges survive first in
-    citation order, padding trimmed next, whole later citations dropped
-    last, everything recorded."""
-    pieces = []
+    truncation case).
+
+    Global cap 700 lines, shed in this order: padding (last piece first),
+    then whole later pieces, then the head of a single range that alone
+    exceeds the cap. Every trim re-slices from the source lines, so a
+    piece's text always matches its declared span; drops and truncation
+    are recorded. Padding is not cited evidence, so shedding it is not
+    truncation."""
+    pieces: list[dict] = []
+    files: dict[str, Optional[list[str]]] = {}
     truncated = False
     for c in unit["citations"]:
         if c["status"] != "resolved":
             continue
-        path = os.path.join(worktree, c["path"])
-        try:
-            lines = open(path, encoding="utf-8",
-                         errors="replace").read().split("\n")
-        except OSError:
+        if c["path"] not in files:
+            try:
+                files[c["path"]] = open(
+                    os.path.join(worktree, c["path"]), encoding="utf-8",
+                    errors="replace").read().split("\n")
+            except OSError:
+                files[c["path"]] = None
+        lines = files[c["path"]]
+        if lines is None:
             truncated = True
             continue
         n = len(lines)
         if c["ranges"]:
             for a, b in c["ranges"]:
-                lo, hi = max(1, a - PAD), min(n, b + PAD)
-                pieces.append({"path": c["path"], "cited": [a, b],
-                               "span": [lo, hi],
-                               "text": "\n".join(lines[lo - 1:hi])})
+                pieces.append(_slice(c["path"], lines, [a, b],
+                                     max(1, a - PAD), min(n, b + PAD)))
         else:
-            hi = min(n, HEADLESS_LINES)
-            if n > HEADLESS_LINES:
-                truncated = True
-            pieces.append({"path": c["path"], "cited": None,
-                           "span": [1, hi], "headless": True,
-                           "text": "\n".join(lines[:hi])})
-    total = sum(p["span"][1] - p["span"][0] + 1 for p in pieces)
+            truncated = truncated or n > HEADLESS_LINES
+            pieces.append(_slice(c["path"], lines, None, 1,
+                                 min(n, HEADLESS_LINES), headless=True))
+
     dropped = 0
-    while total > BUNDLE_CAP_LINES and pieces:
-        # trim padding from the last piece first, then drop it whole
-        p = pieces[-1]
-        if p.get("cited") and p["span"] != [p["cited"][0], p["cited"][1]]:
+    for i in range(len(pieces) - 1, -1, -1):
+        if _total_lines(pieces) <= BUNDLE_CAP_LINES:
+            break
+        p = pieces[i]
+        if p["cited"] and p["span"] != p["cited"]:
             a, b = p["cited"]
-            p["text"] = "\n".join(
-                p["text"].split("\n")[p["span"][0] - a if a >= p["span"][0]
-                                      else 0:])
-            p["span"] = [a, min(b, a + BUNDLE_CAP_LINES)]
-            truncated = truncated or (b - a + 1) > BUNDLE_CAP_LINES
-        else:
-            pieces.pop()
-            dropped += 1
-            truncated = True
-        total = sum(q["span"][1] - q["span"][0] + 1 for q in pieces)
-    return {"pieces": pieces, "lines": total,
+            pieces[i] = _slice(p["path"], files[p["path"]], [a, b], a, b)
+    while _total_lines(pieces) > BUNDLE_CAP_LINES and len(pieces) > 1:
+        pieces.pop()
+        dropped += 1
+        truncated = True
+    if pieces and _total_lines(pieces) > BUNDLE_CAP_LINES:
+        p = pieces[0]
+        lo = p["span"][0]
+        pieces[0] = _slice(p["path"], files[p["path"]], p["cited"], lo,
+                           lo + BUNDLE_CAP_LINES - 1)
+        truncated = True
+    return {"pieces": pieces, "lines": _total_lines(pieces),
             "truncated": truncated, "dropped_citations": dropped}
 
 
@@ -576,21 +636,35 @@ def wilson_ci(k: int, n: int, z: float = 1.6449) -> tuple:
 
 
 def fold_all(judgment_dir: str, arm: str = "0hop",
-             min_repeats: int = 3) -> dict[str, dict]:
+             min_repeats: int = 3,
+             sample: Optional[dict] = None) -> dict[str, dict]:
     """uid -> {verdict, binaries, stratum, page, repeats}. A unit short of
-    `min_repeats` folds to verdict `incomplete` — never decided (exp/2's
-    coverage lesson)."""
+    `min_repeats` DISTINCT repeats folds to verdict `incomplete` — never
+    decided (exp/2's coverage lesson). When the sample the judgments were
+    drawn from is given, it defines the population: a sampled unit with no
+    judgment file is reported incomplete instead of silently leaving every
+    denominator, and judgment files for units outside the sample are
+    ignored."""
     import glob as _glob
     import json as _json
     from collections import defaultdict
-    by: dict[str, list] = defaultdict(list)
+    by: dict[str, dict] = defaultdict(dict)      # uid -> repeat -> judgment
+    units: dict[str, dict] = {}
+    for u in (sample or {}).get("units", []):
+        units[u["uid"]] = u
+        by[u["uid"]]
     for p in _glob.glob(os.path.join(judgment_dir, f"*.{arm}.r*.json")):
         with open(p) as f:
-            by_j = _json.load(f)
-        by[by_j["unit"]["uid"]].append(by_j)
+            j = _json.load(f)
+        uid = j["unit"]["uid"]
+        if sample is not None and uid not in units:
+            continue
+        units.setdefault(uid, j["unit"])
+        by[uid][j["repeat"]] = j
     out: dict[str, dict] = {}
-    for uid, js in by.items():
-        u = js[0]["unit"]
+    for uid, reps in by.items():
+        u = units[uid]
+        js = [reps[k] for k in sorted(reps)]
         if len(js) < min_repeats:
             out[uid] = {"verdict": "incomplete", "stratum": u["stratum"],
                         "page": u["page"], "repeats": len(js)}
@@ -614,20 +688,27 @@ def fold_all(judgment_dir: str, arm: str = "0hop",
 def audit_report(enumeration: dict, stage2: dict,
                  folded: dict[str, dict]) -> dict[str, Any]:
     """§7 outputs 1 and 3 (machine side): per-stratum verdict rates with
-    Wilson CIs over the judged sample, the status distribution over the
-    frozen enumeration, and IPW page hot-spots."""
+    Wilson CIs over the judged sample, the full status distribution over
+    the frozen enumeration, and descriptive page hot-spots."""
     from collections import Counter, defaultdict
     strata_counts = enumeration["strata_counts"]
 
     status_rates = {}
     for s, c in strata_counts.items():
-        # status distribution comes from the FULL enumeration — it is a
-        # census, not a sample, so no CI is needed.
+        # The status distribution is a census over the FULL enumeration,
+        # not a sample, so no CI is needed. The three statuses partition
+        # the total; an enumeration that stored only `judgeable` is
+        # recounted from its units.
         total = c["total"]
-        judgeable = c["judgeable"]
-        status_rates[s] = {"total": total, "judgeable": judgeable,
-                           "judgeable_rate": round(judgeable / total, 4)
-                           if total else 0.0}
+        row = {"total": total}
+        for st in STATUSES[1:]:
+            k = c.get(st)
+            if k is None:
+                k = sum(1 for r in enumeration["units"]
+                        if r["stratum"] == s and r["status"] == st)
+            row[st] = k
+            row[f"{st}_rate"] = round(k / total, 4) if total else 0.0
+        status_rates[s] = row
 
     per_stratum: dict[str, dict] = {}
     verdict_names = ("supported", "contradicted", "unverifiable_name",
@@ -656,27 +737,32 @@ def audit_report(enumeration: dict, stage2: dict,
         den += w
     overall_contradicted = round(num / den, 4) if den else None
 
-    # IPW hot-spots: sum of 1/fraction per contradicted unit, over the
-    # page's candidate count in the enumeration.
+    # Hot pages are DESCRIPTIVE (§3.6): at sampling fractions down to 1% a
+    # single contradicted unit carries an inverse-probability weight near
+    # 100, so an estimated per-page rate is noise at this sample size.
+    # Pages with at least two sampled contradictions are listed with raw
+    # counts; a ranking by estimated rate is recorded as undecidable.
     page_candidates: dict[str, int] = defaultdict(int)
     for r in enumeration["units"]:
         if r["status"] == "judgeable":
             page_candidates[r["page"]] += 1
-    frac = {s: m["sampling_fraction"] for s, m in stage2["strata"].items()}
-    page_hat: dict[str, float] = defaultdict(float)
+    sampled: dict[str, int] = defaultdict(int)
+    contradicted: dict[str, int] = defaultdict(int)
     for f in folded.values():
-        if f["verdict"] == "contradicted" and frac.get(f["stratum"]):
-            page_hat[f["page"]] += 1.0 / frac[f["stratum"]]
-    hot = [{"page": p, "est_contradicted_rate":
-            round(page_hat[p] / page_candidates[p], 4),
+        sampled[f["page"]] += 1
+        if f["verdict"] == "contradicted":
+            contradicted[f["page"]] += 1
+    hot = [{"page": p, "sampled_contradicted": contradicted[p],
+            "sampled_units": sampled[p],
             "judgeable_candidates": page_candidates[p]}
-           for p in page_hat if page_candidates[p] >= 5]
-    hot.sort(key=lambda x: -x["est_contradicted_rate"])
+           for p in contradicted if contradicted[p] >= 2]
+    hot.sort(key=lambda x: (-x["sampled_contradicted"], x["page"]))
 
     return {"status_by_stratum": status_rates,
             "verdicts_by_stratum": per_stratum,
             "weighted_overall_contradicted": overall_contradicted,
-            "hot_pages": hot[:15]}
+            "hot_pages": hot,
+            "hot_page_ranking": "undecidable"}
 
 
 # ---------------------------------------------------------------------------
@@ -684,7 +770,12 @@ def audit_report(enumeration: dict, stage2: dict,
 # control. analyze_callgraph is package-level and unusable here.
 # ---------------------------------------------------------------------------
 
-_IMPORT = re.compile(r"^\s*import\s+(?:static\s+)?([\w.]+)\s*;", re.M)
+# Java ends both declarations with a semicolon; Kotlin omits it and allows
+# an import alias. Wildcard imports never match, so they create no edge.
+_IMPORT = re.compile(
+    r"^[ \t]*import[ \t]+(?:static[ \t]+)?([\w.]+)(?:[ \t]+as[ \t]+\w+)?"
+    r"[ \t]*;?[ \t]*$", re.M)
+_PACKAGE = re.compile(r"^[ \t]*package[ \t]+([\w.]+)[ \t]*;?[ \t]*$", re.M)
 NEIGHBOUR_FILES = 3
 NEIGHBOUR_LINES = 120
 
@@ -711,7 +802,7 @@ def build_import_graph(worktree: str) -> dict[str, Any]:
                             errors="replace").read()
             except OSError:
                 continue
-            pm = re.search(r"^\s*package\s+([\w.]+)\s*;", text, re.M)
+            pm = _PACKAGE.search(text)
             if pm:
                 fqcn = f"{pm.group(1)}.{os.path.splitext(f)[0]}"
                 if fqcn in class_to_file:

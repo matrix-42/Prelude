@@ -75,10 +75,28 @@ class TestSplitUnits:
         assert len(units) == 1
         assert units[0].text.endswith("contexts.")
 
-    def test_char_span_recovers_the_text(self):
+    def test_char_span_recovers_the_text_exactly(self):
         for u in ca.split_units("m/page-1", PAGE):
             a, b = u.char_span
-            assert u.text in PAGE[a:b + 1] or PAGE[a:b].strip() != ""
+            assert PAGE[a:b] == u.text
+
+    def test_terminator_inside_backticks_does_not_split(self):
+        md = "The `Foo; Bar` helper works.  Then `Baz` runs.\n"
+        units = ca.split_units("m/p", md)
+        assert [u.text for u in units] == [
+            "The `Foo; Bar` helper works.", "Then `Baz` runs."]
+        for u in units:
+            a, b = u.char_span
+            assert md[a:b] == u.text
+
+    def test_indented_lines_keep_exact_spans(self):
+        md = "   Alpha `Foo` runs. Beta `Bar` stops.\n   - `Baz` item\n"
+        units = ca.split_units("m/p", md)
+        assert [u.kind for u in units] == ["sentence", "sentence",
+                                           "list_item"]
+        for u in units:
+            a, b = u.char_span
+            assert md[a:b] == u.text
 
 
 class TestEligibility:
@@ -106,6 +124,9 @@ class TestCitationParsing:
         ("**Sources:** [`x/y/C.java:7`](../C.java)", ["x/y/C.java"], [[(7, 7)]]),
         ("Sources: D.java:22-32, 61-80", ["D.java"], [[(22, 32), (61, 80)]]),
         ("Sources: `path/to/E.sh`", ["path/to/E.sh"], [[]]),
+        # adjacent backticked paths separated by a space or a bullet glyph
+        ("Sources: `a/x.h` `a/y.h:1-3`", ["a/x.h", "a/y.h"], [[], [(1, 3)]]),
+        ("Sources: `a/x.h` · `a/y.h`", ["a/x.h", "a/y.h"], [[], []]),
     ])
     def test_observed_shapes(self, line, names, ranges):
         cs = ca.parse_citation_line(line)
@@ -152,6 +173,18 @@ class TestResolution:
         c = ca.parse_citation_line("Sources: `a/A.java:3`")[0]
         c = ca.resolve_citation(c, [], self.IDX)
         assert (c.status, c.resolved_path) == ("resolved", "src/a/A.java")
+
+    def test_path_suffix_needs_a_component_boundary(self):
+        c = ca.parse_citation_line("Sources: `rc/a/A.java`")[0]
+        c = ca.resolve_citation(c, [], {"A.java": ["src/a/A.java"]})
+        # "src/a/A.java" ends with "rc/a/A.java" but "rc" is not a directory
+        assert c.status == "unresolved"
+
+    def test_header_entry_absent_from_tree_fails_closed(self):
+        c = ca.parse_citation_line("Sources: Ghost.java")[0]
+        c = ca.resolve_citation(c, ["src/Ghost.java"], self.IDX)
+        assert c.status == "unresolved"
+        assert c.resolved_path is None
 
 
 class TestScoping:
@@ -252,6 +285,39 @@ class TestBundle:
         b = ca.build_bundle(u, wt)
         assert len(b["pieces"]) == 1
 
+    def test_single_oversized_range_keeps_its_head_within_cap(self, tmp_path):
+        u, wt = self._unit(tmp_path, [(1, 1000)], n_lines=1200)
+        b = ca.build_bundle(u, wt)          # must terminate
+        assert b["lines"] == ca.BUNDLE_CAP_LINES
+        assert b["pieces"][0]["span"] == [1, ca.BUNDLE_CAP_LINES]
+        assert len(b["pieces"][0]["text"].split("\n")) == ca.BUNDLE_CAP_LINES
+        assert b["truncated"] is True
+        assert b["dropped_citations"] == 0
+
+    def test_padding_is_shed_before_any_citation_is_dropped(self, tmp_path):
+        # 360 (1-340 padded right) + 380 (480-859 padded) = 740 > cap. Only
+        # as much padding as needed goes, last piece first: the second piece
+        # loses its padding (340 lines), the first keeps its own — 700 fits.
+        u, wt = self._unit(tmp_path, [(1, 340)], n_lines=900)
+        u["citations"].append({"status": "resolved", "path": "src/A.java",
+                               "ranges": [(500, 839)]})
+        b = ca.build_bundle(u, wt)
+        assert b["dropped_citations"] == 0
+        assert [p["span"] for p in b["pieces"]] == [[1, 360], [500, 839]]
+        assert b["lines"] == ca.BUNDLE_CAP_LINES
+        assert b["truncated"] is False      # padding is not evidence
+
+    def test_texts_match_declared_spans_after_trimming(self, tmp_path):
+        u, wt = self._unit(tmp_path, [(100, 400)], n_lines=900)
+        u["citations"].append({"status": "resolved", "path": "src/A.java",
+                               "ranges": [(500, 900)]})
+        b = ca.build_bundle(u, wt)
+        for p in b["pieces"]:
+            lo, hi = p["span"]
+            got = p["text"].split("\n")
+            assert got[0] == f"line{lo}" and got[-1] == f"line{hi}"
+            assert len(got) == hi - lo + 1
+
 
 class TestFoldVerdict:
     ALL = {"name": True, "context": True, "coverage": True,
@@ -326,6 +392,20 @@ class TestSamplingDeterminism:
         assert s["strata"]["reverse_refs"]["sampling_fraction"] == \
             pytest.approx(0.1)
 
+    def test_stage_two_pools_only_the_requested_status(self):
+        e = self._enum()
+        for i, u in enumerate(e["units"]):
+            u["status"] = ("judgeable", "uncited", "unresolvable")[i % 3]
+        s1 = ca.draw_sample(e, per_stratum=50, seed=7)
+        s2 = ca.draw_sample(e, per_stratum=50, seed=7, status="judgeable")
+        assert (s1["stage"], s1["population"]) == (1, "eligible")
+        assert (s2["stage"], s2["population"]) == (2, "judgeable")
+        assert {u["status"] for u in s1["units"]} == {
+            "judgeable", "uncited", "unresolvable"}
+        assert {u["status"] for u in s2["units"]} == {"judgeable"}
+        assert s2["strata"]["reverse_refs"]["candidates"] == 10
+        assert s1["strata"]["reverse_refs"]["candidates"] == 30
+
 
 class TestStatistics:
     def test_wilson_bounds_are_ordered_and_clamped(self):
@@ -374,12 +454,83 @@ class TestStatistics:
         assert rep["weighted_overall_contradicted"] == pytest.approx(
             (10 * 0.5) / 110, abs=1e-4)
 
-    def test_hot_pages_use_inverse_probability_weighting(self):
-        rep = ca.audit_report(self._enum(), self._stage2(), self._folded())
-        hot = {h["page"]: h for h in rep["hot_pages"]}
-        # one contradicted at fraction .2 -> weight 5, over 10 candidates
-        assert hot["m/p1"]["est_contradicted_rate"] == pytest.approx(0.5)
-        assert "m/p2" not in hot           # nothing contradicted there
+    def test_hot_pages_are_descriptive_counts_never_estimated_rates(self):
+        # At a 1% sampling fraction a single contradiction would carry an
+        # inverse-probability weight of 100 — so no estimated rate at all,
+        # and a page needs two sampled contradictions to be listed.
+        folded = dict(self._folded())
+        folded["a#1"]["stratum"] = "other"
+        folded["a#3"] = {"verdict": "contradicted", "stratum": "other",
+                         "page": "m/p1"}
+        stage2 = self._stage2()
+        stage2["strata"]["other"]["sampling_fraction"] = 0.01
+        rep = ca.audit_report(self._enum(), stage2, folded)
+        assert rep["hot_page_ranking"] == "undecidable"
+        assert rep["hot_pages"] == [{"page": "m/p1", "sampled_contradicted": 2,
+                                     "sampled_units": 3,
+                                     "judgeable_candidates": 10}]
+        assert not any("est_contradicted_rate" in h for h in rep["hot_pages"])
+        # one contradiction alone is never listed
+        del folded["a#3"]
+        assert ca.audit_report(self._enum(), stage2, folded)["hot_pages"] == []
+
+    def test_status_distribution_partitions_the_total(self):
+        enum = {"units": [
+            {"page": "m/p", "stratum": "flows", "status": "judgeable"},
+            {"page": "m/p", "stratum": "flows", "status": "uncited"},
+            {"page": "m/p", "stratum": "flows", "status": "unresolvable"}],
+            "strata_counts": {"flows": {"total": 3, "judgeable": 1,
+                                        "uncited": 1, "unresolvable": 1}}}
+        stage2 = {"strata": {"flows": {"candidates": 1, "sampled": 0,
+                                       "shortfall": 20,
+                                       "sampling_fraction": 0.0}}}
+        row = ca.audit_report(enum, stage2, {})["status_by_stratum"]["flows"]
+        assert (row["judgeable"], row["uncited"], row["unresolvable"]) == (1, 1, 1)
+        assert row["judgeable_rate"] == pytest.approx(1 / 3, abs=1e-4)
+        assert row["judgeable"] + row["uncited"] + row["unresolvable"] == row["total"]
+        # an enumeration that stored only `judgeable` is recounted from units
+        enum["strata_counts"]["flows"] = {"total": 3, "judgeable": 1}
+        row = ca.audit_report(enum, stage2, {})["status_by_stratum"]["flows"]
+        assert (row["uncited"], row["unresolvable"]) == (1, 1)
+
+    def test_unit_with_no_judgments_is_incomplete_when_sample_given(self, tmp_path):
+        import json as _json
+        d = tmp_path / "j"
+        d.mkdir()
+        rec = {"unit": {"uid": "x#1", "page": "m/p", "stratum": "other",
+                        "identifier_anchored": True, "text": "t"},
+               "binaries": {"name": True, "context": True, "coverage": True,
+                            "type_shape": True, "functionality": True},
+               "bundle": {"truncated": False}}
+        for r in range(3):
+            (d / f"x_1.0hop.r{r}.json").write_text(_json.dumps(
+                dict(rec, repeat=r)))
+        stray = dict(rec, unit=dict(rec["unit"], uid="z#1"))
+        for r in range(3):    # judged, but not part of the sample
+            (d / f"z_1.0hop.r{r}.json").write_text(_json.dumps(
+                dict(stray, repeat=r)))
+        sample = {"units": [rec["unit"],
+                            {"uid": "y#1", "page": "m/q", "stratum": "flows",
+                             "identifier_anchored": False, "text": "u"}]}
+        folded = ca.fold_all(str(d), sample=sample)
+        assert folded["x#1"]["verdict"] == "supported"
+        assert folded["y#1"] == {"verdict": "incomplete", "stratum": "flows",
+                                 "page": "m/q", "repeats": 0}
+        assert "z#1" not in folded          # the sample defines the population
+        assert "z#1" in ca.fold_all(str(d))  # without a sample, every file counts
+
+    def test_duplicate_repeat_files_count_once(self, tmp_path):
+        import json as _json
+        d = tmp_path / "j"
+        d.mkdir()
+        rec = {"unit": {"uid": "x#1", "page": "m/p", "stratum": "other",
+                        "identifier_anchored": True, "text": "t"},
+               "binaries": {"name": True, "context": True, "coverage": True,
+                            "type_shape": True, "functionality": True},
+               "bundle": {"truncated": False}, "repeat": 0}
+        for n in range(3):    # three files, all claiming repeat 0
+            (d / f"x_1.0hop.r{n}.json").write_text(_json.dumps(rec))
+        assert ca.fold_all(str(d))["x#1"]["verdict"] == "incomplete"
 
     def test_incomplete_units_never_decide(self, tmp_path):
         import json as _json
@@ -395,3 +546,87 @@ class TestStatistics:
                 dict(rec, repeat=r)))
         folded = ca.fold_all(str(d))
         assert folded["x#1"]["verdict"] == "incomplete"
+
+
+class TestImportGraph:
+    def _tree(self, tmp_path, files):
+        wt = tmp_path / "wt"
+        for rel, text in files.items():
+            p = wt / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text)
+        return str(wt)
+
+    def test_java_imports_build_edges(self, tmp_path):
+        wt = self._tree(tmp_path, {
+            "m/src/a/A.java": "package a;\nimport b.B;\nclass A {}\n",
+            "m/src/b/B.java": "package b;\nclass B {}\n"})
+        g = ca.build_import_graph(wt)
+        assert g["class_to_file"]["b.B"] == "m/src/b/B.java"
+        assert ca.import_neighbours("m/src/a/A.java", g) == ["m/src/b/B.java"]
+        assert ca.import_neighbours("m/src/b/B.java", g) == ["m/src/a/A.java"]
+
+    def test_kotlin_semicolon_free_declarations_build_edges(self, tmp_path):
+        wt = self._tree(tmp_path, {
+            "m/src/a/A.kt": "package a\nimport b.B as Bee\nclass A\n",
+            "m/src/b/B.kt": "package b\nclass B\n"})
+        g = ca.build_import_graph(wt)
+        assert g["class_to_file"] == {"a.A": "m/src/a/A.kt",
+                                      "b.B": "m/src/b/B.kt"}
+        assert g["imports"]["m/src/a/A.kt"] == ["b.B"]
+        assert ca.import_neighbours("m/src/b/B.kt", g) == ["m/src/a/A.kt"]
+
+    def test_wildcard_imports_create_no_edge(self, tmp_path):
+        wt = self._tree(tmp_path, {
+            "m/src/a/A.java": "package a;\nimport b.*;\nclass A {}\n",
+            "m/src/b/B.java": "package b;\nclass B {}\n"})
+        g = ca.build_import_graph(wt)
+        assert g["imports"]["m/src/a/A.java"] == []
+
+
+class TestAuditDriver:
+    """The judge-call contract in evals/scripts/audit_run.py."""
+
+    @pytest.fixture(autouse=True)
+    def _mod(self):
+        scripts = os.path.join(_EVALS, "scripts")
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        import audit_run
+        self.ar = audit_run
+
+    def test_timeout_is_a_failed_attempt_not_an_exception(self, monkeypatch):
+        import subprocess
+
+        def boom(*a, **k):
+            raise subprocess.TimeoutExpired(cmd="claude", timeout=1)
+        monkeypatch.setattr(self.ar.subprocess, "run", boom)
+        assert self.ar.judge_once("p", "m", timeout=1) == (None, None)
+
+    def test_unlaunchable_binary_is_a_failed_attempt(self, monkeypatch):
+        def boom(*a, **k):
+            raise FileNotFoundError("claude")
+        monkeypatch.setattr(self.ar.subprocess, "run", boom)
+        assert self.ar.judge_once("p", "m") == (None, None)
+
+    FULL = {"name": True, "context": True, "coverage": True,
+            "type_shape": True, "functionality": True}
+
+    def test_anchored_unit_requires_a_boolean_name_check(self):
+        assert self.ar.valid_verdicts(self.FULL, True)
+        assert not self.ar.valid_verdicts(dict(self.FULL, name=None), True)
+        assert not self.ar.valid_verdicts(
+            {k: v for k, v in self.FULL.items() if k != "name"}, True)
+
+    def test_identifier_free_unit_accepts_null_name(self):
+        assert self.ar.valid_verdicts(dict(self.FULL, name=None), False)
+        assert self.ar.valid_verdicts(
+            {k: v for k, v in self.FULL.items() if k != "name"}, False)
+
+    def test_non_boolean_checks_are_rejected(self):
+        assert not self.ar.valid_verdicts(dict(self.FULL, coverage="false"), True)
+        assert not self.ar.valid_verdicts(dict(self.FULL, context=1), True)
+        assert not self.ar.valid_verdicts(
+            {k: v for k, v in self.FULL.items() if k != "coverage"}, True)
+        assert not self.ar.valid_verdicts(None, True)
+        assert not self.ar.valid_verdicts("{}", True)

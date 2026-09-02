@@ -45,10 +45,16 @@ def _extract_json(text: str):
 
 
 def judge_once(prompt: str, model: str, timeout: int = 300):
+    """One judge call. Any failure — nonzero exit, timeout, unlaunchable
+    binary — is a failed attempt (None, None), so the retry loop and the
+    consecutive-failure wall see every failure mode alike."""
     cmd = ["claude", "-p", "--model", model, "--output-format", "json",
            "--tools", ""]
-    r = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
-                       timeout=timeout)
+    try:
+        r = subprocess.run(cmd, input=prompt, capture_output=True,
+                           text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None, None
     if r.returncode != 0:
         return None, None
     try:
@@ -60,6 +66,18 @@ def judge_once(prompt: str, model: str, timeout: int = 300):
 
 
 REQUIRED = ("context", "coverage", "type_shape", "functionality")
+
+
+def valid_verdicts(v, identifier_anchored: bool) -> bool:
+    """The five-binary contract: the four checks are real booleans; the
+    name check is a boolean for identifier-anchored units. For an
+    identifier-free unit the name check is n/a and is stored as None
+    whatever the judge returned."""
+    if not isinstance(v, dict):
+        return False
+    if not all(isinstance(v.get(k), bool) for k in REQUIRED):
+        return False
+    return (not identifier_anchored) or isinstance(v.get("name"), bool)
 
 
 def main() -> int:
@@ -135,7 +153,7 @@ def main() -> int:
             if state["abort"]:
                 return
             verdicts, usage = judge_once(prompt, a.model)
-            if verdicts and all(k in verdicts for k in REQUIRED):
+            if valid_verdicts(verdicts, u["identifier_anchored"]):
                 break
             verdicts = None
             time.sleep(5 * (attempt + 1))
@@ -158,8 +176,10 @@ def main() -> int:
                         ("uid", "page", "stratum", "identifier_anchored",
                          "text")},
                "arm": a.arm, "repeat": rep,
-               "binaries": {k: verdicts.get(k) for k in
-                            ("name",) + REQUIRED},
+               "binaries": dict(
+                   {k: verdicts[k] for k in REQUIRED},
+                   name=(verdicts.get("name") if u["identifier_anchored"]
+                         else None)),
                "bundle": {"lines": bundle["lines"],
                           "truncated": bundle["truncated"],
                           "dropped_citations": bundle["dropped_citations"]},
